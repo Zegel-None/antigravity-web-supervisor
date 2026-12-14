@@ -407,4 +407,102 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(startBtn.clicked, 1);
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (8/8)!');
+// Test I: AI Studio Build 'Enter your environment variable to continue' prompt detection
+{
+  const secretInp = new MockEl('input', { placeholder: 'Secret value', type: 'password' }, '');
+  const applyBtn = new MockEl('button', {}, 'Apply');
+  const envCard = new MockEl('div', { class: 'env-var-prompt' }, 'Enter your environment variable to continue\n名称 HARNESS_API_TOKEN Value ', [secretInp, applyBtn]);
+  const { handle } = makeSandbox({ siteMode: 'aistudio_build', turns: [envCard] });
+  const res = await handle('inspect', { recentTurns: 2 });
+  assert.equal(res.ok, true);
+  assert.equal(res.envVarRequired, true);
+  assert.equal(res.state, 'env_var_required');
+  assert.ok(res.envVarNames.includes('HARNESS_API_TOKEN'));
+}
+
+// Test J: Thinking level / model mode switching (AI Studio Build 默认 -> Max & Gemini Neon -> Deep Think)
+{
+  // Build: 默认 -> Max
+  const lvlBtn = new MockEl('button', {}, '默认');
+  const maxOpt = new MockEl('button', { role: 'menuitem' }, 'Max');
+  const overlay = new MockEl('div', { class: 'cdk-overlay-pane' }, '');
+  const bRoot = new MockEl('div', { id: 'root' }, '', [lvlBtn, overlay]);
+  lvlBtn.click = () => { lvlBtn.clicked++; overlay.appendChild(maxOpt); };
+  const bAdapter = { name: 'AIStudioAdapter', captureComposerSnapshot: () => ({ draft: '' }), insertText: async () => true, submitForm: async () => true };
+  const sbB = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://aistudio.google.com/apps/1', pathname: '/apps/1' },
+    document: { title: 'Build', querySelector: (s) => bRoot.querySelector(s), querySelectorAll: (s) => bRoot.querySelectorAll(s), getElementsByTagName: () => new Array(100), dispatchEvent: () => {} },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }), __mcpWatchdog: { getStatus: () => ({ busy: false }), markActivity: () => {} } },
+    Rn: { getState: () => ({ getActiveAdapter: () => ({ instance: bAdapter }) }) },
+    _n: { getState: () => ({ status: 'connected' }) },
+    an: { getState: () => ({ mcpEnabled: true, preferences: {} }) },
+    ve: { flushing: false, chips: [] },
+    pr: () => true, $e: () => false, Ir: () => true, Qn: () => false,
+    KeyboardEvent: class MockKeyEvent { constructor(t) { this.type = t; } },
+    setTimeout,
+  };
+  vm.createContext(sbB);
+  vm.runInContext(fnSource, sbB);
+  const bRes = await sbB.__testHandle('dispatch', { prompt: 'Heavy refactor', thinkingLevel: 'max', injectInstructions: 'never' });
+  assert.equal(bRes.ok, true);
+  assert.equal(bRes.thinkingLevelChanged, true);
+  assert.equal(maxOpt.clicked, 1);
+
+  // Gemini: Neon -> Deep Think
+  const modeBtn = new MockEl('button', { 'aria-label': '打开模式选择器，当前模式为“Gemini Neon”' }, 'Gemini Neon');
+  const dtOpt = new MockEl('div', { class: 'gem-menu-item', role: 'menuitem' }, 'Deep Think');
+  const gMenu = new MockEl('div', { class: 'gem-menu', role: 'menu' }, '');
+  const gRoot = new MockEl('div', { id: 'root' }, '', [modeBtn, gMenu]);
+  modeBtn.click = () => { modeBtn.clicked++; gMenu.appendChild(dtOpt); };
+  const gAdapter = { name: 'GeminiAdapter', captureComposerSnapshot: () => ({ draft: '' }), insertText: async () => true, submitForm: async () => true };
+  const sbG = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://gemini.google.com/app/1', pathname: '/app/1' },
+    document: { title: 'Gemini', querySelector: (s) => gRoot.querySelector(s), querySelectorAll: (s) => gRoot.querySelectorAll(s), getElementsByTagName: () => new Array(100), dispatchEvent: () => {} },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }), __mcpWatchdog: { getStatus: () => ({ busy: false }), markActivity: () => {} } },
+    Rn: { getState: () => ({ getActiveAdapter: () => ({ instance: gAdapter }) }) },
+    _n: { getState: () => ({ status: 'connected' }) },
+    an: { getState: () => ({ mcpEnabled: true, preferences: {} }) },
+    ve: { flushing: false, chips: [] },
+    pr: () => false, $e: () => true, Ir: () => false, Qn: () => false,
+    KeyboardEvent: class MockKeyEvent { constructor(t) { this.type = t; } },
+    setTimeout,
+  };
+  vm.createContext(sbG);
+  vm.runInContext(fnSource, sbG);
+  const gRes = await sbG.__testHandle('dispatch', { prompt: 'Hard math problem', thinkingLevel: 'deep_think', injectInstructions: 'never' });
+  assert.equal(gRes.ok, true);
+  assert.equal(gRes.thinkingLevelChanged, true);
+  assert.equal(dtOpt.clicked, 1);
+}
+
+// Test K: Gemini extract_media (Canvas HTML + generated data-URL image)
+{
+  const canvasPanel = new MockEl('immersive-panel', {}, '<!DOCTYPE html><html><body><h1>Demo</h1></body></html>');
+  const genImg = new MockEl('img', { src: 'data:image/png;base64,iVBORw0KGgo=' }, '');
+  genImg.naturalWidth = 1024;
+  genImg.naturalHeight = 1024;
+  const resp = new MockEl('model-response', {}, 'Here is your image', [genImg]);
+  const root = new MockEl('div', { id: 'root' }, '', [canvasPanel, resp]);
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://gemini.google.com/app/media', pathname: '/app/media' },
+    document: { title: 'Gemini', querySelector: (s) => root.querySelector(s), querySelectorAll: (s) => root.querySelectorAll(s), getElementsByTagName: () => new Array(50) },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    $e: () => true, pr: () => false, Ir: () => false,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setTimeout,
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const mRes = await sb.__testHandle('extract_media', { includeCanvas: true, maxItems: 4 });
+  assert.equal(mRes.ok, true);
+  assert.equal(mRes.count, 2);
+  assert.equal(mRes.items[0].kind, 'canvas');
+  assert.equal(mRes.items[0].fileName, 'canvas_export.html');
+  assert.equal(mRes.items[1].kind, 'image');
+  assert.equal(mRes.items[1].dataBase64, 'iVBORw0KGgo=');
+}
+
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (11/11)!');

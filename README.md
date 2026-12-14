@@ -38,11 +38,12 @@ flowchart LR
 | 工具名 | 作用 |
 |---|---|
 | `web_list_workers` | 枚举当前浏览器里所有 AI Studio / Gemini 标签页状态、空闲/生成中、Plan B 指标、上下文膨胀风险与近期工具遥测 |
-| `web_dispatch_task` | 向指定标签页派发任务；支持附带本地文件/图片（`.md`/`.pdf`/`.png` 等最多 6 个）；支持 Gemini 一键切换原生工具（`deep_research` / `canvas` / `search` / `image` / `video` / `music`）；默认保护人类未发送草稿 |
-| `web_supervise_worker` | 无干扰读取标签页最新回复、完成信号（`[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]`）、卡死诊断与近期报错 |
-| `web_wait_until_settled` | 分片等待网页端完成（单次上限 140s，避免触发 Antigravity 180s MCP 超时），遇到卡死/额度耗尽/断连立即提前返回 |
+| `web_dispatch_task` | 向指定标签页派发任务；支持附带本地文件/图片（`.md`/`.pdf`/`.png` 等最多 6 个）；支持 Gemini 切换原生工具（`deep_research` / `canvas` / `search` / `image` / `video` / `music`）以及双边思考/模型档位切换（`thinking_level`：`default` / `max` / `deep_think` / `pro` / `flash` / `neon`）；默认保护人类未发送草稿 |
+| `web_supervise_worker` | 无干扰读取标签页最新回复、完成信号（`[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]`）、卡死/密钥弹窗（`env_var_required`）诊断与近期报错 |
+| `web_wait_until_settled` | 分片等待网页端完成（单次上限 140s，避免触发 Antigravity 180s MCP 超时），遇到卡死/额度耗尽/断连/需要填环境变量密钥立即提前返回 |
 | `web_intervene` | 干预操作：`nudge`（追问纠偏）、`rescue`（立即执行卡住的工具卡/提交结果）、`stop`、`reload`、`new_session`（原地新开会话不乱弹标签）、`start_research`（Deep Research 确认开始）、`dismiss_alert`、`focus` |
 | `web_build_instructions` | 读写 AI Studio Build 的**全局 Custom instructions**，内置双段模板（通用工程底线 + 当前项目槽位），支持 `local_webcodex` 与 `cloud_publish_app` 两套预设，切换/结束项目一键清空防串味 |
+| `web_download_media` | 将 Gemini / AI Studio 最新一轮生成的图片、视频、音频或已打开的 Canvas 代码/文档直接提取并保存到指定本地目录 |
 | `web_open_worker` / `web_close_worker` | 按站点同窗口打开或关闭受控标签页（仅允许 `aistudio.google.com` / `gemini.google.com`） |
 
 ### 2. 浏览器扩展补丁（`extension/patch_extension.mjs`）
@@ -96,7 +97,7 @@ cd antigravity-web-supervisor
 1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
 2. 将 `web-worker-supervisor` 与 `web-orchestrated-goal` 两个 Skill 安装到 `~/.gemini/config/skills/`；
 3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
-4. 运行 14 项 Hook 单元测试 + 8 项扩展 VM 单元测试；
+4. 运行 14 项 Hook 单元测试 + 11 项扩展 VM 单元测试；
 5. 输出带本机绝对路径的配置片段。
 
 完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
@@ -144,7 +145,7 @@ cd antigravity-web-supervisor
 
 ```text
 ├── bridge/server.py                      # 127.0.0.1:17755 HTTP/SSE 桥 + WebCodex 高清 PDF/图片 MCP 门面
-├── mcp/supervisor_mcp.py                 # 无状态 Antigravity MCP Server (8 个 web_* 工具)
+├── mcp/supervisor_mcp.py                 # 无状态 Antigravity MCP Server (9 个 web_* 工具)
 ├── hooks/orchestrator_guard.py           # Antigravity 会话级防越权编排锁
 ├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁脚本
 ├── skills/                               # Antigravity Skills (web-worker-supervisor / web-orchestrated-goal)

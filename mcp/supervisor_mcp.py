@@ -14,6 +14,7 @@ import datetime
 import json
 import mimetypes
 import os
+import re
 import sys
 import threading
 import time
@@ -121,6 +122,12 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": ["none", "deep_research", "canvas", "image", "video", "music", "search"],
                     "default": "none",
                     "description": "Optional native Gemini Web tool to toggle via the '+' menu before sending (only applies to Gemini tabs: deep_research, canvas, image, video, music, search).",
+                },
+                "thinking_level": {
+                    "type": "string",
+                    "enum": ["auto", "default", "max", "deep_think", "thinking", "pro", "flash", "neon"],
+                    "default": "auto",
+                    "description": "Optional reasoning/model tier to switch before sending ('default'/'max' on AI Studio Build; 'deep_think'/'thinking'/'pro'/'flash'/'neon' on Gemini Web; 'auto' keeps current tier).",
                 },
                 "append_sentinel": {
                     "type": "boolean",
@@ -360,6 +367,44 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "web_download_media",
+        "description": (
+            "Extract generated images, videos, audio tracks, or open Canvas code/text from the latest assistant turn "
+            "on a Gemini Web or AI Studio tab and save them directly to a local directory."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Target Edge tabId.",
+                },
+                "save_dir": {
+                    "type": "string",
+                    "description": "Absolute local directory path where extracted media/Canvas files will be saved.",
+                },
+                "include_canvas": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include open Gemini Canvas panel content if visible (default true).",
+                },
+                "max_items": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 6,
+                    "default": 4,
+                    "description": "Maximum number of media/Canvas items to extract (1..6, default 4).",
+                },
+                "filename_prefix": {
+                    "type": "string",
+                    "description": "Optional safe filename prefix prepended to saved files.",
+                },
+            },
+            "required": ["tab_id", "save_dir"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -572,6 +617,13 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
     oom_risk = str(inspect_data.get("oomRisk") or "low")
     sentinel = inspect_data.get("sentinel")
 
+    if inspect_data.get("envVarRequired") or state == "env_var_required":
+        env_vars = inspect_data.get("envVarNames") if isinstance(inspect_data.get("envVarNames"), list) else []
+        var_desc = ", ".join(str(v) for v in env_vars) if env_vars else "unspecified variable"
+        return (
+            "env_var_required",
+            f"AI Studio Build paused waiting for environment variable(s): {var_desc}. Ask the human user to fill the Secret value and click Apply in AI Studio.",
+        )
     if state == "circuit_breaker" or consec_fmt >= 2:
         return ("circuit_breaker_tripped", "Plan B-5 format correction hit 2-nudge circuit breaker; use web_intervene(action='nudge') with clear JSONL guidance.")
     if state in ("generating", "tool_running"):
@@ -751,7 +803,7 @@ def _wait_loop(
         wd = snap.get("watchdog") if isinstance(snap.get("watchdog"), dict) else {}
         telem_live = _read_telemetry_summary(10)
         diag_live, rec_live = _classify_health(snap, telem_live)
-        if diag_live in ("circuit_breaker_tripped", "stalled", "needs_rescue", "quota_exhausted", "mcp_proxy_disconnected"):
+        if diag_live in ("circuit_breaker_tripped", "stalled", "needs_rescue", "quota_exhausted", "mcp_proxy_disconnected", "env_var_required"):
             return {
                 "ok": True,
                 "settled": False,
@@ -780,7 +832,7 @@ def _wait_loop(
                 return {
                     "ok": True,
                     "settled": True,
-                    "anomaly": diag in ("blocked_sentinel", "error_loop", "mcp_proxy_disconnected", "quota_exhausted"),
+                    "anomaly": diag in ("blocked_sentinel", "error_loop", "mcp_proxy_disconnected", "quota_exhausted", "env_var_required"),
                     "reason": f"settled_{sentinel.lower()}" if sentinel else "settled_idle",
                     "elapsedSec": round(elapsed, 1),
                     "polls": polls,
@@ -954,11 +1006,13 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": "attachment_load_failed", "details": file_errors}
 
         gemini_tool = str(args.get("gemini_tool") or "none").strip().lower()
+        thinking_level = str(args.get("thinking_level") or "auto").strip().lower()
         dispatch_payload = {
             "prompt": final_prompt,
             "injectInstructions": str(args.get("inject_instructions") or "auto"),
             "files": encoded_files,
             "geminiTool": gemini_tool,
+            "thinkingLevel": thinking_level,
             "autoSubmit": True,
             "forceOverwriteDraft": bool(args.get("force_overwrite_draft", False)),
         }
@@ -1050,6 +1104,68 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if action in ("rescue", "stop", "dismiss_alert", "start_research"):
             return _rpc("intervene", tab_id=tab_id, payload={"interveneAction": action}, timeout_sec=26.0)
         return {"ok": False, "error": f"unsupported_action:{action}"}
+
+    if name == "web_download_media":
+        tab_id = int(args["tab_id"])
+        raw_dir = str(args.get("save_dir") or "").strip()
+        if not raw_dir:
+            return {"ok": False, "error": "missing_save_dir"}
+        save_dir = Path(raw_dir).expanduser().resolve()
+        save_dir.mkdir(parents=True, exist_ok=True)
+        include_canvas = bool(args.get("include_canvas", True))
+        max_items = max(1, min(6, int(args.get("max_items") or 4)))
+        raw_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", str(args.get("filename_prefix") or "").strip()).strip("_")
+
+        res = _rpc(
+            "extract_media",
+            tab_id=tab_id,
+            payload={"includeCanvas": include_canvas, "maxItems": max_items},
+            timeout_sec=45.0,
+        )
+        if not res.get("ok"):
+            return res
+        items = res.get("items") if isinstance(res.get("items"), list) else []
+        saved: list[dict[str, Any]] = []
+        warnings = list(res.get("warnings") or [])
+        for idx, it in enumerate(items, 1):
+            if not isinstance(it, dict):
+                continue
+            raw_name = Path(str(it.get("fileName") or f"media_{idx}.bin")).name
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).lstrip(".") or f"media_{idx}.bin"
+            if raw_prefix:
+                safe_name = f"{raw_prefix}_{safe_name}"
+            out_path = save_dir / safe_name
+            try:
+                if it.get("dataBase64"):
+                    raw_bytes = base64.b64decode(str(it["dataBase64"]))
+                    out_path.write_bytes(raw_bytes)
+                    written = len(raw_bytes)
+                elif "textContent" in it:
+                    txt = str(it.get("textContent") or "")
+                    out_path.write_text(txt, encoding="utf-8", newline="\n")
+                    written = len(txt.encode("utf-8"))
+                else:
+                    warnings.append(f"empty_payload_skipped:{safe_name}")
+                    continue
+                saved.append(
+                    {
+                        "kind": it.get("kind") or "media",
+                        "path": str(out_path),
+                        "fileName": safe_name,
+                        "mimeType": it.get("mimeType") or "",
+                        "sizeBytes": written,
+                    }
+                )
+            except Exception as exc:
+                warnings.append(f"write_failed({safe_name}): {exc}")
+        return {
+            "ok": True,
+            "tabId": tab_id,
+            "saveDir": str(save_dir),
+            "savedCount": len(saved),
+            "saved": saved,
+            "warnings": warnings,
+        }
 
     return {"ok": False, "error": f"unknown_tool:{name}"}
 

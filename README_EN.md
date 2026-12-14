@@ -8,7 +8,7 @@
 
 ## Key Features
 
-- **Dual-Channel Orchestration (`mcp/supervisor_mcp.py`)**: 8 stateless MCP tools (`web_list_workers`, `web_dispatch_task`, `web_supervise_worker`, `web_wait_until_settled`, `web_intervene`, `web_build_instructions`, `web_open_worker`, `web_close_worker`) with channel-specific profiles (`aistudio_autonomous` for 0%→100% heavy runs, `gemini_iterative` for step-by-step analysis & review).
+- **Dual-Channel Orchestration (`mcp/supervisor_mcp.py`)**: 9 stateless MCP tools (`web_list_workers`, `web_dispatch_task`, `web_supervise_worker`, `web_wait_until_settled`, `web_intervene`, `web_build_instructions`, `web_download_media`, `web_open_worker`, `web_close_worker`) with channel-specific profiles (`aistudio_autonomous` for 0%→100% heavy runs, `gemini_iterative` for step-by-step analysis & review), thinking/model tier switching (`thinking_level`), and early-exit alerts for AI Studio Secrets prompts (`env_var_required`).
 - **Native Browser Extension Bridge (`extension/patch_extension.mjs` + `bridge/server.py`)**: Idempotent patcher for upstream `MCP-SuperAssistant-G v0.3.0` adding:
   - **Plan B v3 Autonomous Watchdog**: auto-executes stuck tool cards, batch-inserts pending tool results, and maintains session continuity across `/apps -> /apps/<id>` redirects.
   - **AI Studio Build Global Custom Instructions API**: cleanly manages two-section instructions (`UNIVERSAL_ENGINEERING_RULES` + `ACTIVE_PROJECT`) with `local_webcodex` and `cloud_publish_app` presets.

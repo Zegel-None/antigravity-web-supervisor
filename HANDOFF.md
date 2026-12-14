@@ -1,10 +1,10 @@
 # Handoff: Antigravity Web Supervisor
 
 ## Session Metadata
-- Created: 2026-12-15 01:36 (+08:00)
+- Created: 2026-12-15 02:15 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: Core v1.0 architecture complete, sanitized for open-source release, all automated tests green; ready for initial GitHub push and subsequent feature/platform iterations.
+- Status: v1.1 published to GitHub (`Zegel-None/antigravity-web-supervisor`); all 14 Hook tests + 11 Extension VM tests green; v1.1 additions (`thinking_level`, `env_var_required`, `web_download_media`) are unit/VM-verified and awaiting live browser test after extension/MCP reload.
 
 ## Current State Summary
 
@@ -36,14 +36,14 @@ MCP-SuperAssistant-G v0.3.0 patched by extension/patch_extension.mjs
 | File | Purpose | Key Anchors / Invariants |
 |---|---|---|
 | `bridge/server.py` | Loopback HTTP/SSE bridge (`127.0.0.1:17755`) + optional WebCodex HD PDF/media facade (`render_pdf_pages`, `read_media`) | Supports `--bridge-only` standalone mode; enforces Windows `SO_EXCLUSIVEADDRUSE`, extension-only CORS `Origin`, 40MB body limit (`413`), and 48-char random `X-Supervisor-Token` stored in `~/mcp-superassistant/supervisor-bridge.token`. |
-| `mcp/supervisor_mcp.py` | Stateless Antigravity stdio MCP server exposing 8 `web_*` tools | Pure stdlib (`ThreadPoolExecutor(max_workers=4)` + `_stdout_lock`). Caps `web_wait_until_settled` at `140s` (default `120s`) so calls never hit Antigravity's `180s` hard MCP timeout. |
+| `mcp/supervisor_mcp.py` | Stateless Antigravity stdio MCP server exposing 9 `web_*` tools (including `web_download_media`) | Pure stdlib (`ThreadPoolExecutor(max_workers=4)` + `_stdout_lock`). Caps `web_wait_until_settled` at `140s` (default `120s`) so calls never hit Antigravity's `180s` hard MCP timeout. Early-exits on `env_var_required`, `needs_rescue`, `quota_exhausted`, `circuit_breaker_tripped`, `stalled`. |
 | `extension/patch_extension.mjs` | Idempotent v0.3.0 patcher for upstream `MCP-SuperAssistant-G` (content script bundle + background service worker) | Accepts `--ext-dir` / `MCP_EXT_DIR`; creates pristine `.supervisor-backups/*.v0.3.0.bak` on first run; applies 18 exact-anchor patches and runs `node --check` on both outputs. |
 | `hooks/orchestrator_guard.py` | Conversation-scoped 0%-coding Orchestrator Lock for Antigravity (`hooks.json`) | Stores per-conversation state in `<artifactDirectoryPath>/scratch/orchestrator_mode.json`. **Critical invariant**: `PreToolUse` and `Stop` MUST always return `{"decision": "allow"}` (never `{}`) when permitting. |
 | `skills/web-worker-supervisor/SKILL.md` | Antigravity Skill governing dual-channel dispatch, secondary-monitor layout, heartbeat wakeups, quota failover, and native web features | Must remain domain-agnostic and pass `agnix --target antigravity` with 0 errors. |
 | `skills/web-orchestrated-goal/SKILL.md` | Antigravity Skill turning ordinary goals/prompts into compaction-resilient web-orchestrated `/goal` blueprints | Documents Step 0 upstream check, 4-piece core stack (`openspec`/`specify`, `bd`, `gitnexus`, Red-Green TDD + `rtk`), and dual-quota hard-stop. |
 | `scripts/install.ps1` | Windows setup helper (pip deps, skills install, extension patch, tests, config snippet output) | Never silently overwrites user's existing `mcp_config.json` or `hooks.json`; prints merged snippets with resolved paths. |
 | `scripts/check_toolchain_updates.ps1` | Zero-rate-limit upstream version checker (GitHub `/releases/latest` HEAD redirect + npm registry) | Never auto-overwrites patched `MCP-SuperAssistant-G` even with `-AutoUpgrade`. |
-| `tests/test_supervisor_bridge.mjs` | 8 VM-isolated behavioral tests directly extracting `__mcpSupervisorHandleCmd` from patched `index.iife.js` | Covers inspect/dispatch/draft guard, Plan B rescue, `.bubble` turn splitting, sentinel backtick stripping, Gemini UI chrome stripping, AI Studio `custom_instructions`, and Gemini `.gem-menu` + decoy `主菜单` guard. |
+| `tests/test_supervisor_bridge.mjs` | 11 VM-isolated behavioral tests directly extracting `__mcpSupervisorHandleCmd` from patched extension bundle | Covers inspect/dispatch/draft guard, Plan B rescue, `.bubble` turn splitting, sentinel backtick stripping, Gemini UI chrome stripping, AI Studio `custom_instructions`, Gemini `.gem-menu` + decoy `主菜单` guard, `envVarRequired` Secrets prompt detection, Build `Max` & Gemini `Deep Think` switching, and `extract_media`. |
 | `tests/test_orchestrator_guard.py` | 14 behavioral tests for `hooks/orchestrator_guard.py` | Covers conversation isolation, source-edit deny, plan/doc allow, chained shell write deny, `call_mcp_tool` code-write deny, path traversal deny, `/compact` re-anchor, 1-turn bypass, and negation guard. |
 
 ### Key Patterns Discovered
@@ -64,7 +64,10 @@ MCP-SuperAssistant-G v0.3.0 patched by extension/patch_extension.mjs
   - Live-verified: Gemini Web `.md` file attachment upload, clean reply extraction, and native `+` menu switching (`Canvas`, `Deep Research`, and end-to-end `Google Search` via Antigravity MCP).
 - [x] Conversation-scoped `hooks/orchestrator_guard.py` passing `14/14` automated tests.
 - [x] Antigravity Skills (`skills/web-worker-supervisor/SKILL.md`, `skills/web-orchestrated-goal/SKILL.md`) passing `agnix --target antigravity` with `0` errors / `0` warnings.
-- [x] Full open-source sanitization (`README.md`, `README_EN.md`, `LICENSE`, `config/*.example.json`, `scripts/install.ps1`) verified with `0` private path/secret leaks.
+- [x] v1.1 upgrades implemented and verified in VM/unit tests (`11/11` VM tests + `14/14` Hook tests):
+  - AI Studio Build `Enter your environment variable to continue` Secrets prompt detection (`env_var_required` state + immediate early-exit in `web_wait_until_settled`).
+  - Thinking/model tier switching (`thinking_level` in `web_dispatch_task`: `default`/`max` on AI Studio Build, `deep_think`/`pro`/`flash`/`neon` on Gemini Web).
+  - Generated media & Canvas local download (`extract_media` + `web_download_media` MCP tool with path-traversal-safe filenames).
 
 ### Files Modified
 
@@ -90,13 +93,13 @@ MCP-SuperAssistant-G v0.3.0 patched by extension/patch_extension.mjs
 
 ### Immediate Next Steps
 
-1. **Push initial commit to `Zegel-None/antigravity-web-supervisor`** (from host PowerShell outside Antigravity proxy TLS) and verify GitHub Actions / README rendering.
-2. **Live-verify remaining Gemini native sub-actions** during a real task (currently VM-tested only, zero quota spent yet):
-   - `web_intervene(action="start_research")` clicking Gemini Deep Research's actual `"开始研究" / "Start research"` confirmation button.
-   - Gemini `+` menu items `image`, `video`, `music` (share the same `.gem-menu` / `.submenu-gem-menu` path verified for `canvas`, `deep_research`, `search`).
-   - Long-horizon `schedule` wakeup patrol during a real 10+ minute AI Studio Build run.
-3. **Cross-platform polish (optional v1.1)**: Add a macOS/Linux shell installer alongside `scripts/install.ps1` and add a GitHub Actions CI workflow running `tests/test_orchestrator_guard.py`, `py_compile`, and `node --check`.
-4. **Upstream `MCP-SuperAssistant-G` version resilience**: Add an anchor health-check mode (`patch_extension.mjs --check-only`) so users can verify compatibility before upgrading upstream extension versions.
+1. **Live-verify v1.1 features after reloading Edge extension & `web-supervisor` MCP** (currently VM/unit-tested 11/11, zero quota spent yet):
+   - `web_dispatch_task(..., thinking_level="max")` on AI Studio Build and `thinking_level="deep_think"` on Gemini Web.
+   - `web_download_media(tab_id, save_dir)` on a real Gemini generated image/video or open Canvas panel.
+   - `env_var_required` live diagnosis on an AI Studio Build tab showing `Enter your environment variable to continue`.
+   - `web_intervene(action="start_research")` on a live Gemini Deep Research plan + long-horizon `schedule` wakeup patrol.
+2. **Cross-platform polish (optional v1.2)**: Add a macOS/Linux shell installer alongside `scripts/install.ps1` and add a GitHub Actions CI workflow running `tests/test_orchestrator_guard.py`, `py_compile`, and `node --check`.
+3. **Upstream `MCP-SuperAssistant-G` version resilience**: Add an anchor health-check mode (`patch_extension.mjs --check-only`) so users can verify compatibility before upgrading upstream extension versions.
 
 ### Blockers / Open Questions
 
