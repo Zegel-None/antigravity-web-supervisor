@@ -640,7 +640,7 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
         if idle_ms >= 20000:
             return ("needs_rescue", f"Worker has pending cards/results for {round(idle_ms/1000,1)}s; call web_intervene(action='rescue').")
         return ("working_plan_b_pending", "Tool cards/results pending auto-execution or Plan B v3 rescue.")
-    if state == "stalled":
+    if state == "stalled" and sentinel != "DONE":
         return ("stalled", "Plan B-4 5-minute idle alert triggered; inspect lastAssistantReply and nudge or stop.")
     if state == "idle" and last_turn_role == "user" and idle_ms >= 35000 and not sentinel:
         return (
