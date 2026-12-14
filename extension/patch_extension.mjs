@@ -886,9 +886,13 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         }
         if(envCard){
           envVarRequired=!0;
-          const matches=String(envCard.textContent||"").match(/\\b[A-Z][A-Z0-9_]{2,63}\\b/g)||[];
-          const stopWords=new Set(["ENTER","VALUE","SECRET","APPLY","CLOSE","CANCEL","CONTINUE"]);
-          envVarNames=Array.from(new Set(matches.filter(w=>!stopWords.has(w)))).slice(0,8);
+          const rawParts=[String(envCard.textContent||"")];
+          try{envCard.querySelectorAll("input, textarea").forEach(inp=>{if(inp.value)rawParts.push(String(inp.value));});}catch{}
+          const matches=rawParts.join(" ").match(/\\b[A-Z][A-Z0-9_]{3,63}\\b/g)||[];
+          const stopWords=new Set(["ENTER","VALUE","SECRET","APPLY","CLOSE","CANCEL","CONTINUE","VARIABLE","ENVIRONMENT","NAME"]);
+          const preferUnder=matches.filter(w=>w.includes("_")&&!stopWords.has(w));
+          const fallback=matches.filter(w=>!stopWords.has(w)&&w!=="MCP");
+          envVarNames=Array.from(new Set(preferUnder.length?preferUnder:fallback)).slice(0,8);
         }
       }catch{}
     }
@@ -1001,24 +1005,31 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         const hits=[];
         for(const it of pool){
           const t=((it.getAttribute("aria-label")||"")+" "+(it.textContent||"")).replace(/\\s+/g," ").trim();
-          if(t&&t.length<=120&&re.test(t))hits.push({el:it,len:t.length});
+          if(t&&t.length<=260&&re.test(t))hits.push({el:it,len:t.length});
         }
         if(hits.length===0)return null;
         const leaves=hits.filter(m=>!hits.some(o=>o.el!==m.el&&m.el.contains(o.el)));
         return (leaves.length?leaves:hits).sort((a,b)=>a.len-b.len)[0].el;
       };
+      const cleanBtnLabel=(b)=>{
+        try{
+          const c=b.cloneNode(!0);
+          c.querySelectorAll("mat-icon, svg, .material-symbols-outlined, .material-icons, .google-symbols").forEach(n=>n.remove());
+          return String(c.textContent||"").replace(/\\s+/g," ").trim();
+        }catch{return String(b.textContent||"").replace(/\\s+/g," ").trim();}
+      };
       if(pre.channelMode.startsWith("aistudio_build")){
-        const BUILD_LEVELS={default:/^(?:默认|Default|Standard|标准)$/i,max:/^(?:Max|Maximum|最高|最大)$/i,high:/^(?:High|高)$/i,low:/^(?:Low|低)$/i};
+        const BUILD_LEVELS={default:/默认|Default|Standard|标准/i,max:/\\bMax\\b|Maximum|最高|最大/i,high:/\\bHigh\\b|高/i,low:/\\bLow\\b|低/i};
         const pat=BUILD_LEVELS[reqThink];
         if(pat){
           const allBtns=Array.from(document.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtN(b)&&!b.disabled);
           const lvlBtn=allBtns.find(b=>{
-            const t=String(b.textContent||"").replace(/\\s+/g," ").trim();
+            const t=cleanBtnLabel(b);
             const a=String(b.getAttribute("aria-label")||"").trim();
             return /^(?:默认|Default|Max|Maximum|High|Medium|Low|Off|标准|最高|高|低)$/i.test(t)||/thinking|思考|budget/i.test(a);
           });
           if(lvlBtn){
-            const cur=String(lvlBtn.textContent||lvlBtn.getAttribute("aria-label")||"").replace(/\\s+/g," ").trim();
+            const cur=cleanBtnLabel(lvlBtn)||String(lvlBtn.getAttribute("aria-label")||"").trim();
             thinkingLevelCurrent=cur;
             if(pat.test(cur)){
               thinkingLevelChanged=!1;
@@ -1028,7 +1039,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
               if(opt){
                 opt.click();
                 thinkingLevelChanged=!0;
-                thinkingLevelCurrent=String(opt.textContent||opt.getAttribute("aria-label")||"").replace(/\\s+/g," ").trim();
+                thinkingLevelCurrent=cleanBtnLabel(opt)||String(opt.getAttribute("aria-label")||"").trim();
                 await new Promise(r=>setTimeout(r,200));
               }else{
                 thinkingLevelWarning="build_thinking_option_not_found:"+reqThink;
