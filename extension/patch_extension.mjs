@@ -1988,13 +1988,19 @@ if (fs.existsSync(BG_BACKUP)) {
         return;
       }
 
-      if (action === "inspect" || action === "dispatch" || action === "intervene" || action === "custom_instructions") {
+      if (action === "reload_extension") {
+        await postSupAck({ requestId: reqId, ok: true, reloading: true });
+        setTimeout(() => { try { chrome.runtime.reload(); } catch {} }, 150);
+        return;
+      }
+
+      if (action === "inspect" || action === "dispatch" || action === "intervene" || action === "custom_instructions" || action === "extract_media") {
         const tabId = Number(cmd.tabId);
         if (!Number.isFinite(tabId)) {
           await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
           return;
         }
-        const timeoutMs = action === "dispatch" ? 26000 : (action === "intervene" ? 22000 : 14000);
+        const timeoutMs = action === "extract_media" ? 42000 : (action === "dispatch" ? 26000 : (action === "intervene" ? 22000 : 14000));
         const resp = await sendTabMsgTimeout(tabId, {
           type: "supervisor:cmd",
           expectResponse: true,

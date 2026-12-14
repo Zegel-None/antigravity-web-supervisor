@@ -248,7 +248,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["nudge", "rescue", "stop", "reload", "new_session", "start_research", "dismiss_alert", "focus"],
+                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "start_research", "dismiss_alert", "focus"],
                     "description": "Intervention action to perform.",
                 },
                 "message": {
@@ -1084,6 +1084,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "").strip().lower()
         if action == "reload":
             return _rpc("reload_worker", tab_id=tab_id, timeout_sec=20.0)
+        if action == "reload_extension":
+            return _rpc("reload_extension", timeout_sec=10.0)
         if action == "new_session":
             return _rpc("new_session", tab_id=tab_id, payload={}, timeout_sec=20.0)
         if action == "focus":
