@@ -7,33 +7,42 @@ description: Orchestrate and supervise logged-in Edge Gemini Web (gemini.google.
 
 Use the `web-supervisor` MCP (`web_list_workers`, `web_dispatch_task`, `web_supervise_worker`, `web_wait_until_settled`, `web_intervene`, `web_open_worker`, `web_close_worker`) to act as the **human-facing project manager and supervisor**, while Edge's logged-in **Gemini Web** and **AI Studio Build** tabs do execution using the user's Google AI Ultra quota + local WebCodex MCP + Plan B v3.
 
-## 1. Channel-Specific Workflows (CRITICAL)
+## 1. Channel Priority & Workflows (CRITICAL — Daily Quota First)
 
-Always pick the channel and execution rhythm that matches the task:
+**AI Studio Build quota resets DAILY (use-it-or-lose-it).** Therefore, **Google AI Studio Build is ALWAYS the primary default workhorse** — prioritize exhausting AI Studio Build's daily quota before spending Gemini turns:
 
-### A. Gemini Web (`gemini.google.com`) — Incremental Iterative (`profile: "gemini_iterative"`)
-Best for: interactive exploration, design review, incremental edits ("do a small slice -> inspect -> adjust -> next slice"), and rapid feedback.
-1. Dispatch **small, verifiable micro-steps** using `web_dispatch_task(..., profile="gemini_iterative", wait_mode="sync")`.
-2. Let `settle_grace_sec` stay short (`5s`). Review Gemini's reply after each step before sending the next slice.
-3. If Gemini is running WebCodex tools, inspect outputs/diffs between turns so drift is caught immediately.
+- **Route to AI Studio Build FIRST (Default Workhorse)**:
+  1. All heavy / long-running tasks (multi-file implementation, refactors, benchmarks, report generation, concentrated Debug);
+  2. **Batches of light/small tasks**: instead of drip-feeding 5–15 small tasks one-by-one into Gemini, bundle them into a single batch checklist (`PLAN_BATCH_*.md`) and dispatch once to AI Studio Build to sweep end-to-end (consuming daily Build quota efficiently).
+- **Route to Gemini Web ONLY in 3 cases**:
+  1. **Gemini-exclusive native capabilities** AI Studio Build cannot do: `Deep Research`, `Canvas`, live `Google Search`, multimodal generation (`image`/`video`/`music`), or cloud `@Skill` / `Gemini Notebook`;
+  2. **Single ultra-light quick-turn checks** (a quick sanity check, 1-shot Q&A, small diff/error glance where low latency matters and token cost is negligible);
+  3. **Failover after AI Studio Build's daily quota is exhausted**.
 
-### B. Google AI Studio Build (`aistudio.google.com/apps/...`) — Deep-Spec 0→100% + Debug (`profile: "aistudio_autonomous"`)
-Best for: leveraging dedicated Google AI Ultra Build quota for end-to-end feature builds, multi-file implementations, and long autonomous WebCodex runs (10–60 turns).
+### A. Google AI Studio Build (`aistudio.google.com/apps/...`) — Primary Default Workhorse (`profile: "aistudio_autonomous"`)
+Best for: maximizing daily-reset Google AI Ultra Build quota across both heavy 0%→100% builds AND bundled batches of light tasks (10–60 turns per session).
 0. **Sync Global Build System Instructions (`web_build_instructions`) — MANDATORY BEFORE HEAVY BUILDS**:
    - AI Studio Build's `Settings -> Chat settings -> Custom instructions` sits at **System Prompt priority** and is **GLOBAL across all Build conversations**.
    - Before launching a new project's heavy Build wave, ALWAYS call `web_build_instructions(tab_id, action="set_project", project_name=..., project_instructions=...)` to lock in the two-section template (`UNIVERSAL_ENGINEERING_RULES` + `ACTIVE_PROJECT`: project root, hard red lines, test commands, no preview-sandbox drift).
    - When switching to another project or finishing the project, ALWAYS call `web_build_instructions(tab_id, action="set_project", ...)` (overwrite) or `action="clear_project"` (strip `ACTIVE_PROJECT`, keeping only universal rules) so stale project rules NEVER leak across conversations!
-1. **Front-load thorough research & planning**: Before dispatching to AI Studio Build, do full codebase research (locally or with Gemini) and write an exhaustive, unambiguous specification (target files, constraints, exact steps, verification commands, and done criteria).
-2. **Dispatch once to run 0% → 100%**: Call `web_dispatch_task(..., profile="aistudio_autonomous", inject_instructions="auto", wait_mode="async")` (default appends `[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]` completion convention).
+1. **Front-load thorough research & planning**: Before dispatching to AI Studio Build, do full codebase research (locally or via Gemini `Deep Research`) and write an exhaustive, unambiguous specification or batched light-task checklist (target files, constraints, exact steps, verification commands, and done criteria).
+2. **Dispatch once to run 0% → 100%**: Call `web_dispatch_task(..., profile="aistudio_autonomous", inject_instructions="auto", wait_mode="async")` (default appends `[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]` completion convention; use `thinking_level="max"` on new `/apps` or Remixed apps when full depth is needed, or `"default"` / `"plan"` on existing non-Max apps).
 3. **Hands-off supervision without sleeping forever (Sliced Wait + `schedule` Heartbeat Wakeup)**:
-   - **Short/medium runs (2–6 min)**: Monitor via `web_wait_until_settled(timeout_sec=120)` (uses `18s` settle grace so Plan B v3 never gets cut off, caps each slice at `120s`–`140s` below Antigravity's `180s` MCP limit, and early-exits immediately on `needs_rescue`, `quota_exhausted`, `circuit_breaker_tripped`, `stalled`, or `mcp_proxy_disconnected`).
+   - **Short/medium runs (2–6 min)**: Monitor via `web_wait_until_settled(timeout_sec=120)` (uses `18s` settle grace so Plan B v3 never gets cut off, caps each slice at `120s`–`140s` below Antigravity's `180s` MCP limit, and early-exits immediately on `needs_rescue`, `env_var_required`, `quota_exhausted`, `circuit_breaker_tripped`, `stalled`, or `mcp_proxy_disconnected`).
    - **Long runs (10 min – hours, e.g. `/goal`)**: Do NOT loop blocking calls back-to-back. Dispatch with `wait_mode="async"`, then call Antigravity's native **`schedule`** tool (e.g. `DurationSeconds=150` one-shot patrol or `CronExpression="*/3 * * * *"` with `MaxIterations=40`, `Prompt="Inspect web worker tab_id=... via web_supervise_worker; auto-rescue/nudge on stalls, fail over or hard-stop on quota exhaustion, verify on DONE"`) and end your turn to sleep at zero token cost. When woken up:
      - `working` → re-arm next timer / keep sleeping;
      - `needs_rescue` / `stalled` / `circuit_breaker_tripped` / `error_loop` → intervene immediately (`rescue` / `nudge`), then re-arm timer;
+     - `env_var_required` → alert the user immediately with exact missing variable name(s);
      - `quota_exhausted` → fail over to Gemini (or cancel timer, update `ORCHESTRATOR_MISSION.md`, and hard-stop report if both pools are exhausted);
      - `done_sentinel` / `healthy_idle` → cancel timer (`manage_task kill`) and proceed to verification & Debug pass.
 4. **Post-run centralized verification & Debug**: Once settled (`done_sentinel` or `healthy_idle`), inspect `lastAssistantReply`, `tool-telemetry.jsonl` summary, local `git diff`, and run local tests. If defects remain, bundle all findings into **one concentrated Debug prompt** and dispatch back.
-5. **OOM Prevention**: AI Studio Build's unvirtualized DOM bloats around 120–150+ turns. When `oomRisk` reaches `"high"` (`turnCount >= 85` or `domNodes >= 45000`), ask the Build worker to write a `HANDOFF.md` summary and confirm with the user before rotating to a fresh Build tab via `web_open_worker(channel="aistudio_build")`.
+5. **OOM Prevention**: AI Studio Build's unvirtualized DOM bloats around 120–150+ turns. When `oomRisk` reaches `"high"` (`turnCount >= 85` or `domNodes >= 45000`), ask the Build worker to write a `HANDOFF.md` summary and confirm with the user before rotating in-place via `web_intervene(tab_id, action="new_session")` (new sessions continue consuming the same day's Build quota cleanly).
+
+### B. Gemini Web (`gemini.google.com`) — Exclusive Features, Single Quick Checks & Quota Failover (`profile: "gemini_iterative"`)
+Best for: Gemini-exclusive native capabilities (`Deep Research`, `Canvas`, `Google Search`, `image`/`video`/`music`), single ultra-light low-latency checks, and taking over heavy work ONLY after AI Studio Build's daily quota is exhausted.
+1. Dispatch focused prompts using `web_dispatch_task(..., profile="gemini_iterative", wait_mode="sync")` (or `wait_mode="async"` for `deep_research`/`video`).
+2. Let `settle_grace_sec` stay short (`5s`). Review Gemini's reply after each step before sending the next slice.
+3. If you discover a pile of small follow-up tasks instead of 1 quick check, bundle them and route back to AI Studio Build while daily Build quota remains.
 
 ### C. Quota Failover & Dual-Pool Exhaustion Hard-Stop (NON-NEGOTIABLE)
 - **Primary → Failover**: If **AI Studio Build** hits its quota/rate limit (`diagnosis == "quota_exhausted"` or visible limit message), seamlessly **fail over heavy construction to Gemini Web** (reuse the same `PLAN_WAVE_*.md` Spec Packet, slicing remaining work into verifiable incremental milestones suited to Gemini).
