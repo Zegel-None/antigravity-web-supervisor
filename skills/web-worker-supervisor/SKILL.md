@@ -21,9 +21,10 @@ Use the `web-supervisor` MCP (`web_list_workers`, `web_dispatch_task`, `web_supe
 
 ### A. Google AI Studio Build (`aistudio.google.com/apps/...`) — Primary Default Workhorse (`profile: "aistudio_autonomous"`)
 Best for: maximizing daily-reset Google AI Ultra Build quota across both heavy 0%→100% builds AND bundled batches of light tasks (10–60 turns per session).
-0. **Sync Global Build System Instructions (`web_build_instructions`) — MANDATORY BEFORE HEAVY BUILDS**:
-   - AI Studio Build's `Settings -> Chat settings -> Custom instructions` sits at **System Prompt priority** and is **GLOBAL across all Build conversations**.
-   - Before launching a new project's heavy Build wave, ALWAYS call `web_build_instructions(tab_id, action="set_project", project_name=..., project_instructions=...)` to lock in the two-section template (`UNIVERSAL_ENGINEERING_RULES` + `ACTIVE_PROJECT`: project root, hard red lines, test commands, no preview-sandbox drift).
+0. **Sync Global Build System Instructions (`web_build_instructions`) — MANDATORY BEFORE HEAVY BUILDS (NO SILENT SKIP)**:
+   - AI Studio Build's `Settings -> Chat settings -> Custom instructions` sits at **System Prompt priority** and is **GLOBAL across all Build conversations** (and the Settings dialog only exists inside an `/apps/<id>` page, not on the `/apps` landing page).
+   - Before launching (or right after entering `/apps/<id>` on) a new project's heavy Build wave, ALWAYS call `web_build_instructions(tab_id, action="set_project", project_name=..., project_instructions=...)` to lock in the two-section template (`UNIVERSAL_ENGINEERING_RULES` + `ACTIVE_PROJECT`: project root, hard red lines, test commands, no preview-sandbox drift).
+   - **NEVER silently skip if `set_project` fails**: if it failed on `/apps` landing page, retry ONCE immediately after the first dispatch redirects to `/apps/<id>`. If it STILL returns `ok: false`, **immediately surface the error to the human and ask before continuing** — do NOT quietly swallow the failure.
    - When switching to another project or finishing the project, ALWAYS call `web_build_instructions(tab_id, action="set_project", ...)` (overwrite) or `action="clear_project"` (strip `ACTIVE_PROJECT`, keeping only universal rules) so stale project rules NEVER leak across conversations!
 1. **Front-load thorough research & planning**: Before dispatching to AI Studio Build, do full codebase research (locally or via Gemini `Deep Research`) and write an exhaustive, unambiguous specification or batched light-task checklist (target files, constraints, exact steps, verification commands, and done criteria).
 2. **Dispatch once to run 0% → 100%**: Call `web_dispatch_task(..., profile="aistudio_autonomous", inject_instructions="auto", wait_mode="async")` (default appends `[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]` completion convention; use `thinking_level="max"` on new `/apps` or Remixed apps when full depth is needed, or `"default"` / `"plan"` on existing non-Max apps).
@@ -64,10 +65,11 @@ The user keeps **Antigravity on the primary monitor** and **Gemini Web + AI Stud
   - `web_intervene(action="nudge")` when `diagnosis` is `"circuit_breaker_tripped"`, `"error_loop"`, or `"stalled"`
   - `web_intervene(action="reload")` when a tab is `"offline_or_crashed"`
   - `web_open_worker(background=true)` when spinning up a new parallel worker
-- **Ask the user BEFORE acting**:
+- **Ask / Report to the user IMMEDIATELY — NEVER silently skip or hide failures**:
   - Calling `web_close_worker` on any tab with active or unreviewed work
   - Replacing/rotating an active AI Studio Build session
-  - Escalating any `[[SUPERVISOR_BLOCKED]]` decision or `mcp_proxy_disconnected` outage
+  - Escalating any `[[SUPERVISOR_BLOCKED]]` decision, `env_var_required` Secrets prompt, or `mcp_proxy_disconnected` outage
+  - **Any `ok: false` or non-empty warning** (`thinkingLevelWarning`, `geminiToolWarning`, `attachmentWarnings`, `web_build_instructions` failure, `offline_or_crashed` still failing after 1 reload, or repeated Plan B rescue failure): ALWAYS report the exact problem to the user so the underlying tooling bug can be fixed — never quietly swallow failures or silently downgrade without telling the user.
 
 ## 3. Conversation-Scoped Pure Orchestrator Lock (`hooks.json`)
 

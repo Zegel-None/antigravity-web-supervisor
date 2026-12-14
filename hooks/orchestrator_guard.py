@@ -256,6 +256,7 @@ def _build_anchor_message(state: dict[str, Any], just_toggled: str = "") -> str:
         "通道优先级（重要）：AI Studio Build 额度按天刷新清零，默认绝对优先消耗 Build 当日额度——所有重活、长活以及成批零碎轻活（打包成清单）均优先派给 AI Studio Build（profile='aistudio_autonomous'）；"
         "仅在需要 Gemini 独占能力（Deep Research/Canvas/联网/生图视频音乐）、单次极轻秒回检查、或 Build 当日额度打空接力时，才使用 Gemini 网页端（profile='gemini_iterative'）。"
         "若两者独立额度池均耗尽，必须立即停机落盘总账本并向人类汇报，绝不允许自己代写源码。"
+        "严禁静默跳过任何工具报错/告警（包括 web_build_instructions 写入失败、Max 档位切换失败、扩展断连、密钥弹窗等）：遇到故障或被迫绕行必须明确报给人类。"
         "如项目内存在 ORCHESTRATOR_MISSION.md，压缩后请优先读取它恢复进度与红线。"
         f"{worker_str}{goal_str}"
     )
