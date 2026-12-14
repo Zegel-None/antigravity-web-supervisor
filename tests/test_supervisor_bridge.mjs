@@ -420,18 +420,22 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.ok(res.envVarNames.includes('HARNESS_API_TOKEN'));
 }
 
-// Test J: Thinking level / model mode switching (AI Studio Build 默认 -> Max & Gemini Neon -> Deep Think)
+// Test J: Generation mode / model mode switching (AI Studio Build 3-stop slider 默认->Plan->Max + old-app Max guard & Gemini Neon->Deep Think)
 {
-  // Build: 默认 -> Max
+  // Build (new app): 默认 -> Max via 3-stop range slider
   const lvlBtn = new MockEl('button', {}, '默认');
-  const maxOpt = new MockEl('button', { role: 'menuitem' }, 'Max');
+  const slider = new MockEl('input', { type: 'range', min: '0', max: '2' }, '');
+  slider.value = '0';
+  slider.min = '0';
+  slider.max = '2';
+  slider.dispatchEvent = (ev) => { if (ev && ev.type === 'change') { lvlBtn._text = slider.value === '2' ? 'Max' : (slider.value === '1' ? 'Plan' : '默认'); } };
   const overlay = new MockEl('div', { class: 'cdk-overlay-pane' }, '');
   const bRoot = new MockEl('div', { id: 'root' }, '', [lvlBtn, overlay]);
-  lvlBtn.click = () => { lvlBtn.clicked++; overlay.appendChild(maxOpt); };
+  lvlBtn.click = () => { lvlBtn.clicked++; if (!overlay.children.length) overlay.appendChild(slider); };
   const bAdapter = { name: 'AIStudioAdapter', captureComposerSnapshot: () => ({ draft: '' }), insertText: async () => true, submitForm: async () => true };
   const sbB = {
     Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
-    location: { href: 'https://aistudio.google.com/apps/1', pathname: '/apps/1' },
+    location: { href: 'https://aistudio.google.com/apps', pathname: '/apps' },
     document: { title: 'Build', querySelector: (s) => bRoot.querySelector(s), querySelectorAll: (s) => bRoot.querySelectorAll(s), getElementsByTagName: () => new Array(100), dispatchEvent: () => {} },
     window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }), __mcpWatchdog: { getStatus: () => ({ busy: false }), markActivity: () => {} } },
     Rn: { getState: () => ({ getActiveAdapter: () => ({ instance: bAdapter }) }) },
@@ -439,6 +443,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
     an: { getState: () => ({ mcpEnabled: true, preferences: {} }) },
     ve: { flushing: false, chips: [] },
     pr: () => true, $e: () => false, Ir: () => true, Qn: () => false,
+    Event: class MockEvent { constructor(t) { this.type = t; } },
     KeyboardEvent: class MockKeyEvent { constructor(t) { this.type = t; } },
     setTimeout,
   };
@@ -447,7 +452,21 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   const bRes = await sbB.__testHandle('dispatch', { prompt: 'Heavy refactor', thinkingLevel: 'max', injectInstructions: 'never' });
   assert.equal(bRes.ok, true);
   assert.equal(bRes.thinkingLevelChanged, true);
-  assert.equal(maxOpt.clicked, 1);
+  assert.equal(slider.value, '2');
+
+  // Build (existing non-Max app): .mode-callout guard returns max_mode_requires_new_app_or_remix
+  const lvlBtn2 = new MockEl('button', {}, '默认');
+  const callout = new MockEl('div', { class: 'mode-callout' }, 'Max mode is only available in new apps. Remix this app to activate Max mode.');
+  const overlay2 = new MockEl('div', { class: 'cdk-overlay-pane' }, '');
+  const bRoot2 = new MockEl('div', { id: 'root' }, '', [lvlBtn2, overlay2]);
+  lvlBtn2.click = () => { lvlBtn2.clicked++; if (!overlay2.children.length) overlay2.appendChild(callout); };
+  const sbB2 = { ...sbB, document: { title: 'Build', querySelector: (s) => bRoot2.querySelector(s), querySelectorAll: (s) => bRoot2.querySelectorAll(s), getElementsByTagName: () => new Array(100), dispatchEvent: () => {} } };
+  vm.createContext(sbB2);
+  vm.runInContext(fnSource, sbB2);
+  const bRes2 = await sbB2.__testHandle('dispatch', { prompt: 'Try max on old app', thinkingLevel: 'max', injectInstructions: 'never' });
+  assert.equal(bRes2.ok, true);
+  assert.equal(bRes2.thinkingLevelChanged, false);
+  assert.equal(bRes2.thinkingLevelWarning, 'max_mode_requires_new_app_or_remix');
 
   // Gemini: Neon -> Deep Think
   const modeBtn = new MockEl('button', { 'aria-label': '打开模式选择器，当前模式为“Gemini Neon”' }, 'Gemini Neon');

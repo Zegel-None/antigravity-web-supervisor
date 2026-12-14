@@ -125,9 +125,9 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "thinking_level": {
                     "type": "string",
-                    "enum": ["auto", "default", "max", "deep_think", "thinking", "pro", "flash", "neon"],
+                    "enum": ["auto", "default", "plan", "max", "deep_think", "thinking", "pro", "flash", "neon"],
                     "default": "auto",
-                    "description": "Optional reasoning/model tier to switch before sending ('default'/'max' on AI Studio Build; 'deep_think'/'thinking'/'pro'/'flash'/'neon' on Gemini Web; 'auto' keeps current tier).",
+                    "description": "Optional generation/reasoning mode to switch before sending ('default'/'plan'/'max' on AI Studio Build — note Max only works on new /apps or Remixed apps; 'deep_think'/'thinking'/'pro'/'flash'/'neon' on Gemini Web; 'auto' keeps current mode).",
                 },
                 "append_sentinel": {
                     "type": "boolean",

@@ -1019,30 +1019,61 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         }catch{return String(b.textContent||"").replace(/\\s+/g," ").trim();}
       };
       if(pre.channelMode.startsWith("aistudio_build")){
-        const BUILD_LEVELS={default:/默认|Default|Standard|标准/i,max:/\\bMax\\b|Maximum|最高|最大/i,high:/\\bHigh\\b|高/i,low:/\\bLow\\b|低/i};
-        const pat=BUILD_LEVELS[reqThink];
-        if(pat){
+        const BUILD_LEVELS={default:{idx:0,re:/默认|Default/i},plan:{idx:1,re:/\\bPlan\\b|规划/i},max:{idx:2,re:/\\bMax\\b|Maximum|最高/i}};
+        const spec=BUILD_LEVELS[reqThink];
+        if(spec){
           const allBtns=Array.from(document.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtN(b)&&!b.disabled);
           const lvlBtn=allBtns.find(b=>{
             const t=cleanBtnLabel(b);
             const a=String(b.getAttribute("aria-label")||"").trim();
-            return /^(?:默认|Default|Max|Maximum|High|Medium|Low|Off|标准|最高|高|低)$/i.test(t)||/thinking|思考|budget/i.test(a);
+            return /^(?:默认|Default|Plan|PLAN|Max|MAX|Maximum|标准|最高)$/i.test(t)||/generation\\s*mode|thinking|思考/i.test(a);
           });
           if(lvlBtn){
             const cur=cleanBtnLabel(lvlBtn)||String(lvlBtn.getAttribute("aria-label")||"").trim();
             thinkingLevelCurrent=cur;
-            if(pat.test(cur)){
+            if(spec.re.test(cur)){
               thinkingLevelChanged=!1;
             }else{
               lvlBtn.click();
-              const opt=await waitPick(()=>findOverlayOpt(pat),1000);
-              if(opt){
-                opt.click();
-                thinkingLevelChanged=!0;
-                thinkingLevelCurrent=cleanBtnLabel(opt)||String(opt.getAttribute("aria-label")||"").trim();
-                await new Promise(r=>setTimeout(r,200));
+              const findModePopup=()=>{
+                const cands=Array.from(document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], [role="menu"], .mat-mdc-menu-panel')).filter(el=>isVis(el)&&!isExtN(el));
+                return cands.find(el=>el.querySelector('input[type="range"], [role="slider"], .mode-callout')||/Default\\s*mode|Plan\\s*mode|Max\\s*mode|Generation\\s*mode/i.test(el.textContent||""))||null;
+              };
+              const popup=await waitPick(findModePopup,1000);
+              if(popup){
+                const callout=popup.querySelector(".mode-callout");
+                const calloutTxt=String((callout&&callout.textContent)||popup.textContent||"");
+                if(reqThink==="max"&&/Max\\s*mode\\s*is\\s*only\\s*available\\s*in\\s*new\\s*apps|Remix\\s*this\\s*app/i.test(calloutTxt)){
+                  thinkingLevelWarning="max_mode_requires_new_app_or_remix";
+                  try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+                }else{
+                  let switched=!1;
+                  const slider=popup.querySelector('input[type="range"]');
+                  if(slider&&!slider.disabled){
+                    const minV=Number(slider.min||0),maxV=Number(slider.max||2);
+                    const targetV=Math.max(minV,Math.min(maxV,spec.idx));
+                    const setter=typeof HTMLInputElement<"u"&&HTMLInputElement.prototype?Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set:null;
+                    if(setter)setter.call(slider,String(targetV));else slider.value=String(targetV);
+                    slider.dispatchEvent(new Event("input",{bubbles:!0}));
+                    slider.dispatchEvent(new Event("change",{bubbles:!0}));
+                    switched=!0;
+                  }
+                  if(!switched){
+                    const opt=findOverlayOpt(spec.re)||Array.from(popup.querySelectorAll("button, span, div, label")).filter(el=>isVis(el)&&!el.disabled).find(el=>{const t=cleanBtnLabel(el);return t.length<=24&&spec.re.test(t);});
+                    if(opt){opt.click();switched=!0;}
+                  }
+                  if(switched){
+                    await new Promise(r=>setTimeout(r,200));
+                    thinkingLevelChanged=!0;
+                    thinkingLevelCurrent=cleanBtnLabel(lvlBtn)||reqThink;
+                    try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+                  }else{
+                    thinkingLevelWarning="build_thinking_option_not_found:"+reqThink;
+                    try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+                  }
+                }
               }else{
-                thinkingLevelWarning="build_thinking_option_not_found:"+reqThink;
+                thinkingLevelWarning="build_generation_mode_popup_not_found";
                 try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
               }
             }
