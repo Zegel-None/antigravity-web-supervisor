@@ -345,6 +345,28 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(saveBtn.clicked, 1);
   assert.ok(closeBtn.clicked >= 1);
   assert.ok(rootBox.handle);
+
+  // Test G2: Settings dialog opens on Integrations tab -> auto-clicks 'Chat' tab -> finds Custom instructions
+  const gear2 = new MockEl('button', { 'aria-label': '设置' }, '');
+  const chatTab2 = new MockEl('button', {}, 'Chat');
+  const row2 = new MockEl('button', { 'aria-label': 'View or modify system instructions' }, 'Custom instructions');
+  const ta2 = new MockEl('textarea', { id: 'custom-si-textarea' }, '');
+  ta2.value = 'old2';
+  ta2.focus = () => {};
+  const close2 = new MockEl('button', { 'aria-label': '关闭面板' }, '×');
+  const dlg2 = new MockEl('mat-dialog-container', { role: 'dialog' }, 'Integrations', [chatTab2, close2]);
+  const root2 = new MockEl('div', { id: 'root' }, '', [gear2]);
+  gear2.click = () => { gear2.clicked++; if (!root2.children.includes(dlg2)) root2.appendChild(dlg2); };
+  chatTab2.click = () => { chatTab2.clicked++; if (!dlg2.children.includes(row2)) dlg2.appendChild(row2); };
+  row2.click = () => { row2.clicked++; if (!dlg2.children.includes(ta2)) dlg2.appendChild(ta2); };
+  close2.click = () => { close2.clicked++; dlg2.remove(); };
+  const sb2 = { ...sb, document: { title: 'Build', querySelector: (s) => root2.querySelector(s), querySelectorAll: (s) => root2.querySelectorAll(s), getElementsByTagName: () => new Array(100) } };
+  vm.createContext(sb2);
+  vm.runInContext(fnSource, sb2);
+  const gRes2 = await sb2.__testHandle('custom_instructions', { mode: 'get' });
+  assert.equal(gRes2.ok, true);
+  assert.equal(gRes2.instructions, 'old2');
+  assert.equal(chatTab2.clicked, 1);
 }
 
 // Test H: Gemini native '+' menu tool selection (real .gem-menu / .submenu-gem-menu + decoy 主菜单 guard) + start_research intervene

@@ -1487,16 +1487,41 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       hits.sort((a,b)=>a.top-b.top);
       return hits.length?hits[0].b:null;
     };
+    const findChatSettingsTab=()=>{
+      const dialogs=Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]')).filter(d=>isVis(d)&&!isExtEl(d));
+      for(const dlg of dialogs){
+        const tabs=Array.from(dlg.querySelectorAll('button, [role="tab"]')).filter(b=>isVis(b)&&!isExtEl(b)&&!b.disabled);
+        for(const b of tabs){
+          const t=String((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).replace(/\\s+/g," ").trim();
+          if(/^(?:[•·●]\\s*)?(?:Chat|聊天|对话)$/i.test(t)||/\\bChat\\b/i.test(String(b.textContent||"").trim())&&String(b.textContent||"").trim().length<=16)return b;
+        }
+      }
+      return null;
+    };
     let found=findDrawerTextarea();
     if(!found){
       let row=findCustomInstrRow();
       if(!row){
         const gear=findHeaderSettingsGear();
-        if(!gear)return {ok:!1,error:"settings_gear_not_found"};
+        if(!gear){
+          if(getChannelMode()==="aistudio_build_landing")return {ok:!1,error:"custom_instructions_requires_app_page",hint:"Global Custom instructions dialog is only available inside an /apps/<id> page, not on the /apps landing page. Send the first prompt (or open any /apps/<id> tab) and call web_build_instructions again."};
+          return {ok:!1,error:"settings_gear_not_found"};
+        }
         gear.click();
-        row=await waitFor(findCustomInstrRow,3000);
+        row=await waitFor(findCustomInstrRow,1200);
+        if(!row){
+          const chatTab=await waitFor(findChatSettingsTab,1200);
+          if(chatTab){
+            chatTab.click();
+            row=await waitFor(findCustomInstrRow,2200);
+          }
+        }
       }
-      if(!row)return {ok:!1,error:"custom_instructions_row_not_found"};
+      if(!row){
+        await closePanel();
+        if(getChannelMode()==="aistudio_build_landing")return {ok:!1,error:"custom_instructions_requires_app_page",hint:"Global Custom instructions dialog is only available inside an /apps/<id> page, not on the /apps landing page."};
+        return {ok:!1,error:"custom_instructions_row_not_found"};
+      }
       row.click();
       found=await waitFor(findDrawerTextarea,3000);
     }

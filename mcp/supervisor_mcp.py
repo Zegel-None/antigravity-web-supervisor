@@ -317,10 +317,10 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Read or update Google AI Studio Build's GLOBAL 'System Instructions / Custom instructions' "
             "(Settings gear -> Chat settings -> Custom instructions). "
-            "WARNING: This setting is GLOBAL across all AI Studio Build chats! Always use 'set_project' "
-            "before starting a new project's heavy Build run (maintains two clean sections: "
-            "UNIVERSAL_ENGINEERING_RULES + ACTIVE_PROJECT), and call 'clear_project' when finishing or "
-            "switching projects so Project A's rules never leak into Project B."
+            "WARNING: This setting is GLOBAL across all AI Studio Build chats and the Settings dialog only exists inside an /apps/<id> page (not on the /apps landing page). "
+            "Always use 'set_project' before (or right after entering /apps/<id> on) a new project's heavy Build run "
+            "(maintains two clean sections: UNIVERSAL_ENGINEERING_RULES + ACTIVE_PROJECT), and call 'clear_project' "
+            "when finishing or switching projects so Project A's rules never leak into Project B."
         ),
         "inputSchema": {
             "type": "object",
