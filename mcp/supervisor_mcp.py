@@ -612,10 +612,16 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
     state = str(inspect_data.get("state") or "idle")
     wd = inspect_data.get("watchdog") if isinstance(inspect_data.get("watchdog"), dict) else {}
     idle_ms = int(wd.get("idleMs") or 0)
+    last_event = str(wd.get("lastEvent") or "")
     consec_fmt = int(wd.get("consecutiveFormatNudges") or 0)
     consec_err = int(telemetry.get("consecutiveTailErrors") or 0)
     oom_risk = str(inspect_data.get("oomRisk") or "low")
     sentinel = inspect_data.get("sentinel")
+    last_turn_role = str(inspect_data.get("lastTurnRole") or "")
+    if not last_turn_role:
+        turns = inspect_data.get("recentTurns")
+        if isinstance(turns, list) and turns and isinstance(turns[-1], dict):
+            last_turn_role = str(turns[-1].get("role") or "")
 
     if inspect_data.get("envVarRequired") or state == "env_var_required":
         env_vars = inspect_data.get("envVarNames") if isinstance(inspect_data.get("envVarNames"), list) else []
@@ -636,6 +642,13 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
         return ("working_plan_b_pending", "Tool cards/results pending auto-execution or Plan B v3 rescue.")
     if state == "stalled":
         return ("stalled", "Plan B-4 5-minute idle alert triggered; inspect lastAssistantReply and nudge or stop.")
+    if state == "idle" and last_turn_role == "user" and idle_ms >= 35000 and not sentinel:
+        return (
+            "stalled_after_submit",
+            f"Last turn is an unanswered user/tool-result message and worker has been idle for {round(idle_ms/1000,1)}s "
+            f"(lastEvent={last_event or 'unknown'}); page likely dropped generation silently. "
+            "Call web_intervene(action='nudge', message='上一个工具结果已提交，请继续推进。') to resume.",
+        )
     if consec_err >= 3 and (telemetry.get("lastToolCallAgeSec") or 9999) < 300:
         return ("error_loop", f"{consec_err} consecutive WebCodex tool errors in recent telemetry; inspect errors and send a Debug nudge.")
     if sentinel == "BLOCKED":
@@ -803,7 +816,7 @@ def _wait_loop(
         wd = snap.get("watchdog") if isinstance(snap.get("watchdog"), dict) else {}
         telem_live = _read_telemetry_summary(10)
         diag_live, rec_live = _classify_health(snap, telem_live)
-        if diag_live in ("circuit_breaker_tripped", "stalled", "needs_rescue", "quota_exhausted", "mcp_proxy_disconnected", "env_var_required"):
+        if diag_live in ("circuit_breaker_tripped", "stalled", "stalled_after_submit", "needs_rescue", "quota_exhausted", "mcp_proxy_disconnected", "env_var_required"):
             return {
                 "ok": True,
                 "settled": False,
@@ -832,7 +845,7 @@ def _wait_loop(
                 return {
                     "ok": True,
                     "settled": True,
-                    "anomaly": diag in ("blocked_sentinel", "error_loop", "mcp_proxy_disconnected", "quota_exhausted", "env_var_required"),
+                    "anomaly": diag in ("blocked_sentinel", "error_loop", "mcp_proxy_disconnected", "quota_exhausted", "env_var_required", "stalled_after_submit"),
                     "reason": f"settled_{sentinel.lower()}" if sentinel else "settled_idle",
                     "elapsedSec": round(elapsed, 1),
                     "polls": polls,

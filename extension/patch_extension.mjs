@@ -912,11 +912,13 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       const prefs=window.__mcpAutomationState||(st&&st.preferences)||null;
       autoSettings={mcpEnabled:st?st.mcpEnabled!==!1:!0,autoExecute:!!(prefs&&prefs.autoExecute),autoInsert:!!(prefs&&prefs.autoInsert),autoSubmit:!!(prefs&&prefs.autoSubmit)};
     }catch{}
-    const maxTurns=opts&&opts.summaryOnly?1:Math.max(1,Math.min(12,Number(opts&&opts.recentTurns)||3));
+    const maxTurns=opts&&opts.summaryOnly?2:Math.max(1,Math.min(12,Number(opts&&opts.recentTurns)||3));
     const {totalTurnNodes,recentTurns}=collectTurns(root,mode,maxTurns);
     const turnCount=Math.max(totalTurnNodes,resultCount);
     const domNodes=document.getElementsByTagName("*").length;
     const oomRisk=(mode.startsWith("aistudio_build")&&(turnCount>=85||domNodes>=45000))?"high":(mode.startsWith("aistudio_build")&&(turnCount>=60||domNodes>=25000))?"medium":"low";
+    const lastTurn=recentTurns.length?recentTurns[recentTurns.length-1]:null;
+    const lastTurnRole=lastTurn?lastTurn.role:null;
     const lastAsst=[...recentTurns].reverse().find(t=>t.role==="assistant")||null;
     const lastAssistantReply=lastAsst?lastAsst.text:"";
     const {sentinel,sentinelReason}=parseSentinel(lastAssistantReply);
@@ -948,6 +950,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       sentinelReason,
       envVarRequired,
       envVarNames,
+      lastTurnRole,
       lastReplyLen:lastAssistantReply.length,
       lastReplyTail:lastAssistantReply.slice(-300)
     };
