@@ -874,7 +874,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
           const card=inp.closest("form, section, mat-card, .env-var-prompt, div");
           if(card){
             const ct=String(card.textContent||"");
-            if(/Enter\\s+your\\s+environment\\s+variable|输入(?:您的)?环境变量|Apply/i.test(ct)){envCard=card;break;}
+            if(/Enter\\s+your\\s+environment\\s+variable|输入(?:您的)?环境变量|Apply|应用/i.test(ct)){envCard=card;break;}
           }
         }
         if(!envCard){
@@ -1020,14 +1020,14 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         }catch{return String(b.textContent||"").replace(/\\s+/g," ").trim();}
       };
       if(pre.channelMode.startsWith("aistudio_build")){
-        const BUILD_LEVELS={default:{idx:0,re:/默认|Default/i},plan:{idx:1,re:/\\bPlan\\b|规划/i},max:{idx:2,re:/\\bMax\\b|Maximum|最高/i}};
+        const BUILD_LEVELS={default:{idx:0,re:/默认|Default|标准/i},plan:{idx:1,re:/\\bPlan\\b|规划|计划/i},max:{idx:2,re:/\\bMax\\b|Maximum|最高|最大|极限/i}};
         const spec=BUILD_LEVELS[reqThink];
         if(spec){
           const allBtns=Array.from(document.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtN(b)&&!b.disabled);
           const lvlBtn=document.querySelector("button.mode-selector-button, button.mode-trigger")||allBtns.find(b=>{
             const t=cleanBtnLabel(b);
             const a=String(b.getAttribute("aria-label")||"").trim();
-            return /^(?:默认|Default|Plan|PLAN|Max|MAX|Maximum|标准|最高)(?:\\s*(?:mode|模式))?$/i.test(t)||/generation\\s*mode|thinking|思考/i.test(a);
+            return /^(?:默认|Default|Plan|PLAN|规划|计划|Max|MAX|Maximum|标准|最高|最大|极限)(?:\\s*(?:mode|模式))?$/i.test(t)||/generation\\s*mode|生成模式|thinking|思考/i.test(a);
           });
           if(lvlBtn){
             const cur=cleanBtnLabel(lvlBtn)||String(lvlBtn.getAttribute("aria-label")||"").trim();
@@ -1038,7 +1038,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
               lvlBtn.click();
               const findModePopup=()=>{
                 const cands=Array.from(document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], [role="menu"], .mat-mdc-menu-panel')).filter(el=>isVis(el)&&!isExtN(el));
-                return cands.find(el=>el.querySelector('input[type="range"], [role="slider"], .mode-callout')||/Default\\s*mode|Plan\\s*mode|Max\\s*mode|Generation\\s*mode/i.test(el.textContent||""))||null;
+                return cands.find(el=>el.querySelector('button.mode-stop, input[type="range"], [role="slider"], .mode-callout')||/Default\\s*mode|Plan\\s*mode|Max\\s*mode|Generation\\s*mode|默认模式|计划模式|规划模式|最大模式|生成模式/i.test(el.textContent||""))||null;
               };
               const closePopup=(pop)=>{
                 try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
@@ -1052,12 +1052,15 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
               if(popup){
                 const callout=popup.querySelector(".mode-callout");
                 const calloutTxt=String((callout&&callout.textContent)||popup.textContent||"");
-                if(reqThink==="max"&&/Max\\s*mode\\s*is\\s*only\\s*available\\s*in\\s*new\\s*apps|Remix\\s*this\\s*app/i.test(calloutTxt)){
+                const modeStops=Array.from(popup.querySelectorAll("button.mode-stop")).filter(isVis);
+                const maxStopDisabled=modeStops.length>=3&&(modeStops[2].disabled||modeStops[2].getAttribute("aria-disabled")==="true");
+                if(reqThink==="max"&&(maxStopDisabled||!!callout||/Max\\s*mode\\s*is\\s*only\\s*available\\s*in\\s*new\\s*apps|Remix\\s*this\\s*app|仅(?:适用于|在)新应用|复制应用以启用/i.test(calloutTxt))){
                   thinkingLevelWarning="max_mode_requires_new_app_or_remix";
                   closePopup(popup);
                 }else{
                   let switched=!1;
-                  const directBtn=Array.from(popup.querySelectorAll("button.mode-stop, button")).filter(el=>isVis(el)&&!el.disabled&&el.getAttribute("aria-disabled")!=="true").find(el=>{const t=cleanBtnLabel(el);return t.length<=24&&spec.re.test(t);});
+                  const directBtn=Array.from(popup.querySelectorAll("button.mode-stop, button")).filter(el=>isVis(el)&&!el.disabled&&el.getAttribute("aria-disabled")!=="true").find(el=>{const t=cleanBtnLabel(el);return t.length<=24&&spec.re.test(t);})
+                    ||(modeStops.length===3&&modeStops[spec.idx]&&!modeStops[spec.idx].disabled&&modeStops[spec.idx].getAttribute("aria-disabled")!=="true"?modeStops[spec.idx]:null);
                   if(directBtn){
                     directBtn.click();
                     switched=!0;
