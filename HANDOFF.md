@@ -40,11 +40,11 @@ MCP-SuperAssistant-G v0.3.0 patched by extension/patch_extension.mjs
 | `extension/patch_extension.mjs` | Idempotent v0.3.0 patcher for upstream `MCP-SuperAssistant-G` (content script bundle + background service worker) | Accepts `--ext-dir` / `MCP_EXT_DIR`; creates pristine `.supervisor-backups/*.v0.3.0.bak` on first run; applies 18 exact-anchor patches and runs `node --check` on both outputs. |
 | `hooks/orchestrator_guard.py` | Conversation-scoped 0%-coding Orchestrator Lock for Antigravity (`hooks.json`) | Stores per-conversation state in `<artifactDirectoryPath>/scratch/orchestrator_mode.json`. **Critical invariant**: `PreToolUse` and `Stop` MUST always return `{"decision": "allow"}` (never `{}`) when permitting. |
 | `skills/web-worker-supervisor/SKILL.md` | Antigravity Skill governing dual-channel dispatch, secondary-monitor layout, heartbeat wakeups, quota failover, and native web features | Must remain domain-agnostic and pass `agnix --target antigravity` with 0 errors. |
-| `skills/web-orchestrated-goal/SKILL.md` | Antigravity Skill turning ordinary goals/prompts into compaction-resilient web-orchestrated `/goal` blueprints | Documents Step 0 upstream check, 4-piece core stack (`openspec`/`specify`, `bd`, `gitnexus`, Red-Green TDD + `rtk`), and dual-quota hard-stop. |
+| `skills/web-orch/SKILL.md` | Dual-mode `/web-orch` slash command skill (old-chat handoff + minimal launch prompt; new-chat lock + orchestrator launch) | Keeps launch prompts concise (5 mandatory items only) and passes `agnix --target antigravity` with 0 errors. |
 | `scripts/install.ps1` | Windows setup helper (pip deps, skills install, extension patch, tests, config snippet output) | Never silently overwrites user's existing `mcp_config.json` or `hooks.json`; prints merged snippets with resolved paths. |
 | `scripts/check_toolchain_updates.ps1` | Zero-rate-limit upstream version checker (GitHub `/releases/latest` HEAD redirect + npm registry) | Never auto-overwrites patched `MCP-SuperAssistant-G` even with `-AutoUpgrade`. |
 | `tests/test_supervisor_bridge.mjs` | 11 VM-isolated behavioral tests directly extracting `__mcpSupervisorHandleCmd` from patched extension bundle | Covers inspect/dispatch/draft guard, Plan B rescue, `.bubble` turn splitting, sentinel backtick stripping, Gemini UI chrome stripping, AI Studio `custom_instructions`, Gemini `.gem-menu` + decoy `主菜单` guard, `envVarRequired` Secrets prompt detection, Build `Max` & Gemini `Deep Think` switching, and `extract_media`. |
-| `tests/test_orchestrator_guard.py` | 14 behavioral tests for `hooks/orchestrator_guard.py` | Covers conversation isolation, source-edit deny, plan/doc allow, chained shell write deny, `call_mcp_tool` code-write deny, path traversal deny, `/compact` re-anchor, 1-turn bypass, and negation guard. |
+| `tests/test_orchestrator_guard.py` | 16 behavioral tests for `hooks/orchestrator_guard.py` | Covers conversation isolation, source-edit deny, plan/doc allow, chained shell write deny, `call_mcp_tool` code-write deny, path traversal deny, `/compact` re-anchor, 1-turn bypass, negation guard, mid-sentence non-trigger guard, and `/web-orch` old-chat vs new-chat trigger precision. |
 
 ### Key Patterns Discovered
 
@@ -168,5 +168,5 @@ node tests/test_supervisor_bridge.mjs --ext-dir "<path-to-patched-mcp-superassis
 
 # 4. Skills lint check (expected: 0 errors, 0 warnings)
 agnix --target antigravity skills/web-worker-supervisor/SKILL.md
-agnix --target antigravity skills/web-orchestrated-goal/SKILL.md
+agnix --target antigravity skills/web-orch/SKILL.md
 ```

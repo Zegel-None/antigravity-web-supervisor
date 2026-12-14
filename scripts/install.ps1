@@ -33,7 +33,7 @@ if ($InstallDeps) {
 
 if ($InstallSkills) {
   Write-Host "`n[2/4] Installing Antigravity Skills to $SkillsDestRoot..." -ForegroundColor Yellow
-  foreach ($skillName in @('web-worker-supervisor', 'web-orchestrated-goal')) {
+  foreach ($skillName in @('web-worker-supervisor', 'web-orch')) {
     $src = Join-Path $RepoRoot "skills\$skillName\SKILL.md"
     $dstDir = Join-Path $SkillsDestRoot $skillName
     New-Item -ItemType Directory -Force -Path $dstDir | Out-Null

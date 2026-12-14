@@ -144,7 +144,32 @@ def main() -> None:
         })
         assert r_chain.get("decision") == "deny"
 
-    print("ALL ORCHESTRATOR GUARD TESTS PASSED (14/14)!")
+        # 15. Casual mid-sentence mention MUST NOT falsely lock a normal conversation
+        art_c = str(Path(tmp) / "conv-c")
+        r_casual = invoke({
+            "hookEventName": "PreInvocation", "conversationId": "c", "artifactDirectoryPath": art_c,
+            "invocationNum": 0, "initialNumSteps": 2,
+            "lastUserInput": "我觉得可以加一个斜杠命令，里面写这个提示词，就是开启网页编排模式。",
+        })
+        assert r_casual == {}, f"Mid-sentence mention must not lock, got {r_casual}"
+        assert invoke({"hookEventName": "PreToolUse", "conversationId": "c", "artifactDirectoryPath": art_c, "toolCall": {"name": "edit_file", "args": {"Path": "D:/proj/src/app.py"}}}) == {"decision": "allow"}
+
+        # 16. /web-orch handoff in old chat MUST NOT lock; line-start /goal /web-orch MUST lock
+        r_ho = invoke({
+            "hookEventName": "PreInvocation", "conversationId": "c", "artifactDirectoryPath": art_c,
+            "invocationNum": 0, "initialNumSteps": 4,
+            "lastUserInput": "/web-orch 写个 handoff 给新对话",
+        })
+        assert r_ho == {}, f"Old-chat handoff invocation must not lock, got {r_ho}"
+        r_slash_on = invoke({
+            "hookEventName": "PreInvocation", "conversationId": "c", "artifactDirectoryPath": art_c,
+            "invocationNum": 0, "initialNumSteps": 6,
+            "lastUserInput": "/goal /web-orch\n按 HANDOFF.md 继续推进",
+        })
+        assert "已为当前对话开启" in r_slash_on["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert invoke({"hookEventName": "PreToolUse", "conversationId": "c", "artifactDirectoryPath": art_c, "toolCall": {"name": "edit_file", "args": {"Path": "D:/proj/src/app.py"}}}).get("decision") == "deny"
+
+    print("ALL ORCHESTRATOR GUARD TESTS PASSED (16/16)!")
 
 
 if __name__ == "__main__":

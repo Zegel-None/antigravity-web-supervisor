@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 ACTIVATE_PATTERNS = (
+    "/web-orch",
+    "/web-orchestrator",
     "开启网页编排模式",
     "进入网页编排模式",
     "启用网页编排模式",
@@ -35,6 +37,14 @@ ACTIVATE_PATTERNS = (
     "web orchestrator mode on",
     "enable web orchestrator",
 )
+
+OLD_CHAT_HANDOFF_INTENT_RE = re.compile(
+    r"(?:写(?:一个|个|份)?\s*handoff|生成(?:一个|个|份)?\s*handoff|做(?:一个|个|份)?\s*handoff|"
+    r"交接(?:文件|文档|给新对话)|写交接|生成交接|导出交接|准备(?:换|开)新对话|生成(?:启动)?提示词)",
+    re.IGNORECASE,
+)
+
+LEADING_SLASH_PREFIX_RE = re.compile(r"^(?:/(?:goal|boost|plan|teamwork)\s+)+", re.IGNORECASE)
 
 DEACTIVATE_PATTERNS = (
     "关闭网页编排模式",
@@ -154,6 +164,29 @@ def _save_state(path: Path | None, state: dict[str, Any]) -> None:
             pass
 
 
+def _is_intentional_activate(text: str) -> bool:
+    """Only activate when a trigger starts a line (optionally after /goal etc.), avoiding casual mid-sentence mentions."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Strip optional leading slash prefixes like `/goal /web-orch` or `/goal 开启网页编排模式`
+        cleaned = LEADING_SLASH_PREFIX_RE.sub("", line).strip()
+        low = cleaned.lower()
+        for p in ACTIVATE_PATTERNS:
+            pl = p.lower()
+            if low.startswith(pl):
+                # Ensure clean boundary after slash commands (e.g. /web-orch followed by space/punctuation/EOL)
+                rest = cleaned[len(p):]
+                if p.startswith("/") and rest and not re.match(r"^[\s,，。：:！!？?（(]", rest):
+                    continue
+                # If user invoked /web-orch strictly to generate a handoff in an old chat, do NOT lock the old chat
+                if p.startswith("/") and OLD_CHAT_HANDOFF_INTENT_RE.search(rest):
+                    return False
+                return True
+    return False
+
+
 def _contains_any(text: str, phrases: tuple[str, ...]) -> bool:
     low = text.lower()
     for p in phrases:
@@ -262,7 +295,7 @@ def _handle_pre_invocation(payload: dict[str, Any], spath: Path | None) -> dict[
                     }
                 return {}
 
-            if _contains_any(user_input, ACTIVATE_PATTERNS):
+            if _is_intentional_activate(user_input):
                 state["enabled"] = True
                 state["activatedAt"] = time.time()
                 state.setdefault("boundWorkers", {})

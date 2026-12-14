@@ -55,15 +55,15 @@ flowchart LR
 
 ### 3. 会话级防越权编排锁（`hooks/orchestrator_guard.py`）
 - **默认完全静默**：普通对话零影响。
-- **按需激活**：在任意 Antigravity 对话里发一句 `开启网页编排模式`，仅锁定当前对话：
+- **按需激活（行首精确触发，不误触闲聊）**：在任意 Antigravity 对话首行顶格输入 `/web-orch` 或 `开启网页编排模式`（可前置 `/goal`），仅锁定当前对话：
   - 物理拦截 `write_file` / `edit_file` / 写源码类 Shell 命令 / 写代码类 MCP 工具；
   - 放行计划文档（`PLAN*.md`、`HANDOFF*.md`、`ORCHESTRATOR_MISSION.md`、`docs/*.md`）与只读/测试命令（`git diff`、`pytest`、`rg` 等）；
   - 检测到 `/compact` 上下文压缩后，自动重新注入角色提醒与已绑定的标签页 ID。
 - **随时解锁**：`临时放行本地修改`（单轮临时放行，下一轮自动重新上锁）；`关闭网页编排模式`（永久关闭本对话锁定）。
 
 ### 4. 配套 Antigravity Skills（`skills/`）
+- `web-orch`（斜杠命令 `/web-orch`）：双态启动器——在旧对话里自动按 `session-handoff` 写 `HANDOFF.md` + 生成极简新对话启动词；在新对话里直接触发物理编排锁、核验 `HANDOFF.md` 并开工。
 - `web-worker-supervisor`：双通道调度手册、副屏固定布局规范、定时唤醒巡检、双池额度切换与耗尽硬停机制、AI 间多模态沟通策略。
-- `web-orchestrated-goal`：把普通需求/长程 `/goal` 改造成抗压缩、波次化施工蓝图的模板与检查清单。
 
 ---
 
@@ -95,9 +95,9 @@ cd antigravity-web-supervisor
 ```
 脚本会自动完成：
 1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
-2. 将 `web-worker-supervisor` 与 `web-orchestrated-goal` 两个 Skill 安装到 `~/.gemini/config/skills/`；
+2. 将 `web-worker-supervisor` 与 `web-orch`（`/web-orch` 斜杠命令）两个 Skill 安装到 `~/.gemini/config/skills/`；
 3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
-4. 运行 14 项 Hook 单元测试 + 11 项扩展 VM 单元测试；
+4. 运行 16 项 Hook 单元测试 + 11 项扩展 VM 单元测试；
 5. 输出带本机绝对路径的配置片段。
 
 完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
@@ -148,7 +148,7 @@ cd antigravity-web-supervisor
 ├── mcp/supervisor_mcp.py                 # 无状态 Antigravity MCP Server (9 个 web_* 工具)
 ├── hooks/orchestrator_guard.py           # Antigravity 会话级防越权编排锁
 ├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁脚本
-├── skills/                               # Antigravity Skills (web-worker-supervisor / web-orchestrated-goal)
+├── skills/                               # Antigravity Skills (web-orch / web-worker-supervisor)
 ├── config/                               # mcp_config / hooks / proxy 配置示例
 ├── scripts/                              # install.ps1 / check_toolchain_updates.ps1 / analyze_telemetry.py
 └── tests/                                # 14 项 Hook 测试 + 8 项扩展 VM 测试
