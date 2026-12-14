@@ -718,30 +718,99 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     }catch{return!0}
   };
   const findStopBtn=(adapter)=>{
+    const isValidStop=(b)=>!!(b&&isVis(b)&&!b.closest('#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, mat-dialog-container, [role="dialog"], .cdk-overlay-container'));
     try{
       if(typeof pr==="function"&&pr()&&typeof _d==="function"){
         const b=_d();
-        if(b&&isVis(b))return b;
+        if(isValidStop(b))return b;
       }
     }catch{}
     try{
       if(adapter&&typeof adapter.findVisibleStopControl==="function"){
         const ctx=typeof adapter.resolveComposerContext==="function"?adapter.resolveComposerContext():null;
         const b=adapter.findVisibleStopControl((ctx&&ctx.root)||document);
-        if(b&&isVis(b))return b;
+        if(isValidStop(b))return b;
       }
     }catch{}
     try{
-      const STOP_RE=/\\b(?:stop|cancel)\\b|停止|取消/i;
+      const STOP_RE=/\\bstop(?:\\s+(?:generating|response|answer|research))?\\b|停止(?:生成|回答|研究)?/i;
       const cands=document.querySelectorAll('button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i], [data-test-id*="stop"]');
       for(const b of cands){
-        if(!isVis(b))continue;
-        if(b.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar"))continue;
+        if(!isValidStop(b))continue;
         const lbl=((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).trim();
         if(STOP_RE.test(lbl)||b.classList.contains("stop-button")||b.classList.contains("stop-generating"))return b;
       }
     }catch{}
     return null;
+  };
+  const extractImmersivePanel=(mode)=>{
+    if(mode!=="gemini")return {hasImmersivePanel:!1,immersiveTitle:"",immersiveText:"",isCode:!1};
+    const isExt=(el)=>!!(el&&el.closest('#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, mat-dialog-container, [role="dialog"]'));
+    const readCleanPanel=(el)=>{
+      try{
+        const body=el.querySelector('message-content, .markdown-main-panel, .markdown, [class*="markdown"], .ProseMirror, .cm-content, article')||el;
+        const clone=body.cloneNode(!0);
+        clone.querySelectorAll('.cdk-visually-hidden, .visually-hidden, .sr-only, [aria-hidden="true"], button, mat-icon, svg, script, style, nav, [class*="toolbar"], [class*="action-bar"], #mcp-button-wrapper, #mcp-popover-container').forEach(n=>n.remove());
+        clone.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,tr,pre,blockquote,br,div').forEach(n=>{
+          if(n.tagName==="BR")n.replaceWith(document.createTextNode("\\n"));
+          else if(/^(?:H[1-6]|P|LI|TR|PRE|BLOCKQUOTE)$/.test(n.tagName)){
+            n.appendChild(document.createTextNode("\\n"));
+          }
+        });
+        return String(clone.textContent||"").replace(/\\r\\n/g,"\\n").replace(/[ \\t]+\\n/g,"\\n").replace(/\\n{3,}/g,"\\n\\n").trim();
+      }catch{
+        return String(el.innerText||el.textContent||"").trim();
+      }
+    };
+    const sels=[
+      'deep-research-immersive-panel',
+      'immersive-panel',
+      'extended-response-panel',
+      'code-immersive-panel',
+      '.immersive-editor',
+      '.canvas-container',
+      '[data-test-id*="immersive-panel"]',
+      '[data-test-id*="deep-research-panel"]',
+      '[data-test-id*="canvas"]',
+      '[class*="immersive-panel"]',
+      '[class*="deep-research-panel"]',
+      '.cm-content'
+    ];
+    let bestEl=null,bestTxt="",bestIsCode=!1;
+    for(const sel of sels){
+      let list=[];
+      try{list=Array.from(document.querySelectorAll(sel));}catch{}
+      for(const el of list){
+        if(!isVis(el)||isExt(el))continue;
+        const txt=readCleanPanel(el);
+        if(txt.length>bestTxt.length&&txt.length>=20){
+          bestEl=el;bestTxt=txt;
+          bestIsCode=sel==='code-immersive-panel'||sel==='.cm-content'||!!el.querySelector('.cm-content, code-editor');
+        }
+      }
+    }
+    if(!bestEl&&typeof window!=="undefined"&&window.innerWidth>0){
+      try{
+        const cands=Array.from(document.querySelectorAll('article, section, [role="complementary"], [class*="immersive"], [class*="panel"], [class*="report"], [class*="document"]'));
+        for(const el of cands){
+          if(!isVis(el)||isExt(el)||el.closest('chat-window, user-query, model-response, ms-code-assistant-chat'))continue;
+          const r=typeof el.getBoundingClientRect==="function"?el.getBoundingClientRect():null;
+          if(!r||r.width<240||r.height<240||r.left<window.innerWidth*0.30)continue;
+          const txt=readCleanPanel(el);
+          if(txt.length>=400&&txt.length>bestTxt.length){
+            bestEl=el;bestTxt=txt;bestIsCode=!1;
+          }
+        }
+      }catch{}
+    }
+    if(!bestEl||!bestTxt)return {hasImmersivePanel:!1,immersiveTitle:"",immersiveText:"",isCode:!1};
+    let title="";
+    try{
+      const h=bestEl.querySelector('h1, h2, [class*="title"], header');
+      if(h)title=String(h.textContent||"").replace(/\\s+/g," ").trim().slice(0,120);
+    }catch{}
+    if(!title)title=bestTxt.split("\\n")[0].slice(0,120);
+    return {hasImmersivePanel:!0,immersiveTitle:title,immersiveText:bestTxt,isCode:bestIsCode};
   };
   const getChatRoot=()=>{
     try{
@@ -922,6 +991,10 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const lastAsst=[...recentTurns].reverse().find(t=>t.role==="assistant")||null;
     const lastAssistantReply=lastAsst?lastAsst.text:"";
     const {sentinel,sentinelReason}=parseSentinel(lastAssistantReply);
+    const imm=extractImmersivePanel(mode);
+    const effStopVisible=(mode==="gemini"&&turnCount===0&&!(wd&&wd.hasSessionActivity))?!1:stopVisible;
+    const effBusy=!!(effStopVisible||(wd&&wd.busy&&!(mode==="gemini"&&turnCount===0&&!wd.hasSessionActivity))||runningExecCards>0||loadingPanels>0||(window.__mcpExecPending||0)>0);
+    const effState=(mode==="gemini"&&turnCount===0&&!(wd&&wd.hasSessionActivity)&&state==="generating")?"idle":state;
     const out={
       ok:!0,
       site:(adapter&&adapter.name)||mode,
@@ -929,9 +1002,9 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       url:location.href,
       title:document.title,
       ts:Date.now(),
-      state,
-      busy,
-      stopVisible,
+      state:effState,
+      busy:effBusy,
+      stopVisible:effStopVisible,
       mcpConnected:mcpStatus==="connected",
       mcpStatus,
       autoSettings,
@@ -951,12 +1024,18 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       envVarRequired,
       envVarNames,
       lastTurnRole,
+      hasImmersivePanel:imm.hasImmersivePanel,
+      immersiveTitle:imm.immersiveTitle,
+      immersiveLen:imm.immersiveText.length,
       lastReplyLen:lastAssistantReply.length,
       lastReplyTail:lastAssistantReply.slice(-300)
     };
     if(!(opts&&opts.summaryOnly)){
       out.recentTurns=recentTurns;
       out.lastAssistantReply=lastAssistantReply;
+      if(imm.hasImmersivePanel){
+        out.immersiveReportText=imm.immersiveText.length<=48000?imm.immersiveText:(imm.immersiveText.slice(0,48000)+"\\n...[truncated "+(imm.immersiveText.length-48000)+" chars; use web_download_media for full file]...");
+      }
     }
     return out;
   };
@@ -1337,10 +1416,27 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const sub=String(pl.interveneAction||pl.action||"").toLowerCase();
     const adapter=await getAdapter();
     if(sub==="stop"){
+      const clickCancelConfirm=()=>{
+        const dlgs=Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]')).filter(isVis);
+        for(const dlg of dlgs){
+          const btns=Array.from(dlg.querySelectorAll("button")).filter(b=>isVis(b)&&!b.disabled);
+          for(const b of btns){
+            const t=String((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).trim();
+            if(/是[，,]?\\s*取消|Yes[,.]?\\s*cancel|Confirm\\s*cancel|Cancel\\s*response/i.test(t)){
+              b.click();
+              return !0;
+            }
+          }
+        }
+        return !1;
+      };
+      if(clickCancelConfirm())return {ok:!0,stopped:!0,confirmedDialog:!0};
       const btn=findStopBtn(adapter);
       if(!btn)return {ok:!0,stopped:!1,reason:"no_visible_stop_button"};
       btn.click();
-      return {ok:!0,stopped:!0};
+      await new Promise(r=>setTimeout(r,300));
+      const confirmedDialog=clickCancelConfirm();
+      return {ok:!0,stopped:!0,confirmedDialog};
     }
     if(sub==="dismiss_alert"){
       if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.dismissAlert==="function")window.__mcpWatchdog.dismissAlert();
@@ -1636,18 +1732,18 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       const mime=(resp.headers&&resp.headers.get("content-type")||fallbackMime||"application/octet-stream").split(";")[0].trim();
       return {mimeType:mime,dataBase64:bytesToBase64(new Uint8Array(buf)),sizeBytes:buf.byteLength};
     };
+    const mode=getChannelMode();
     if(includeCanvas&&items.length<maxItems){
-      const canvasPanel=document.querySelector('immersive-panel, code-immersive-panel, .immersive-editor, .canvas-container, [data-test-id*="canvas"], .cm-content');
-      if(canvasPanel&&isVis(canvasPanel)&&!isExtEl(canvasPanel)){
-        const txt=String(canvasPanel.innerText||canvasPanel.textContent||"").trim();
-        if(txt.length>=20){
-          const isHtml=/<!doctype\\s+html|<html[\\s>]/i.test(txt);
-          const ext=isHtml?"html":(/\\b(?:import|export|function|const)\\b/.test(txt)?"tsx":"md");
-          items.push({kind:"canvas",fileName:"canvas_export."+ext,mimeType:isHtml?"text/html":"text/plain",sizeBytes:txt.length,textContent:txt});
-        }
+      const imm=extractImmersivePanel(mode==="gemini"?"gemini":"gemini");
+      if(imm.hasImmersivePanel&&imm.immersiveText.length>=20){
+        const txt=imm.immersiveText;
+        const isHtml=/<!doctype\\s+html|<html[\\s>]/i.test(txt);
+        const looksCode=imm.isCode||/^\\s*(?:import\\s+\\{|export\\s+(?:default\\s+)?function|const\\s+\\w+\\s*=)/m.test(txt.slice(0,400));
+        const ext=isHtml?"html":(looksCode?"tsx":"md");
+        const fname=ext==="md"?"immersive_report.md":("canvas_export."+ext);
+        items.push({kind:"canvas",fileName:fname,mimeType:isHtml?"text/html":"text/markdown",sizeBytes:txt.length,textContent:txt,title:imm.immersiveTitle});
       }
     }
-    const mode=getChannelMode();
     const scopeNodes=mode==="gemini"?Array.from(root.querySelectorAll("model-response")):Array.from(root.querySelectorAll(".bubble:not(.user), [data-turn-role='model']"));
     const targetScope=scopeNodes.length?scopeNodes[scopeNodes.length-1]:root;
     const seenUrls=new Set();
