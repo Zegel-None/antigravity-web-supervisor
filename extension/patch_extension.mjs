@@ -1,0 +1,1813 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+function parseArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) return process.argv[idx + 1];
+  const prefix = `${flag}=`;
+  const eq = process.argv.find((a) => a.startsWith(prefix));
+  return eq ? eq.slice(prefix.length) : '';
+}
+
+const extDirArg = parseArg('--ext-dir') || process.env.MCP_EXT_DIR || '';
+if (!extDirArg) {
+  console.error('Usage: node extension/patch_extension.mjs --ext-dir <path-to-MCP-SuperAssistant-G-unpacked-dir> [--backup-dir <dir>]');
+  console.error('   or: MCP_EXT_DIR=<path> node extension/patch_extension.mjs');
+  process.exit(1);
+}
+const EXT_DIR = path.resolve(extDirArg);
+const BACKUP_DIR = path.resolve(parseArg('--backup-dir') || process.env.MCP_EXT_BACKUP_DIR || path.join(EXT_DIR, '.supervisor-backups'));
+fs.mkdirSync(BACKUP_DIR, { recursive: true });
+
+const EXT_BUNDLE = path.join(EXT_DIR, 'content', 'index.iife.js');
+const BACKUP_BUNDLE = path.join(BACKUP_DIR, 'index.iife.js.v0.3.0.bak');
+if (!fs.existsSync(EXT_BUNDLE)) {
+  console.error(`Extension bundle not found: ${EXT_BUNDLE}`);
+  process.exit(1);
+}
+if (!fs.existsSync(BACKUP_BUNDLE)) {
+  fs.copyFileSync(EXT_BUNDLE, BACKUP_BUNDLE);
+  console.log(`Created pristine backup: ${BACKUP_BUNDLE}`);
+}
+
+const sourcePath = fs.existsSync(BACKUP_BUNDLE) ? BACKUP_BUNDLE : EXT_BUNDLE;
+let code = fs.readFileSync(sourcePath, 'utf8').replace(/^\uFEFF/, '');
+
+function replaceExact(label, target, replacement) {
+  const first = code.indexOf(target);
+  if (first === -1) {
+    throw new Error(`[${label}] Target anchor not found`);
+  }
+  const second = code.indexOf(target, first + target.length);
+  if (second !== -1) {
+    throw new Error(`[${label}] Target anchor is not unique (found at ${first} and ${second})`);
+  }
+  code = code.slice(0, first) + replacement + code.slice(first + target.length);
+  console.log(`Applied ${label} @ ${first}`);
+}
+
+// Patch 1: Register full-power WebCodex core tools + render_pdf_pages & read_media in TOOL INDEX (tS)
+replaceExact(
+  'Patch 1 (TOOL INDEX core tools tS)',
+  'tS=["list_projects","work_on_project","search_project_texts","read_files","run_shell"]',
+  'tS=["list_projects","work_on_project","search_project_texts","search_file_context","read_files","edit_project_files","run_shell","run_script","list_jobs","observe_jobs","wait_for_job_readiness","review_changes","project_validate","project_build","project_format","render_pdf_pages","read_media"]'
+);
+
+// Patch 1b: Add visual/PDF inspection rule to WEBCODEX RULES (O2, hh, eS)
+const RULES_TARGET = `O2=["edit_project_files","run_shell","run_script","work_on_project","list_projects","search_project_texts","read_files"],_2=(o,r)=>{if(o===r)return{prefix:"",full:o};for(const e of[".","__"]){const n=\`\${e}\${r}\`;if(o.endsWith(n)&&o.length>n.length)return{prefix:o.slice(0,-n.length),full:o}}return null},hh=o=>{var x;if(!o||o.length===0)return null;const r=new Map;for(const S of o){const E=(x=S==null?void 0:S.name)==null?void 0:x.trim();if(E)for(const A of O2){const k=_2(E,A);if(!k)continue;const N=r.get(k.prefix)??new Map;(!N.has(A)||E<N.get(A))&&N.set(A,k.full),r.set(k.prefix,N)}}const e=S=>!!(S&&(S.has("edit_project_files")||S.has("search_project_texts")||S.has("read_files")||S.has("run_shell")||S.has("run_script"))),n=[...r.entries()].filter(([S,E])=>/^(?:mcp__)?webcodex$/i.test(S)&&e(E)).map(([,S])=>S),a=[...r.entries()].filter(([S,E])=>S===""&&e(E)&&!!E.has("run_shell")&&(E.has("work_on_project")||E.has("list_projects"))).map(([,S])=>S),s=n.length?n:a;if(s.length!==1)return null;const u=s[0],d=u.get("edit_project_files"),f=u.get("run_shell"),h=u.get("run_script"),m=u.get("search_project_texts"),b=u.get("read_files");return!d&&!f&&!h&&!m&&!b?null:{...d?{editProjectFiles:d}:{},...f?{runShell:f}:{},...h?{runScript:h}:{},...m?{searchProjectTexts:m}:{},...b?{readFiles:b}:{}}},eS=o=>{const r=hh(o);if(!r)return"";const e=[],n=[];if(r.searchProjectTexts&&n.push(\`In \\\`\${r.searchProjectTexts}\\\`, start from \\\`{project, queries: [{pattern, path?}]}\\\` (keep \\\`path\\\` inside \\\`queries[]\\\`; use only schema-declared top-level fields; omit \\\`context_before\\\`/\\\`context_after\\\`, <=5 only for unique defs).\`),r.readFiles&&n.push(\`Combine needed file ranges into one \\\`\${r.readFiles}\\\` call (use \\\`start_line\\\`+\\\`limit\\\`, not \\\`end_line\\\`; targeted when scouting; full context for files you edit); never re-read unchanged code.\`),n.length>0&&e.push(\`- \${n.join(" ")}\`),r.editProjectFiles&&e.push(\`- \\\`\${r.editProjectFiles}\\\`: \\\`project\\\` and \\\`changes[]\\\` with \\\`kind\\\`+\\\`path\\\`. Skip multiline, quote-heavy or angle-bracket edits. Never retry on error.\`),r.runShell){const a=r.runScript?\`Large/nested-quote scripts (read/parse/edit): \\\`\${r.runScript}\\\`.\`:"Split long scripts.";e.push(\`- \${a} \\\`\${r.runShell}\\\`: \\\`shell:"bash"\\\`+\\\`<<'EOF'\\\`. Default PowerShell: omit \\\`shell\\\`, pipe a multiline here-string to \\\`python -\\\`. No long/quoted \\\`python -c\\\`. \\\`replace/split/join\\\` or \\\`r'...'\\\`; verify edits in same call.\`)}else r.runScript?e.push(\`- Scripts/edits via \\\`\${r.runScript}\\\`: literal \\\`replace\\\`/\\\`split\\\`/\\\`join\\\` or Python \\\`r'...'\\\` for backslashes; verify edited lines in same call.\`):r.editProjectFiles&&e.push("- No WebCodex \`run_shell\` is available; stop and report instead of inventing tools (within project permissions/scope).");return e.length===0?"":\`WEBCODEX RULES
+\${e.join(\`
+\`)}\`}`;
+
+const RULES_REPLACEMENT = `O2=["edit_project_files","run_shell","run_script","work_on_project","list_projects","search_project_texts","read_files","render_pdf_pages","read_media"],_2=(o,r)=>{if(o===r)return{prefix:"",full:o};for(const e of[".","__"]){const n=\`\${e}\${r}\`;if(o.endsWith(n)&&o.length>n.length)return{prefix:o.slice(0,-n.length),full:o}}return null},hh=o=>{var x;if(!o||o.length===0)return null;const r=new Map;for(const S of o){const E=(x=S==null?void 0:S.name)==null?void 0:x.trim();if(E)for(const A of O2){const k=_2(E,A);if(!k)continue;const N=r.get(k.prefix)??new Map;(!N.has(A)||E<N.get(A))&&N.set(A,k.full),r.set(k.prefix,N)}}const e=S=>!!(S&&(S.has("edit_project_files")||S.has("search_project_texts")||S.has("read_files")||S.has("run_shell")||S.has("run_script")||S.has("render_pdf_pages")||S.has("read_media"))),n=[...r.entries()].filter(([S,E])=>/^(?:mcp__)?webcodex$/i.test(S)&&e(E)).map(([,S])=>S),a=[...r.entries()].filter(([S,E])=>S===""&&e(E)&&!!E.has("run_shell")&&(E.has("work_on_project")||E.has("list_projects"))).map(([,S])=>S),s=n.length?n:a;if(s.length!==1)return null;const u=s[0],d=u.get("edit_project_files"),f=u.get("run_shell"),h=u.get("run_script"),m=u.get("search_project_texts"),b=u.get("read_files"),rp=u.get("render_pdf_pages"),rm=u.get("read_media");return!d&&!f&&!h&&!m&&!b&&!rp&&!rm?null:{...d?{editProjectFiles:d}:{},...f?{runShell:f}:{},...h?{runScript:h}:{},...m?{searchProjectTexts:m}:{},...b?{readFiles:b}:{},...rp?{renderPdfPages:rp}:{},...rm?{readMedia:rm}:{}}},eS=o=>{const r=hh(o);if(!r)return"";const e=[],n=[];if(r.searchProjectTexts&&n.push(\`In \\\`\${r.searchProjectTexts}\\\`, start from \\\`{project, queries: [{pattern, path?}]}\\\` (keep \\\`path\\\` inside \\\`queries[]\\\`; use only schema-declared top-level fields; omit \\\`context_before\\\`/\\\`context_after\\\`, <=5 only for unique defs).\`),r.readFiles&&n.push(\`Combine needed file ranges into one \\\`\${r.readFiles}\\\` call (use \\\`start_line\\\`+\\\`limit\\\`, not \\\`end_line\\\`; targeted when scouting; full context for files you edit); never re-read unchanged code.\`),n.length>0&&e.push(\`- \${n.join(" ")}\`),r.editProjectFiles&&e.push(\`- \\\`\${r.editProjectFiles}\\\`: \\\`project\\\` and \\\`changes[]\\\` with \\\`kind\\\`+\\\`path\\\`. Skip multiline, quote-heavy or angle-bracket edits. Never retry on error.\`),r.runShell){const a=r.runScript?\`Large/nested-quote scripts (read/parse/edit): \\\`\${r.runScript}\\\`.\`:"Split long scripts.";e.push(\`- \${a} \\\`\${r.runShell}\\\`: \\\`shell:"bash"\\\`+\\\`<<'EOF'\\\`. Default PowerShell: omit \\\`shell\\\`, pipe a multiline here-string to \\\`python -\\\`. No long/quoted \\\`python -c\\\`. \\\`replace/split/join\\\` or \\\`r'...'\\\`; verify edits in same call.\`)}else r.runScript?e.push(\`- Scripts/edits via \\\`\${r.runScript}\\\`: literal \\\`replace\\\`/\\\`split\\\`/\\\`join\\\` or Python \\\`r'...'\\\` for backslashes; verify edited lines in same call.\`):r.editProjectFiles&&e.push("- No WebCodex \`run_shell\` is available; stop and report instead of inventing tools (within project permissions/scope).");if(r.renderPdfPages&&r.readMedia)e.push(\`- Visual/PDF inspection: use \\\`\${r.renderPdfPages}\\\` (1..6 1-based \\\`pages\\\`, optional \\\`dpi\\\` 72..350 default 180, \\\`crop_norm\\\` [x0,y0,x1,y1], \\\`format\\\` "webp"|"png") or \\\`\${r.readMedia}\\\` (\\\`items: [{path, crop_norm?, max_long_edge?}]\\\`). Returned images attach natively as multimodal files alongside <function_result>; never base64-encode images via \\\`run_shell\\\` or stitch pages into low-res grids.\`);else if(r.renderPdfPages)e.push(\`- Visual/PDF inspection: use \\\`\${r.renderPdfPages}\\\` (1..6 1-based \\\`pages\\\`, optional \\\`dpi\\\` 72..350 default 180, \\\`crop_norm\\\` [x0,y0,x1,y1], \\\`format\\\` "webp"|"png"). Returned images attach natively as multimodal files alongside <function_result>; never base64-encode images via \\\`run_shell\\\` or stitch pages into low-res grids.\`);else if(r.readMedia)e.push(\`- Visual inspection: use \\\`\${r.readMedia}\\\` (\\\`items: [{path, crop_norm?, max_long_edge?}]\\\`). Returned images attach natively as multimodal files alongside <function_result>; never base64-encode images via \\\`run_shell\\\`.\`);e.push("- Long jobs: use \`observe_jobs(wait_secs: 75)\` and \`run_shell(sync_wait_secs: 45..50)\` instead of 15-20s short-polling.");return e.length===0?"":\`WEBCODEX RULES
+\${e.join(\`
+\`)}\`}`;
+
+replaceExact('Patch 1b (WEBCODEX RULES visual/PDF inspection)', RULES_TARGET, RULES_REPLACEMENT);
+
+// Patch 1c: Add compact visual/PDF reminder to compact reminder generator
+const SI_TARGET = `u!=null&&u.runScript&&(d=\`
+WebCodex scripts: use \${u.runScript} (raw r'...' for backslashes).\`,f=\`
+Scripts: \${u.runScript} (r'...' for backslashes).\`);const h=r?Q0(o):null;`;
+
+const SI_REPLACEMENT = `u!=null&&u.runScript&&(d=\`
+WebCodex scripts: use \${u.runScript} (raw r'...' for backslashes).\`,f=\`
+Scripts: \${u.runScript} (r'...' for backslashes).\`);if(u&&(u.renderPdfPages||u.readMedia)){const _vt=[u.renderPdfPages,u.readMedia].filter(Boolean).join("/");d+=\`
+Visual: use \${_vt} for PDF/images (native attachments; never base64 via run_shell).\`,f+=\`
+Visual: \${_vt} (native images, no base64).\`}const h=r?Q0(o):null;`;
+
+replaceExact('Patch 1c (compact reminder visual rule)', SI_TARGET, SI_REPLACEMENT);
+
+// Patch 2a: AI Studio native paste / file input / drag-drop media injection + upload-readiness polling helpers
+const GP_TARGET = `gP=async o=>{try{if(navigator.userAgent.toLowerCase().includes("firefox")){Ue.debug("Firefox detected: Using file input method");let e=document.querySelector('input[type="file"]');if(!e){Ue.debug("No file input found, attempting to click Add button to create it");const n=document.querySelector('button[aria-label*="Insert assets"], button[iconname="add_circle"]');n&&(n.click(),Ue.debug("Clicked Add button, waiting for file input to appear"),await new Promise(a=>setTimeout(a,300)),e=document.querySelector('input[type="file"]'))}if(e){const n=new DataTransfer;return n.items.add(o),e.files=n.files,e.dispatchEvent(new Event("change",{bubbles:!0})),Ue.debug(\`File attached via input element (Firefox): \${o.name}\`),!0}return Ue.debug("Firefox file input method failed: No file input element found"),!1}else{Ue.debug("Chrome/Other browser detected: Using drag-and-drop method");const e=pr()?xa():yo();if(!e)return Ue.debug("Could not find AiStudio input element for file attachment"),!1;const n=new DataTransfer;n.items.add(o);const a=new DragEvent("dragover",{bubbles:!0,cancelable:!0,dataTransfer:n}),s=new DragEvent("drop",{bubbles:!0,cancelable:!0,dataTransfer:n});e.addEventListener("dragover",u=>u.preventDefault(),{once:!0}),e.dispatchEvent(a),e.dispatchEvent(s);try{await navigator.clipboard.write([new ClipboardItem({[o.type]:o})]),e.focus(),Ue.debug("File copied to clipboard, user can now paste manually if needed")}catch(u){Ue.debug(\`Could not copy to clipboard: \${u}\`)}return Ue.debug(\`Attached file \${o.name} to AiStudio input (Chrome)\`),!0}}catch(r){const e=r instanceof Error?r.message:String(r);return Ue.debug(\`Error attaching file to AiStudio input: \${e}\`),Ue.error("Error attaching file to AiStudio input:",r),!1}}`;
+
+const GP_REPLACEMENT = `__mcpIsVisibleEl=a=>{if(!a||!a.isConnected)return!1;if(a.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, .function-block"))return!1;const r=typeof window<"u"&&window.getComputedStyle?window.getComputedStyle(a):null;return r?r.display!=="none"&&r.visibility!=="hidden"&&r.opacity!=="0":!0},__mcpGetAIStudioComposerRoot=a=>{if(!a)return document;return a.closest("ms-prompt-box")||a.closest(".prompt-box-container")||a.closest("ms-applet-generator-form")||a.closest("footer")||a.parentElement||document},__mcpCountAIStudioMediaCards=a=>{const r=a||document,e='ms-prompt-media, ms-media-item, ms-image-chunk, ms-file-chunk, ms-chunk-preview, ms-attachment, [class*="media-chip"], [class*="attachment-chip"], [class*="file-chip"], [class*="prompt-media"], [class*="image-preview"], [class*="thumbnail-container"], .media-item, .file-preview, img[src^="blob:"], img[src^="data:"], img[src*="googleusercontent.com"]',n=Array.from(r.querySelectorAll(e)).filter(__mcpIsVisibleEl),o=[];for(const l of n)n.some(u=>u!==l&&u.contains(l))||o.push(l);return o.length},__mcpHasAIStudioUploadSpinner=a=>{const r=a||document,e='mat-progress-spinner, mat-spinner, mat-progress-bar, [role="progressbar"], .mdc-circular-progress, .mdc-linear-progress, [aria-busy="true"], [class*="upload-progress"], [class*="uploading"], [class*="spinner"]';return Array.from(r.querySelectorAll(e)).some(__mcpIsVisibleEl)},__mcpBuildDataTransfer=a=>{const r=new DataTransfer;for(const e of a)e&&r.items.add(e);return r},__mcpInjectAIStudioFiles=async a=>{const r=(Array.isArray(a)?a:[a]).filter(Boolean);if(r.length===0)return{ok:!1,beforeCount:0,expectedNew:0,injectedAt:Date.now()};const e=pr()?xa():yo();if(!e)return Ue.debug("Could not find AI Studio input element for media injection"),{ok:!1,beforeCount:0,expectedNew:r.length,injectedAt:Date.now()};const n=__mcpGetAIStudioComposerRoot(e),o=__mcpCountAIStudioMediaCards(n),l=__mcpHasAIStudioUploadSpinner(n),u=()=>__mcpCountAIStudioMediaCards(n)>o||!l&&__mcpHasAIStudioUploadSpinner(n),d=async(m=420)=>{const x=Date.now()+m;for(;Date.now()<x;){if(u())return!0;await new Promise(S=>setTimeout(S,60))}return u()},h=__mcpBuildDataTransfer(r);try{e.focus()}catch{}let f=!1;try{const m=new ClipboardEvent("paste",{bubbles:!0,cancelable:!0,composed:!0,clipboardData:h});try{if(!m.clipboardData||!m.clipboardData.files||m.clipboardData.files.length===0){Object.defineProperty(m,"clipboardData",{value:h,configurable:!0})}}catch{}e.dispatchEvent(m),Ue.debug(\`Dispatched paste event with \${r.length} file(s) to AI Studio composer\`),f=await d(420)}catch(m){Ue.debug(\`AI Studio paste event failed: \${m}\`)}if(!f){const m=n.querySelector('input[type="file"]')||document.querySelector('input[type="file"]');if(m)try{const x=__mcpBuildDataTransfer(r),S=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"files");S&&S.set?S.set.call(m,x.files):m.files=x.files,m.dispatchEvent(new Event("input",{bubbles:!0})),m.dispatchEvent(new Event("change",{bubbles:!0})),Ue.debug(\`Fallback: injected \${r.length} file(s) via <input type="file">\`),f=await d(420)}catch(x){Ue.debug(\`AI Studio file input fallback failed: \${x}\`)}}if(!f)try{const m=__mcpBuildDataTransfer(r),x=n!==document?n:e,S=new DragEvent("dragenter",{bubbles:!0,cancelable:!0,dataTransfer:m}),T=new DragEvent("dragover",{bubbles:!0,cancelable:!0,dataTransfer:m}),A=new DragEvent("drop",{bubbles:!0,cancelable:!0,dataTransfer:m});x.addEventListener("dragover",k=>k.preventDefault(),{once:!0}),x.dispatchEvent(S),x.dispatchEvent(T),x.dispatchEvent(A),Ue.debug(\`Fallback: dispatched drag-drop with \${r.length} file(s)\`),f=!0}catch(m){Ue.debug(\`AI Studio drag-drop fallback failed: \${m}\`)}return{ok:!0,beforeCount:o,expectedNew:r.length,injectedAt:Date.now()}},__mcpWaitAIStudioMediaReady=(a,r,e=2e4,n)=>new Promise(o=>{if(!r){o(!0);return}const l=Date.now(),u=Math.max(0,350-(l-(r.injectedAt||l)));let d=0;const h=()=>{const m=pr()?xa():a||yo();if(!m)return!1;const x=__mcpGetAIStudioComposerRoot(m),S=__mcpCountAIStudioMediaCards(x),T=__mcpHasAIStudioUploadSpinner(x),A=pr()?Th(x):Uf(m),k=!!A&&(pr()?hS(A):Df(A)),R=Date.now()-l,j=S>=r.beforeCount+r.expectedNew||R>=2500&&S>r.beforeCount;return j&&!T&&k},f=setInterval(()=>{if(n&&!n()){clearInterval(f),o(!1);return}const m=Date.now()-l;if(m>=e){clearInterval(f);const x=pr()?xa():a||yo(),S=x?__mcpGetAIStudioComposerRoot(x):document,T=x&&__mcpHasAIStudioUploadSpinner(S),A=x?(pr()?Th(S):Uf(x)):null,k=!!A&&(pr()?hS(A):Df(A));Ue.warn(\`AI Studio media upload readiness timed out after \${e}ms (spinner=\${!!T}, btnReady=\${k})\`),o(!T&&k);return}if(m<u)return;h()?(d++,d>=2&&(clearInterval(f),Ue.debug("AI Studio media attachments uploaded and Run button ready"),o(!0))):d=0},150)}),gP=async o=>{try{return(await __mcpInjectAIStudioFiles(o)).ok}catch(r){const e=r instanceof Error?r.message:String(r);return Ue.debug(\`Error attaching file to AiStudio input: \${e}\`),Ue.error("Error attaching file to AiStudio input:",r),!1}}`;
+
+replaceExact('Patch 2a (AI Studio media injection + readiness helpers)', GP_TARGET, GP_REPLACEMENT);
+
+// Patch 2b: AIStudioAdapter.attachMediaFiles + submitForm wait gate
+const SUBMIT_TARGET = `async submitForm(e){var d,f;if(pr()){if(!await cP(5e3,e==null?void 0:e.canProceed))return this.emitExecutionFailed("submitForm","AI Studio Apps composer busy or context changed before flush"),!1;if(!await ve.flushBeforeSubmit(this))return this.emitExecutionFailed("submitForm","Chip flush failed"),!1;if(e!=null&&e.canProceed&&!e.canProceed())return this.emitExecutionFailed("submitForm","Automation context changed before submit"),!1;try{const b=await uP(5e3,e==null?void 0:e.canProceed);return b?this.emitExecutionCompleted("submitForm",{formElement:((d=e==null?void 0:e.formElement)==null?void 0:d.tagName)||"ms-applet-generator-form"},{success:!0,method:"aistudioApps"}):this.emitExecutionFailed("submitForm","Failed to submit /app/apps prompt"),b}catch(b){const x=b instanceof Error?b.message:String(b);return this.emitExecutionFailed("submitForm",x),!1}}if(!await ve.flushBeforeSubmit(this))return this.emitExecutionFailed("submitForm","Chip flush failed"),!1;if(e!=null&&e.canProceed&&!e.canProceed())return this.emitExecutionFailed("submitForm","Automation context changed before submit"),!1;this.context.logger.debug("Attempting to submit AI Studio chat input");let a=!1,s=!1;const u=()=>{AM(),a=!0};try{return await pP(5e3,e==null?void 0:e.canProceed,u,()=>{var m;s=!0,(m=e==null?void 0:e.onBusy)==null||m.call(e)},(e==null?void 0:e.deferWhenBusy)===!0)?(this.emitExecutionCompleted("submitForm",{formElement:((f=e==null?void 0:e.formElement)==null?void 0:f.tagName)||"unknown"},{success:!0,method:"chatInputHandler"}),`;
+
+const SUBMIT_REPLACEMENT = `async attachMediaFiles(e){const n=(Array.isArray(e)?e:[e]).filter(Boolean);if(n.length===0)return!1;try{if(!this.supportsFileUpload())return this.emitExecutionFailed("attachFile","File upload not supported on current page"),!1;const o=await __mcpInjectAIStudioFiles(n);if(!o.ok)return this.emitExecutionFailed("attachFile","Failed to inject media files into AI Studio composer"),!1;if(this._pendingMediaState){this._pendingMediaState={beforeCount:this._pendingMediaState.beforeCount,expectedNew:this._pendingMediaState.expectedNew+o.expectedNew,injectedAt:o.injectedAt}}else this._pendingMediaState=o;for(const l of n)this.emitExecutionCompleted("attachFile",{fileName:l.name,fileType:l.type,fileSize:l.size},{success:!0,method:"pasteOrInput"});return!0}catch(o){const l=o instanceof Error?o.message:String(o);return this.emitExecutionFailed("attachFile",l),!1}}async submitForm(e){var d,f;if(pr()){if(!await cP(15e3,e==null?void 0:e.canProceed))return this.emitExecutionFailed("submitForm","AI Studio Apps composer busy or context changed before flush"),!1;if(!await ve.flushBeforeSubmit(this))return this.emitExecutionFailed("submitForm","Chip flush failed"),!1;if(e!=null&&e.canProceed&&!e.canProceed())return this.emitExecutionFailed("submitForm","Automation context changed before submit"),!1;const _pendingMedia=this._pendingMediaState;if(_pendingMedia){this._pendingMediaState=null;if(!await __mcpWaitAIStudioMediaReady(xa(),_pendingMedia,2e4,e==null?void 0:e.canProceed))return this.emitExecutionFailed("submitForm","AI Studio media upload not ready before submit"),!1}try{try{od();}catch{}const b=await uP(_pendingMedia?2e4:15e3,e==null?void 0:e.canProceed);return b?(window.__mcpWatchdog&&window.__mcpWatchdog.markActivity("submit"),this.emitExecutionCompleted("submitForm",{formElement:((d=e==null?void 0:e.formElement)==null?void 0:d.tagName)||"ms-applet-generator-form"},{success:!0,method:"aistudioApps"})):this.emitExecutionFailed("submitForm","Failed to submit /app/apps prompt"),b}catch(b){const x=b instanceof Error?b.message:String(b);return this.emitExecutionFailed("submitForm",x),!1}}if(!await ve.flushBeforeSubmit(this))return this.emitExecutionFailed("submitForm","Chip flush failed"),!1;if(e!=null&&e.canProceed&&!e.canProceed())return this.emitExecutionFailed("submitForm","Automation context changed before submit"),!1;const _pendingMedia=this._pendingMediaState;if(_pendingMedia){this._pendingMediaState=null;if(!await __mcpWaitAIStudioMediaReady(yo(),_pendingMedia,2e4,e==null?void 0:e.canProceed))return this.emitExecutionFailed("submitForm","AI Studio media upload not ready before submit"),!1}this.context.logger.debug("Attempting to submit AI Studio chat input");let a=!1,s=!1;const u=()=>{AM(),a=!0,window.__mcpWatchdog&&window.__mcpWatchdog.markActivity("submit")};try{return await pP(_pendingMedia?2e4:15e3,e==null?void 0:e.canProceed,u,()=>{var m;s=!0,(m=e==null?void 0:e.onBusy)==null||m.call(e)},(e==null?void 0:e.deferWhenBusy)===!0)?(this.emitExecutionCompleted("submitForm",{formElement:((f=e==null?void 0:e.formElement)==null?void 0:f.tagName)||"unknown"},{success:!0,method:"chatInputHandler"}),`;
+
+replaceExact('Patch 2b (AIStudioAdapter.attachMediaFiles + submitForm gate)', SUBMIT_TARGET, SUBMIT_REPLACEMENT);
+
+// Patch 3a: Strip ImageContent base64 and decode to File[] in li()
+const LI_EXTRACT_TARGET = `if(e){let A="";const k=Et("div",{className:"function-result-success"});if(typeof n=="object"&&n!==null)if(n.content&&Array.isArray(n.content)){const ie=n.content.filter(fe=>fe.type==="text"&&fe.text).map(fe=>fe.text);A=ie.length>0?ie.join(\`
+\`):JSON.stringify(n,null,2)}else A=JSON.stringify(n,null,2);else A=String(n);`;
+
+const LI_EXTRACT_REPLACEMENT = `if(e){const __mcpExtractToolResult=_res=>{if(typeof _res!="object"||_res===null)return{text:String(_res),mediaFiles:[]};if(_res.content&&Array.isArray(_res.content)){const _txt=_res.content.filter(_c=>_c&&_c.type==="text"&&typeof _c.text=="string").map(_c=>_c.text),_imgs=_res.content.filter(_c=>_c&&_c.type==="image"&&typeof _c.data=="string"&&_c.data.length>0);let _metaList=null;if(_txt.length>0)try{const _p=JSON.parse(_txt[0]);_metaList=Array.isArray(_p==null?void 0:_p.pages)?_p.pages:Array.isArray(_p==null?void 0:_p.items)?_p.items:null}catch{}const _files=[],_lines=[];return _imgs.forEach((_im,_idx)=>{const _mime=(_im.mimeType||"image/webp").trim()||"image/webp",_ext=_mime.includes("png")?"png":_mime.includes("jpeg")||_mime.includes("jpg")?"jpg":_mime.includes("gif")?"gif":"webp",_iMeta=(_im._meta&&typeof _im._meta=="object"?_im._meta:null)||{},_tMeta=(_metaList&&_metaList[_idx])||{},_fname=_im.filename||_iMeta.filename||_tMeta.filename||\`mcp_image_\${_idx+1}.\${_ext}\`;try{const _bin=atob(_im.data.replace(/\\s+/g,"")),_bytes=new Uint8Array(_bin.length);for(let _k=0;_k<_bin.length;_k++)_bytes[_k]=_bin.charCodeAt(_k);const _file=new File([_bytes],_fname,{type:_mime,lastModified:Date.now()});_files.push(_file);const _dims=_iMeta.width&&_iMeta.height?\`\${_iMeta.width}x\${_iMeta.height}\`:Array.isArray(_tMeta.pixel_size)&&_tMeta.pixel_size.length===2?\`\${_tMeta.pixel_size[0]}x\${_tMeta.pixel_size[1]}\`:"",_kb=Math.max(1,Math.round(_bytes.length/1024));_lines.push(\`[Attached media: \${_fname} (\${_mime}\${_dims?\`, \${_dims}\`:""}, \${_kb}KB)]\`);}catch(_err){_lines.push(\`[Failed to decode media: \${_fname} (\${_mime})]\`);ze.warn("Failed to decode MCP ImageContent:",_err)}}),{text:[..._txt,..._lines].join(\`
+\`),mediaFiles:_files}}return{text:JSON.stringify(_res,null,2),mediaFiles:[]}};let{text:A,mediaFiles:_mcpMediaFiles}=__mcpExtractToolResult(n);const k=Et("div",{className:"function-result-success"});`;
+
+replaceExact('Patch 3a (li() extract ImageContent & strip base64)', LI_EXTRACT_TARGET, LI_EXTRACT_REPLACEMENT);
+
+// Patch 3b: Manual Insert button (M.onclick) also attaches mediaFiles
+const MANUAL_INSERT_TARGET = `else if(typeof ie.insertText=="function")try{if(await ie.insertText(fe))ra(M),M.textContent=Ve("card.inserted"),M.classList.add("insert-success"),M.disabled=!0,$("insert-success"),Un(()=>{document.dispatchEvent(new CustomEvent("mcp:tool-execution-complete",{detail:{result:fe,isFileAttachment:!1,fileName:"",skipAutoInsertCheck:!0}}))});else throw new Error("Adapter insertText method returned false")}`;
+
+const MANUAL_INSERT_REPLACEMENT = `else if(typeof ie.insertText=="function")try{const _batchIns=M.getAttribute("data-mcp-wd-batch-insert")==="1";_batchIns&&M.removeAttribute("data-mcp-wd-batch-insert");if(await ie.insertText(fe,_batchIns?{source:"tool-result"}:void 0)){if(_mcpMediaFiles.length>0){if(typeof ie.attachMediaFiles=="function")await ie.attachMediaFiles(_mcpMediaFiles);else if(typeof ie.attachFile=="function")for(const _mf of _mcpMediaFiles)await ie.attachFile(_mf)}ra(M),M.textContent=Ve("card.inserted"),M.classList.add("insert-success"),M.disabled=!0,$("insert-success"),_batchIns||Un(()=>{document.dispatchEvent(new CustomEvent("mcp:tool-execution-complete",{detail:{result:fe,isFileAttachment:!1,fileName:"",skipAutoInsertCheck:!0}}))})}else throw new Error("Adapter insertText method returned false")}`;
+
+replaceExact('Patch 3b (M.onclick manual insert attaches mediaFiles)', MANUAL_INSERT_TARGET, MANUAL_INSERT_REPLACEMENT);
+
+// Patch 3c: Auto-delivery CustomEvent detail passes mediaFiles
+const AUTO_EVENT_TARGET = `Un(()=>{document.dispatchEvent(new CustomEvent("mcp:tool-execution-complete",{detail:{result:ie,callId:u,functionName:d,skipAutoInsertCheck:!1,provenance:f,invocationId:h,originHref:s==null?void 0:s.originHref,turnSessionId:s==null?void 0:s.turnSessionId}}))})`;
+
+const AUTO_EVENT_REPLACEMENT = `Un(()=>{document.dispatchEvent(new CustomEvent("mcp:tool-execution-complete",{detail:{result:ie,mediaFiles:_mcpMediaFiles,callId:u,functionName:d,skipAutoInsertCheck:!1,provenance:f,invocationId:h,originHref:s==null?void 0:s.originHref,turnSessionId:s==null?void 0:s.turnSessionId}}))})`;
+
+replaceExact('Patch 3c (mcp:tool-execution-complete detail includes mediaFiles)', AUTO_EVENT_TARGET, AUTO_EVENT_REPLACEMENT);
+
+// Patch 4: AutomationService.handleAutoInsert attaches r.mediaFiles after text insertion
+const AUTO_INSERT_TARGET = `if(await S(r.result,{source:"tool-result"})){const _=typeof x.captureComposerSnapshot=="function"?x.captureComposerSnapshot():null;return m.autoSubmit&&!this.submitBatchComposerSnapshot&&!this.isComposerHeldByUserEdit()?this.submitBatchComposerSnapshot=_:m.autoSubmit&&N&&k&&_&&_.input===k.input&&_.href===k.href&&_.draft!==k.draft&&(this.submitBatchComposerSnapshot=_),ce.debug("[AutomationService] Text inserted successfully via auto insert"),!0}`;
+
+const AUTO_INSERT_REPLACEMENT = `if(await S(r.result,{source:"tool-result"})){if(Array.isArray(r.mediaFiles)&&r.mediaFiles.length>0){if(typeof x.attachMediaFiles=="function")await x.attachMediaFiles(r.mediaFiles);else if(E)for(const _mf of r.mediaFiles)await E(_mf),await new Promise(_r=>setTimeout(_r,150))}const _=typeof x.captureComposerSnapshot=="function"?x.captureComposerSnapshot():null;return m.autoSubmit&&!this.submitBatchComposerSnapshot&&!this.isComposerHeldByUserEdit()?this.submitBatchComposerSnapshot=_:m.autoSubmit&&N&&k&&_&&_.input===k.input&&_.href===k.href&&_.draft!==k.draft&&(this.submitBatchComposerSnapshot=_),ce.debug("[AutomationService] Text inserted successfully via auto insert"),!0}`;
+
+replaceExact('Patch 4 (AutomationService.handleAutoInsert mediaFiles injection)', AUTO_INSERT_TARGET, AUTO_INSERT_REPLACEMENT);
+
+// Patch 5a: Gemini Web batch media injection (native paste -> <input type="file"> -> dragDropListener)
+const GEMINI_ATTACH_TARGET = `async attachFile(e,n){var a;this.context.logger.debug(\`Attempting to attach file: \${e.name} (\${e.size} bytes, \${e.type})\`);try{if(!e||e.size===0)return this.emitExecutionFailed("attachFile","Invalid file: file is empty or null"),!1;if(!this.supportsFileUpload())return this.emitExecutionFailed("attachFile","File upload not supported on current page"),!1;if(!await this.injectFileDropListener())return this.emitExecutionFailed("attachFile","Failed to inject file drop listener"),!1;const u=await this.readFileAsDataURL(e);return window.postMessage({type:"MCP_DROP_FILE",fileName:e.name,fileType:e.type,fileSize:e.size,lastModified:e.lastModified,fileData:u},"*"),await this.checkFilePreview()`;
+
+const GEMINI_ATTACH_REPLACEMENT = `countGeminiMediaCards(e){const n=e||document,o='.file-preview, .xap-filed-upload-preview, .attachment-preview, uploader-file-preview, [class*="file-preview"], [class*="image-preview"], [class*="attachment-preview"], [class*="upload-preview"], [data-test-id*="image-preview"], [data-test-id*="file-preview"], img[src^="blob:"], img[src^="data:"], img[src*="googleusercontent.com"]',l=Array.from(n.querySelectorAll(o)).filter(u=>{if(!u||!u.isConnected)return!1;if(u.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, .function-block"))return!1;const d=typeof window<"u"&&window.getComputedStyle?window.getComputedStyle(u):null;return d?d.display!=="none"&&d.visibility!=="hidden"&&d.opacity!=="0":!0}),u=[];for(const d of l)l.some(h=>h!==d&&h.contains(d))||u.push(d);return u.length}hasGeminiUploadSpinner(e){const n=e||document,o='mat-progress-spinner, mat-spinner, mat-progress-bar, [role="progressbar"], .mdc-circular-progress, .mdc-linear-progress, [aria-busy="true"], [class*="uploading"], [class*="upload-progress"], [class*="spinner"], [class*="loading-indicator"]';return Array.from(n.querySelectorAll(o)).some(l=>{if(!l||!l.isConnected)return!1;if(l.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, .function-block"))return!1;const u=typeof window<"u"&&window.getComputedStyle?window.getComputedStyle(l):null;return u?u.display!=="none"&&u.visibility!=="hidden"&&u.opacity!=="0":!0})}async attachMediaFiles(e){const n=(Array.isArray(e)?e:[e]).filter(Boolean);if(n.length===0)return!1;try{if(!this.supportsFileUpload())return this.emitExecutionFailed("attachFile","File upload not supported on current page"),!1;const o=this.resolveComposerContext(),l=(o==null?void 0:o.input)||this.findChatInputElement(),u=(o==null?void 0:o.root)||(l?this.resolveComposerRoot(l):document),d=this.countGeminiMediaCards(u),h=this.hasGeminiUploadSpinner(u),f=()=>this.countGeminiMediaCards(u)>d||!h&&this.hasGeminiUploadSpinner(u),b=async(x=420)=>{const S=Date.now()+x;for(;Date.now()<S;){if(f())return!0;await new Promise(T=>setTimeout(T,60))}return f()};let m=!1;if(l){try{l.focus()}catch{}try{const x=new DataTransfer;for(const T of n)x.items.add(T);const S=new ClipboardEvent("paste",{bubbles:!0,cancelable:!0,composed:!0,clipboardData:x});try{if(!S.clipboardData||!S.clipboardData.files||S.clipboardData.files.length===0){Object.defineProperty(S,"clipboardData",{value:x,configurable:!0})}}catch{}l.dispatchEvent(S),this.context.logger.debug(\`Dispatched paste event with \${n.length} file(s) to Gemini composer\`),m=await b(420)}catch(x){this.context.logger.debug(\`Gemini paste event failed: \${x}\`)}}if(!m){const x=u.querySelector('input[type="file"]')||document.querySelector('input[type="file"]');if(x)try{const S=new DataTransfer;for(const A of n)S.items.add(A);const T=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"files");T&&T.set?T.set.call(x,S.files):x.files=S.files,x.dispatchEvent(new Event("input",{bubbles:!0})),x.dispatchEvent(new Event("change",{bubbles:!0})),this.context.logger.debug(\`Fallback: injected \${n.length} file(s) via <input type="file"> on Gemini\`),m=await b(420)}catch(S){this.context.logger.debug(\`Gemini file input fallback failed: \${S}\`)}}if(!m&&await this.injectFileDropListener()){const x=[];for(const S of n)x.push({fileName:S.name,fileType:S.type,fileSize:S.size,lastModified:S.lastModified,fileData:await this.readFileAsDataURL(S)});window.postMessage({type:"MCP_DROP_FILE",files:x},"*"),this.context.logger.debug(\`Fallback: posted MCP_DROP_FILE batch (\${x.length}) on Gemini\`)}const _state={beforeCount:d,expectedNew:n.length,injectedAt:Date.now()};this._pendingMediaState=this._pendingMediaState?{beforeCount:this._pendingMediaState.beforeCount,expectedNew:this._pendingMediaState.expectedNew+_state.expectedNew,injectedAt:_state.injectedAt}:_state;for(const x of n)this.emitExecutionCompleted("attachFile",{fileName:x.name,fileType:x.type,fileSize:x.size},{success:!0,method:"geminiMedia"});return!0}catch(o){const l=o instanceof Error?o.message:String(o);return this.emitExecutionFailed("attachFile",l),!1}}async attachFile(e,n){var a;this.context.logger.debug(\`Attempting to attach file: \${e.name} (\${e.size} bytes, \${e.type})\`);try{if(!e||e.size===0)return this.emitExecutionFailed("attachFile","Invalid file: file is empty or null"),!1;if(!this.supportsFileUpload())return this.emitExecutionFailed("attachFile","File upload not supported on current page"),!1;if(!await this.injectFileDropListener())return this.emitExecutionFailed("attachFile","Failed to inject file drop listener"),!1;const u=await this.readFileAsDataURL(e);return window.postMessage({type:"MCP_DROP_FILE",fileName:e.name,fileType:e.type,fileSize:e.size,lastModified:e.lastModified,fileData:u},"*"),await this.checkFilePreview()`;
+
+replaceExact('Patch 5a (GeminiAdapter media helpers + attachMediaFiles)', GEMINI_ATTACH_TARGET, GEMINI_ATTACH_REPLACEMENT);
+
+// Patch 5b: GeminiAdapter.submitForm upload-readiness gate before clicking Send
+const GEMINI_SUBMIT_TARGET = `const m=f,b=Date.now()+Math.max(0,(e==null?void 0:e.readinessTimeoutMs)??eP);let x=!1;for(;;){`;
+
+const GEMINI_SUBMIT_REPLACEMENT = `const m=f,_pendingMedia=this._pendingMediaState;this._pendingMediaState=null;const _mediaGraceUntil=_pendingMedia?(_pendingMedia.injectedAt||Date.now())+350:0;let _mediaStableTicks=0;const b=Date.now()+Math.max(0,(e==null?void 0:e.readinessTimeoutMs)??(_pendingMedia?2e4:eP));let x=!1;for(;;){`;
+
+replaceExact('Patch 5b-1 (GeminiAdapter.submitForm init _pendingMedia gate)', GEMINI_SUBMIT_TARGET, GEMINI_SUBMIT_REPLACEMENT);
+
+const GEMINI_SUBMIT_LOOP_TARGET = `if(this.findVisibleStopControl(E))x=!0;else{x=!1;const k=this.findUsableSendControl(E);if(k){const N=this.getComposerChange(m);return N?this.abortSubmit(\`Composer changed before click (\${N})\`):e!=null&&e.canProceed&&!e.canProceed()?this.abortSubmit("Original composer changed before click"):(oh(void 0,(e==null?void 0:e.submissionKind)??"user"),k.click(),this.emitExecutionCompleted("submitForm",{formElement:((n=e==null?void 0:e.formElement)==null?void 0:n.tagName)||"unknown"},{success:!0,method:"send-control.click",control:this.describeControl(k)}),this.context.logger.debug("Gemini send control clicked"),!0)}}`;
+
+const GEMINI_SUBMIT_LOOP_REPLACEMENT = `if(this.findVisibleStopControl(E))x=!0,_mediaStableTicks=0;else{x=!1;const _now=Date.now(),_cards=_pendingMedia?this.countGeminiMediaCards(E):0,_spin=_pendingMedia?this.hasGeminiUploadSpinner(E):!1,_elapsed=_pendingMedia?_now-(_pendingMedia.injectedAt||_now):0,_cardsOk=!_pendingMedia||_cards>=_pendingMedia.beforeCount+_pendingMedia.expectedNew||_elapsed>=2500&&_cards>_pendingMedia.beforeCount,k=this.findUsableSendControl(E);if(_pendingMedia){if(_now>=_mediaGraceUntil&&_cardsOk&&!_spin&&k){if(++_mediaStableTicks>=2){const N=this.getComposerChange(m);return N?this.abortSubmit(\`Composer changed before click (\${N})\`):e!=null&&e.canProceed&&!e.canProceed()?this.abortSubmit("Original composer changed before click"):(oh(void 0,(e==null?void 0:e.submissionKind)??"user"),k.click(),window.__mcpWatchdog&&window.__mcpWatchdog.markActivity("submit"),this.emitExecutionCompleted("submitForm",{formElement:((n=e==null?void 0:e.formElement)==null?void 0:n.tagName)||"unknown"},{success:!0,method:"send-control.click",control:this.describeControl(k)}),this.context.logger.debug("Gemini send control clicked after media upload ready"),!0)}}else _mediaStableTicks=0}else if(k){const N=this.getComposerChange(m);return N?this.abortSubmit(\`Composer changed before click (\${N})\`):e!=null&&e.canProceed&&!e.canProceed()?this.abortSubmit("Original composer changed before click"):(oh(void 0,(e==null?void 0:e.submissionKind)??"user"),k.click(),window.__mcpWatchdog&&window.__mcpWatchdog.markActivity("submit"),this.emitExecutionCompleted("submitForm",{formElement:((n=e==null?void 0:e.formElement)==null?void 0:n.tagName)||"unknown"},{success:!0,method:"send-control.click",control:this.describeControl(k)}),this.context.logger.debug("Gemini send control clicked"),!0)}}`;
+
+replaceExact('Patch 5b-2 (GeminiAdapter.submitForm media readiness loop)', GEMINI_SUBMIT_LOOP_TARGET, GEMINI_SUBMIT_LOOP_REPLACEMENT);
+
+// Patch 6a: Plan B-2 - Strengthen AI Studio Build AistudioTurnGate (plain Enter + broader Send/Run button selectors)
+const TURN_GATE_TARGET = `rM=o=>{if(!Qn())return;const r=o.ctrlKey&&!o.metaKey||o.metaKey&&!o.ctrlKey;if(o.key!=="Enter"||!r||o.shiftKey||o.altKey||o.isComposing||o.keyCode===229)return;const e=o.target instanceof Element?o.target:null;e!=null&&e.closest(".monaco-editor")||e!=null&&e.closest('ms-code-assistant-chat, ms-applet-generator-form, ms-autocomplete-textarea, [role="textbox"][contenteditable], textarea')&&od()},iM=o=>{if(!Qn())return;const r=o.target instanceof Element?o.target:null;if(!(r==null?void 0:r.closest("ms-code-assistant-chat, ms-applet-generator-form")))return;const n=r==null?void 0:r.closest('button.send-button, button[aria-label="Send" i], button[aria-label="Build" i], button[aria-label="发送" i], button[aria-label="提交" i], button[type="submit"]');if(!(n instanceof HTMLButtonElement)||n.disabled||n.getAttribute("aria-disabled")==="true"||n.classList.contains("disabled")||n.classList.contains("mat-mdc-button-disabled"))return;const a=(n.getAttribute("aria-label")||"").trim(),s=(n.textContent||"").trim();Ex.test(a)||Ex.test(s)||od()},oM=()=>{`;
+
+const TURN_GATE_REPLACEMENT = `rM=o=>{if(!Qn())return;const r=o.ctrlKey&&!o.metaKey||o.metaKey&&!o.ctrlKey,p=!o.ctrlKey&&!o.metaKey;if(o.key!=="Enter"||(!r&&!p)||o.shiftKey||o.altKey||o.isComposing||o.keyCode===229)return;const e=o.target instanceof Element?o.target:null;e!=null&&e.closest(".monaco-editor")||e!=null&&e.closest('ms-code-assistant-chat, ms-applet-generator-form, ms-autocomplete-textarea, [role="textbox"][contenteditable], textarea')&&(od(),window.__mcpWatchdog&&window.__mcpWatchdog.markActivity("user-send"))},iM=o=>{if(!Qn())return;const r=o.target instanceof Element?o.target:null;if(!(r==null?void 0:r.closest("ms-code-assistant-chat, ms-applet-generator-form")))return;const n=r==null?void 0:r.closest('button.send-button, ms-run-button button, button[aria-label="Send" i], button[aria-label="Build" i], button[aria-label="Run" i], button[aria-label="Submit" i], button[aria-label="发送" i], button[aria-label="提交" i], button[aria-label="运行" i], button[type="submit"]');if(!(n instanceof HTMLButtonElement)||n.disabled||n.getAttribute("aria-disabled")==="true"||n.classList.contains("disabled")||n.classList.contains("mat-mdc-button-disabled"))return;const a=(n.getAttribute("aria-label")||"").trim(),s=(n.textContent||"").trim();Ex.test(a)||Ex.test(s)||(od(),window.__mcpWatchdog&&window.__mcpWatchdog.markActivity("user-send"))},oM=()=>{`;
+
+replaceExact('Patch 6a (Plan B-2 AistudioTurnGate Enter & button sync)', TURN_GATE_TARGET, TURN_GATE_REPLACEMENT);
+
+// Patch 6b: Plan B-1 - Authorize watchdog rescue clicks inside .execute-button onclick
+const EXEC_BTN_TARGET = `f.onclick=async E=>{const A=o.closest(".function-block"),k=ho(A),N=$e()?f.getAttribute("data-mcp-gemini-invocation-id"):null;N&&f.removeAttribute("data-mcp-gemini-invocation-id");const j=$e()?!!N:E?E.isTrusted===!1:!1;if(!j&&A){A.setAttribute("data-mcp-manual-executed","1");const $=A.getAttribute("data-block-id"),H=$e()?j0(A,s):null;($||H)&&document.dispatchEvent(new CustomEvent("mcp:cancel-auto-execute",{detail:{blockId:$,geminiLogicalKey:H}}))}`;
+
+const EXEC_BTN_REPLACEMENT = `f.onclick=async E=>{const A=o.closest(".function-block"),k=ho(A),N=$e()?f.getAttribute("data-mcp-gemini-invocation-id"):null;N&&f.removeAttribute("data-mcp-gemini-invocation-id");const _wd=f.getAttribute("data-mcp-watchdog-exec")==="1";_wd&&f.removeAttribute("data-mcp-watchdog-exec");const j=_wd?!1:$e()?!!N:E?E.isTrusted===!1:!1;window.__mcpWatchdog&&window.__mcpWatchdog.markActivity(_wd?"watchdog-exec":"tool-exec");if(!j&&!_wd&&A){A.setAttribute("data-mcp-manual-executed","1");const $=A.getAttribute("data-block-id"),H=$e()?j0(A,s):null;($||H)&&document.dispatchEvent(new CustomEvent("mcp:cancel-auto-execute",{detail:{blockId:$,geminiLogicalKey:H}}))}`;
+
+replaceExact('Patch 6b (Plan B-1 execute-button watchdog click authorization)', EXEC_BTN_TARGET, EXEC_BTN_REPLACEMENT);
+
+// Patch 6b-2: Do NOT set skipAutoDelivery=true when watchdog rescued execution on AI Studio Build / Gemini
+const SKIP_DELIVERY_TARGET = `const H=typeof window<"u"?window.location.href:"",Q=un(),ie=_e(),fe=$e()&&!lh(A)||Qn()&&!If(A),`;
+const SKIP_DELIVERY_REPLACEMENT = `const H=typeof window<"u"?window.location.href:"",Q=un(),ie=_e(),fe=_wd?!1:$e()&&!lh(A)||Qn()&&!If(A),`;
+replaceExact('Patch 6b-2 (Plan B-1 allow auto-delivery for watchdog executions)', SKIP_DELIVERY_TARGET, SKIP_DELIVERY_REPLACEMENT);
+
+// Patch 6c: Plan B-1 + B-3 + B-4 - Global Autonomous Watchdog (orphaned cards, stuck results, 5-min idle alert)
+const FM_INIT_TARGET = `const Fm=()=>{if(typeof window>"u"||typeof document>"u"){Bt.debug("Function Call Renderer: Not running in a browser environment.");return}xR(),kM(),oM(),b2(),T2(),HO(),X.useCodeMirrorExtraction&&SR(),Hs(),X.function_result_selector&&X.function_result_selector.length>0&&Um(),dR(),ug(),X.function_result_selector&&X.function_result_selector.length>0&&yR(),gC(),Bt.debug("Function call renderer initialized with improved parameter extraction and streaming support.")}`;
+
+const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
+  if(typeof window<"u"&&window.__mcpWatchdog)return;
+  const STOP_RE=/\\b(?:stop|cancel)\\b|停止|取消/i;
+  const TOOL_NAME_RE=/^(?:webcodex\\.[a-z0-9_]+|browser_[a-z0-9_]+|get_tool_schema|tool_lookup)$/;
+  const SEND_SEL='button.send-button, ms-run-button button, button[aria-label*="Send" i], button[aria-label*="Run" i], button[aria-label*="Build" i], button[aria-label*="Submit" i], button[aria-label*="发送" i], button[aria-label*="提交" i], button[aria-label*="运行" i], button[type="submit"]';
+  const TITLE_PREFIX="[⚠ MCP已停] ";
+  const IDLE_ALERT_MS=5*60*1e3;
+  const SS_KEY="mcp_wd_rescued_v3";
+  const firstSeen=new WeakMap();
+  const firstSeenInsert=new WeakMap();
+  const firstSeenMalformed=new WeakMap();
+  let lastHref=location.href;
+  let lastActivityAt=Date.now();
+  let lastEvent="init";
+  let hasSessionActivity=!1;
+  let idleNotified=!1;
+  let origTitle=null;
+  let rescuedCards=0;
+  let rescuedInserts=0;
+  let rescuedSubmits=0;
+  let rescuedFormatNudges=0;
+  let consecutiveFormatNudges=0;
+  let prunedPanels=0;
+  let rescueRunning=!1;
+  let stuckSig="";
+  let stuckSince=0;
+  const rescuedSigs=new Set();
+
+  const loadPersistedKeys=()=>{
+    try{
+      const raw=sessionStorage.getItem(SS_KEY);
+      const arr=raw?JSON.parse(raw):[];
+      return new Set(Array.isArray(arr)?arr.slice(-100):[]);
+    }catch{return new Set()}
+  };
+  const persistedKeys=loadPersistedKeys();
+  const rememberKey=(k)=>{
+    persistedKeys.add(k);
+    try{sessionStorage.setItem(SS_KEY,JSON.stringify(Array.from(persistedKeys).slice(-100)));}catch{}
+  };
+
+  const restoreTitle=()=>{
+    try{
+      if(origTitle!==null&&document.title.startsWith(TITLE_PREFIX)){
+        document.title=document.title.slice(TITLE_PREFIX.length);
+      }
+      origTitle=null;
+    }catch{}
+  };
+
+  const removeBanner=()=>{
+    try{const el=document.getElementById("mcp-watchdog-idle-banner");el&&el.remove();}catch{}
+    restoreTitle();
+  };
+
+  const showIdleAlert=()=>{
+    idleNotified=!0;
+    try{
+      if(!document.title.startsWith(TITLE_PREFIX)){origTitle=document.title;document.title=TITLE_PREFIX+document.title;}
+    }catch{}
+    try{
+      if(typeof Notification==="function"&&Notification.permission==="granted"){
+        new Notification("MCP 自动运行已停顿",{body:"页面超过 5 分钟无新工具调用或生成活动，请检查 AI 回复或限流提示。"});
+      }
+    }catch{}
+    try{
+      if(!document.getElementById("mcp-watchdog-idle-banner")&&document.body){
+        const box=document.createElement("div");
+        box.id="mcp-watchdog-idle-banner";
+        box.style.cssText="position:fixed;top:16px;right:16px;z-index:2147483640;max-width:360px;padding:12px 14px;border-radius:10px;background:#1f2937;color:#f9fafb;border:1px solid #f59e0b;box-shadow:0 8px 24px rgba(0,0,0,0.35);font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.45;";
+        const msg=document.createElement("div");
+        msg.textContent="⚠ MCP 自动运行已静默停顿超过 5 分钟（无待执行卡片、无生成中），请检查 AI 回复或错误提示。";
+        const row=document.createElement("div");
+        row.style.cssText="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;";
+        if(typeof Notification==="function"&&Notification.permission==="default"){
+          const permBtn=document.createElement("button");
+          permBtn.textContent="开启系统通知";
+          permBtn.style.cssText="padding:4px 10px;border-radius:6px;border:1px solid #6b7280;background:#374151;color:#f9fafb;cursor:pointer;font-size:12px;";
+          permBtn.onclick=()=>{try{Notification.requestPermission();}catch{}permBtn.remove();};
+          row.appendChild(permBtn);
+        }
+        const okBtn=document.createElement("button");
+        okBtn.textContent="知道了";
+        okBtn.style.cssText="padding:4px 10px;border-radius:6px;border:none;background:#f59e0b;color:#111827;font-weight:600;cursor:pointer;font-size:12px;";
+        okBtn.onclick=()=>removeBanner();
+        row.appendChild(okBtn);
+        box.appendChild(msg);
+        box.appendChild(row);
+        document.body.appendChild(box);
+      }
+    }catch{}
+    console.warn("[MCP Watchdog] Plan B-4: session idle > 5m with no pending actions; alert shown");
+  };
+
+  const markActivity=(reason="activity")=>{
+    lastActivityAt=Date.now();
+    lastEvent=reason;
+    hasSessionActivity=!0;
+    if(reason==="tool-exec"||reason==="watchdog-exec"||reason==="tool-complete"||reason==="user-send"){
+      consecutiveFormatNudges=0;
+    }
+    if(idleNotified){idleNotified=!1;removeBanner();}
+  };
+
+  const isVisible=(el)=>{
+    if(!el||!el.isConnected||el.hidden||el.closest("[hidden]"))return!1;
+    try{
+      const st=window.getComputedStyle(el);
+      return st.display!=="none"&&st.visibility!=="hidden"&&st.visibility!=="collapse"&&st.opacity!=="0";
+    }catch{return!0}
+  };
+
+  const isPageBusy=()=>{
+    if(rescueRunning)return!0;
+    if((window.__mcpExecPending||0)>0)return!0;
+    if((window.__mcpAutoExecScheduled||0)>0)return!0;
+    if(document.querySelector(".function-block.exec-running"))return!0;
+    const loaders=document.querySelectorAll(".function-results-loading");
+    for(const l of loaders)if(isVisible(l))return!0;
+    try{
+      if(pr())return!!_d();
+      if(Ir()){
+        const chatRoot=document.querySelector("ms-prompt-box, .prompt-box-container, footer")||document;
+        const stops=chatRoot.querySelectorAll('ms-run-button button, button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i]');
+        for(const s of stops){
+          if(!isVisible(s))continue;
+          const lbl=((s.getAttribute("aria-label")||"")+" "+(s.textContent||"")).trim();
+          if(STOP_RE.test(lbl)||s.classList.contains("stop-button")||s.classList.contains("stop-generating"))return!0;
+        }
+      }
+      if($e()){
+        const stops=document.querySelectorAll('button.stop-button, button[aria-label*="Stop" i], button[aria-label*="停止" i], [data-test-id*="stop"]');
+        for(const s of stops)if(isVisible(s))return!0;
+      }
+    }catch{}
+    return!1;
+  };
+
+  const getAutoState=()=>{
+    try{
+      if(typeof an!=="undefined"&&an&&typeof an.getState==="function"){
+        const st=an.getState();
+        if(st&&st.mcpEnabled===!1)return null;
+        if(window.__mcpAutomationState)return window.__mcpAutomationState;
+        if(st&&st.preferences)return st.preferences;
+      }
+    }catch{}
+    return window.__mcpAutomationState||null;
+  };
+
+  const getMainChatRoot=()=>{
+    try{
+      return document.querySelector("ms-code-assistant-chat, ms-autoscroll-container, chat-window")||document;
+    }catch{return document}
+  };
+
+  // O(N) boundary helper: find the latest submitted result / user-turn element once per tick
+  const getBoundaryInfo=(root)=>{
+    const boundaries=Array.from(root.querySelectorAll('.function-result-container, [data-turn-role="user"], user-query, .user-prompt-container')).filter(el=>el.isConnected);
+    const results=boundaries.filter(el=>el.classList.contains("function-result-container"));
+    const lastBoundary=boundaries.length>0?boundaries[boundaries.length-1]:null;
+    return {boundaries,results,lastBoundary,resultCount:results.length};
+  };
+
+  const isAfterBoundary=(el,lastBoundary)=>{
+    if(!lastBoundary)return!0;
+    if(el===lastBoundary)return!1;
+    return (lastBoundary.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING)!==0;
+  };
+
+  const isKnownToolName=(name)=>{
+    if(typeof name!=="string")return!1;
+    const n=name.trim();
+    if(!n)return!1;
+    if(TOOL_NAME_RE.test(n))return!0;
+    const avail=window.__mcpAvailableToolNames;
+    return Array.isArray(avail)&&avail.includes(n);
+  };
+
+  // Plan B-5 detector: identify malformed tool call code blocks (e.g. {"tool":"webcodex.read_files","args":{...}} or broken function_call_start)
+  const detectMalformedToolCall=(preEl)=>{
+    if(!preEl||!preEl.isConnected)return null;
+    if(preEl.closest(".function-block, .function-results-panel, .function-result-container, .system-message-container, .monaco-editor, #mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar"))return null;
+    const codeNode=preEl.querySelector("code")||preEl;
+    const raw=(codeNode.textContent||"").trim();
+    if(raw.length<15||raw.length>32000)return null;
+
+    // Signature A: broken/unclosed MCP JSONL protocol block that failed to render a .function-block
+    if(raw.includes('"function_call_start"')){
+      return {kind:"broken_jsonl",toolName:"(jsonl)",snippet:raw.slice(0,120)};
+    }
+
+    // Signature B: wrong JSON wrapper like {"tool":"webcodex.read_files","args":{...}} or {"name":"...","arguments":{...}}
+    const candidates=[];
+    if(raw.startsWith("{")&&raw.endsWith("}")){
+      candidates.push(raw);
+    }else if(raw.includes("{")){
+      for(const line of raw.split(/\\r?\\n/)){
+        const t=line.trim();
+        if(t.startsWith("{")&&t.endsWith("}"))candidates.push(t);
+      }
+    }
+    for(const cand of candidates.slice(0,8)){
+      try{
+        const obj=JSON.parse(cand);
+        if(!obj||typeof obj!=="object"||Array.isArray(obj))continue;
+        if(obj.type==="function_call_start"||obj.type==="function_call_end"||obj.type==="parameter"||obj.type==="description")continue;
+        const toolName=obj.tool||obj.tool_name||obj.function||obj.function_name||obj.name;
+        const hasArgs=("args" in obj)||("arguments" in obj)||("params" in obj)||("parameters" in obj)||("input" in obj)||obj.type==="tool_call"||obj.type==="function_call";
+        if(hasArgs&&isKnownToolName(toolName)){
+          return {kind:"wrong_json_wrapper",toolName:String(toolName).trim(),snippet:cand.slice(0,120)};
+        }
+      }catch{}
+    }
+    return null;
+  };
+
+  // Lightweight memory slimming: trim large duplicate .result-pre DOM inside old already-submitted cards (keep latest 3 turns untouched)
+  const pruneOldResultPanels=(root,results)=>{
+    try{
+      if(!results||results.length<=3)return;
+      const cutoff=results[results.length-3];
+      const panels=root.querySelectorAll(".function-results-panel");
+      for(const p of panels){
+        if(!p.isConnected||p.getAttribute("data-mcp-wd-pruned")==="1")continue;
+        if((p.compareDocumentPosition(cutoff)&Node.DOCUMENT_POSITION_FOLLOWING)===0)continue;
+        const pre=p.querySelector(".result-pre");
+        if(pre&&pre.textContent&&pre.textContent.length>400){
+          pre.textContent="[Archived by Watchdog - already submitted to chat]";
+          p.setAttribute("data-mcp-wd-pruned","1");
+          prunedPanels++;
+        }
+      }
+    }catch{}
+  };
+
+  const cardFingerprint=(block,resultCount,idxInTurn)=>{
+    const txt=(block.textContent||"").replace(/\\s+/g," ").trim().slice(0,120);
+    return location.pathname+"::r"+resultCount+"::i"+idxInTurn+"::"+txt;
+  };
+
+  const waitCardDone=(block,timeoutMs=125e3)=>new Promise(resolve=>{
+    const start=Date.now();
+    const timer=setInterval(()=>{
+      if(!block.isConnected||block.classList.contains("exec-success")||block.classList.contains("exec-error")||Date.now()-start>=timeoutMs){
+        clearInterval(timer);
+        resolve();
+      }
+    },180);
+  });
+
+  const readComposerInfo=()=>{
+    try{
+      let input=null;
+      if(pr())input=xa();
+      else if(Ir())input=yo();
+      else if($e())input=document.querySelector('rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], textarea');
+      if(!input||!input.isConnected)return{input:null,text:"",hasToolResultChip:!1,chipCount:0};
+      const text=(input instanceof HTMLTextAreaElement||input instanceof HTMLInputElement?input.value:input.innerText||input.textContent||"")||"";
+      let hasToolResultChip=!1,chipCount=0;
+      try{
+        if(ve&&typeof ve.hasPendingChips==="function"&&ve.hasPendingChips()){
+          const srcs=typeof ve.pendingChipSources==="function"?ve.pendingChipSources():[];
+          chipCount=srcs.length;
+          hasToolResultChip=srcs.includes("tool-result");
+        }
+      }catch{}
+      return{input,text,hasToolResultChip,chipCount};
+    }catch{return{input:null,text:"",hasToolResultChip:!1,chipCount:0}}
+  };
+
+  const tick=async()=>{
+    try{
+      if(!Gw())return;
+      if(location.href!==lastHref){
+        const prev=lastHref;
+        lastHref=location.href;
+        const _sameAppsFlow=prev.includes("/apps")&&lastHref.includes("/apps");
+        const _sameGeminiFlow=prev.includes("/app")&&lastHref.includes("/app/");
+        const _recentDispatch=(Date.now()-lastActivityAt<180000)&&(lastEvent==="supervisor-dispatch"||lastEvent==="user-send"||lastEvent==="submit");
+        if(!_sameAppsFlow&&!_sameGeminiFlow&&!_recentDispatch){
+          hasSessionActivity=!1;
+          idleNotified=!1;
+          consecutiveFormatNudges=0;
+          stuckSig="";
+          stuckSince=0;
+          removeBanner();
+        }
+      }
+      const chatRoot=getMainChatRoot();
+      const {results,lastBoundary,resultCount}=getBoundaryInfo(chatRoot);
+      const blocks=Array.from(chatRoot.querySelectorAll(".function-block")).filter(b=>b.isConnected);
+      const now=Date.now();
+      for(const b of blocks){
+        if(!firstSeen.has(b))firstSeen.set(b,now);
+      }
+      pruneOldResultPanels(chatRoot,results);
+
+      const autoState=getAutoState();
+      if(!autoState)return;
+      if(isPageBusy()){
+        lastActivityAt=now;
+        stuckSig="";stuckSince=0;
+        return;
+      }
+
+      const tailBlocks=blocks.filter(b=>isAfterBoundary(b,lastBoundary));
+      const canResumeTail=hasSessionActivity||resultCount>0;
+
+      // Plan B-1: Rescue orphaned unexecuted .function-block(s) in the latest turn (O(N) + post-F5 mid-loop resume)
+      if(autoState.autoExecute&&tailBlocks.length>0&&canResumeTail){
+        const dwellMs=Math.max(12e3,((autoState.autoExecuteDelay||2)*1e3)+1e4);
+        const eligible=[];
+        let idxInTurn=0;
+        for(const b of tailBlocks){
+          if(b.getAttribute("data-mcp-watchdog-rescued")==="1")continue;
+          if(b.getAttribute("data-mcp-manual-executed")==="1")continue;
+          if(b.classList.contains("exec-running")||b.classList.contains("exec-success")||b.classList.contains("exec-error"))continue;
+          const seenAt=firstSeen.get(b)||now;
+          if(now-seenAt<dwellMs)continue;
+          const btn=b.querySelector(".execute-button");
+          if(!btn||btn.disabled||!isVisible(btn))continue;
+          const fp=cardFingerprint(b,resultCount,idxInTurn++);
+          if(persistedKeys.has(fp))continue;
+          eligible.push({block:b,btn,fp});
+        }
+        if(eligible.length>0){
+          rescueRunning=!0;
+          hasSessionActivity=!0;
+          lastActivityAt=now;
+          lastEvent="plan-b1-rescue";
+          window.__mcpExecPending=(window.__mcpExecPending||0)+eligible.length;
+          console.warn("[MCP Watchdog] Plan B-1: rescuing "+eligible.length+" stalled tail card(s)",eligible.map(x=>x.block.getAttribute("data-block-id")||x.fp.slice(-40)));
+          try{
+            for(const item of eligible){
+              try{
+                if(!item.block.isConnected||item.block.classList.contains("exec-success")||item.block.classList.contains("exec-error")||item.btn.disabled){
+                  continue;
+                }
+                item.block.setAttribute("data-mcp-watchdog-rescued","1");
+                rememberKey(item.fp);
+                item.btn.setAttribute("data-mcp-watchdog-exec","1");
+                rescuedCards++;
+                lastActivityAt=Date.now();
+                item.btn.click();
+                await waitCardDone(item.block);
+              }finally{
+                window.__mcpExecPending=Math.max(0,(window.__mcpExecPending||1)-1);
+              }
+            }
+          }finally{
+            rescueRunning=!1;
+          }
+          return;
+        }
+      }
+
+      // Plan B-1.5: Batch-insert un-inserted tool results ([直接插入]) together into ONE combined message
+      if(autoState.autoInsert){
+        const insBtns=Array.from(chatRoot.querySelectorAll(".insert-result-button")).filter(b=>b.isConnected&&isAfterBoundary(b,lastBoundary));
+        for(const ib of insBtns){
+          if(!firstSeenInsert.has(ib))firstSeenInsert.set(ib,now);
+        }
+        const insertDwellMs=Math.max(10e3,((autoState.autoInsertDelay||2)*1e3)+8e3);
+        const pendingIns=[];
+        for(const ib of insBtns){
+          if(ib.disabled||ib.classList.contains("insert-success")||ib.getAttribute("data-mcp-wd-inserted")==="1")continue;
+          if(!isVisible(ib))continue;
+          const seenAt=firstSeenInsert.get(ib)||now;
+          if(now-seenAt<insertDwellMs)continue;
+          pendingIns.push(ib);
+        }
+        if(pendingIns.length>0){
+          rescueRunning=!0;
+          hasSessionActivity=!0;
+          lastActivityAt=now;
+          lastEvent="plan-b1.5-insert";
+          window.__mcpExecPending=(window.__mcpExecPending||0)+1;
+          console.warn("[MCP Watchdog] Plan B-1.5: batch-inserting "+pendingIns.length+" un-inserted result(s) into ONE message");
+          try{
+            for(const ib of pendingIns){
+              if(!ib.isConnected||ib.disabled||ib.classList.contains("insert-success"))continue;
+              ib.setAttribute("data-mcp-wd-inserted","1");
+              ib.setAttribute("data-mcp-wd-batch-insert","1");
+              rescuedInserts++;
+              ib.click();
+              await new Promise(r=>setTimeout(r,260));
+            }
+            if(autoState.autoSubmit){
+              await new Promise(r=>setTimeout(r,300));
+              const st=Ye&&typeof Ye.getCurrentAdapterState==="function"?await Ye.getCurrentAdapterState():null;
+              const adapter=st&&st.plugin;
+              if(adapter&&typeof adapter.submitForm==="function"){
+                if(Qn())try{od();}catch{}
+                const ok=await adapter.submitForm({submissionKind:"auto",canProceed:()=>!0});
+                if(ok){rescuedSubmits++;lastActivityAt=Date.now();}
+              }
+            }
+          }finally{
+            window.__mcpExecPending=Math.max(0,(window.__mcpExecPending||1)-1);
+            rescueRunning=!1;
+          }
+          return;
+        }
+      }
+
+      // Plan B-3: Rescue <function_result> stuck in composer / chip bar
+      const comp=readComposerInfo();
+      if(autoState.autoSubmit){
+        const hasResult=comp.hasToolResultChip||comp.text.includes("<function_result");
+        if(hasResult&&comp.input){
+          const root=typeof __mcpGetAIStudioComposerRoot==="function"&&Ir()?__mcpGetAIStudioComposerRoot(comp.input):document;
+          const uploading=typeof __mcpHasAIStudioUploadSpinner==="function"&&Ir()?__mcpHasAIStudioUploadSpinner(root):!1;
+          if(!uploading){
+            const sig=comp.text.slice(0,120)+":"+comp.text.length+":"+comp.chipCount;
+            if(sig!==stuckSig){stuckSig=sig;stuckSince=now;}
+            const submitDwellMs=Math.max(15e3,((autoState.autoSubmitDelay||2)*1e3)+12e3);
+            if(now-stuckSince>=submitDwellMs&&!rescuedSigs.has(sig)){
+              rescuedSigs.add(sig);
+              if(rescuedSigs.size>30){rescuedSigs.clear();rescuedSigs.add(sig);}
+              const st=Ye&&typeof Ye.getCurrentAdapterState==="function"?await Ye.getCurrentAdapterState():null;
+              const adapter=st&&st.plugin;
+              if(adapter&&typeof adapter.submitForm==="function"){
+                rescuedSubmits++;
+                hasSessionActivity=!0;
+                lastActivityAt=now;
+                lastEvent="plan-b3-submit";
+                console.warn("[MCP Watchdog] Plan B-3: rescuing stuck <function_result> in composer");
+                if(Qn())try{od();}catch{}
+                await adapter.submitForm({submissionKind:"auto",canProceed:()=>!0});
+                stuckSig="";stuckSince=0;
+                return;
+              }
+            }
+          }
+        }else{stuckSig="";stuckSince=0;}
+      }
+
+      // Plan B-5: Auto-correct malformed tool calls (e.g. {"tool":"webcodex.read_files","args":{...}} or broken function_call_start)
+      if(autoState.autoExecute&&autoState.autoSubmit&&canResumeTail&&tailBlocks.length===0&&consecutiveFormatNudges<2&&!comp.hasToolResultChip&&comp.text.trim().length===0){
+        const pres=Array.from(chatRoot.querySelectorAll("pre")).filter(p=>p.isConnected&&isAfterBoundary(p,lastBoundary));
+        const dwellMs=Math.max(12e3,((autoState.autoExecuteDelay||2)*1e3)+1e4);
+        for(const p of pres){
+          if(p.getAttribute("data-mcp-wd-fmt-nudged")==="1")continue;
+          const bad=detectMalformedToolCall(p);
+          if(!bad)continue;
+          if(!firstSeenMalformed.has(p))firstSeenMalformed.set(p,now);
+          const seenAt=firstSeenMalformed.get(p)||now;
+          if(now-seenAt<dwellMs)continue;
+          const fp=location.pathname+"::fmt::r"+resultCount+"::"+bad.toolName+"::"+bad.snippet;
+          if(persistedKeys.has(fp))continue;
+          const st=Ye&&typeof Ye.getCurrentAdapterState==="function"?await Ye.getCurrentAdapterState():null;
+          const adapter=st&&st.plugin;
+          if(adapter&&typeof adapter.insertText==="function"&&typeof adapter.submitForm==="function"){
+            rescueRunning=!0;
+            p.setAttribute("data-mcp-wd-fmt-nudged","1");
+            rememberKey(fp);
+            rescuedFormatNudges++;
+            consecutiveFormatNudges++;
+            hasSessionActivity=!0;
+            lastActivityAt=now;
+            lastEvent="plan-b5-format-nudge";
+            console.warn("[MCP Watchdog] Plan B-5: detected malformed tool call ("+bad.kind+": "+bad.toolName+"), sending format correction nudge");
+            const nudgeMsg='[MCP 格式自动纠偏] 上一条工具调用格式错误（扩展不识别 {"tool":...,"args":...} 或未闭合的 JSONL）。请立即严格按以下 JSONL 协议重新发出刚才的 '+bad.toolName+' 调用，不要改任务逻辑：\\n\`\`\`jsonl\\n{"type": "function_call_start", "name": "TOOL_NAME", "call_id": 1}\\n{"type": "description", "text": "one line reason"}\\n{"type": "parameter", "key": "PARAM", "value": "VALUE"}\\n{"type": "function_call_end", "call_id": 1}\\n\`\`\`';
+            try{
+              const insOk=await adapter.insertText(nudgeMsg);
+              if(insOk){
+                await new Promise(r=>setTimeout(r,250));
+                if(Qn())try{od();}catch{}
+                await adapter.submitForm({submissionKind:"auto",canProceed:()=>!0});
+                lastActivityAt=Date.now();
+              }
+            }finally{
+              rescueRunning=!1;
+            }
+            return;
+          }
+        }
+      }
+
+      // Plan B-4: True stall alert after 5 minutes of inactivity in an active autonomous session
+      if(hasSessionActivity&&autoState.autoExecute&&!idleNotified&&now-lastActivityAt>=IDLE_ALERT_MS){
+        showIdleAlert();
+      }
+    }catch(err){console.warn("[MCP Watchdog] tick error:",err);}
+  };
+
+  document.addEventListener("mcp:tool-execution-complete",()=>markActivity("tool-complete"));
+  window.addEventListener("keydown",ev=>{
+    if(ev.key!=="Enter"||ev.shiftKey||ev.altKey||ev.isComposing||ev.keyCode===229)return;
+    const t=ev.target instanceof Element?ev.target:null;
+    if(!t||t.closest(".monaco-editor"))return;
+    if(t.closest('textarea, [role="textbox"][contenteditable], rich-textarea, ms-code-assistant-chat, ms-applet-generator-form'))markActivity("user-send");
+  },!0);
+  window.addEventListener("click",ev=>{
+    const t=ev.target instanceof Element?ev.target:null;
+    const btn=t&&t.closest(SEND_SEL);
+    if(btn&&!btn.disabled&&btn.getAttribute("aria-disabled")!=="true"){
+      const lbl=((btn.getAttribute("aria-label")||"")+" "+(btn.textContent||"")).trim();
+      if(!STOP_RE.test(lbl))markActivity("user-send");
+    }
+  },!0);
+
+  setInterval(()=>{tick();},5e3);
+  window.__mcpWatchdog={
+    version:"plan-b-v3",
+    markActivity,
+    tick,
+    dismissAlert:removeBanner,
+    getStatus:()=>({version:"plan-b-v3",hasSessionActivity,lastActivityAt,idleMs:Date.now()-lastActivityAt,lastEvent,rescuedCards,rescuedInserts,rescuedSubmits,rescuedFormatNudges,consecutiveFormatNudges,prunedPanels,idleNotified,busy:isPageBusy(),persistedCount:persistedKeys.size})
+  };
+  console.info("[MCP Watchdog] Plan B v3 active (B1=12s card rescue, B1.5=10s multi-result batch insert, B2=turn-gate sync, B3=15s stuck-submit, B4=5m idle alert, B5=12s malformed-JSONL auto-correction + O(N) & old-panel slimming)");
+};`;
+
+const FM_INIT_REPLACEMENT = `${WATCHDOG_HELPER}const Fm=()=>{if(typeof window>"u"||typeof document>"u"){Bt.debug("Function Call Renderer: Not running in a browser environment.");return}xR(),kM(),oM(),b2(),T2(),HO(),X.useCodeMirrorExtraction&&SR(),Hs(),X.function_result_selector&&X.function_result_selector.length>0&&Um(),dR(),ug(),X.function_result_selector&&X.function_result_selector.length>0&&yR(),gC(),__mcpInitWatchdog(),Bt.debug("Function call renderer initialized with improved parameter extraction and streaming support.")}`;
+
+replaceExact('Patch 6c (Plan B-1/B-3/B-4 Global Autonomous Watchdog)', FM_INIT_TARGET, FM_INIT_REPLACEMENT);
+
+// Patch 7a: ATP Native Injection Receiver + Patch 8a: Supervisor Command Receiver in content/index.iife.js
+const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=>{
+  const pl=payload&&typeof payload==="object"?payload:{};
+  const getAdapter=async()=>{
+    try{
+      const ad=typeof Rn<"u"&&Rn&&Rn.getState?Rn.getState().getActiveAdapter():null;
+      const p=ad&&(ad.plugin||ad.instance);
+      if(p)return p;
+    }catch{}
+    try{
+      if(typeof Ye<"u"&&Ye&&typeof Ye.getCurrentAdapterState==="function"){
+        const st=await Ye.getCurrentAdapterState();
+        if(st&&st.plugin)return st.plugin;
+      }
+    }catch{}
+    return null;
+  };
+  const getChannelMode=()=>{
+    try{
+      if(typeof $e==="function"&&$e())return "gemini";
+      if(typeof pr==="function"&&pr()){
+        const p=typeof location<"u"?location.pathname:"";
+        return /^\\/(?:app\\/)?apps\\/?$/i.test(p)?"aistudio_build_landing":"aistudio_build_app";
+      }
+      if(typeof Ir==="function"&&Ir())return "aistudio_prompts";
+    }catch{}
+    return "other";
+  };
+  const isVis=(el)=>{
+    if(!el||!el.isConnected||el.hidden||el.closest("[hidden]"))return!1;
+    try{
+      const st=window.getComputedStyle(el);
+      return st.display!=="none"&&st.visibility!=="hidden"&&st.visibility!=="collapse"&&st.opacity!=="0";
+    }catch{return!0}
+  };
+  const findStopBtn=(adapter)=>{
+    try{
+      if(typeof pr==="function"&&pr()&&typeof _d==="function"){
+        const b=_d();
+        if(b&&isVis(b))return b;
+      }
+    }catch{}
+    try{
+      if(adapter&&typeof adapter.findVisibleStopControl==="function"){
+        const ctx=typeof adapter.resolveComposerContext==="function"?adapter.resolveComposerContext():null;
+        const b=adapter.findVisibleStopControl((ctx&&ctx.root)||document);
+        if(b&&isVis(b))return b;
+      }
+    }catch{}
+    try{
+      const STOP_RE=/\\b(?:stop|cancel)\\b|停止|取消/i;
+      const cands=document.querySelectorAll('button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i], [data-test-id*="stop"]');
+      for(const b of cands){
+        if(!isVis(b))continue;
+        if(b.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar"))continue;
+        const lbl=((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).trim();
+        if(STOP_RE.test(lbl)||b.classList.contains("stop-button")||b.classList.contains("stop-generating"))return b;
+      }
+    }catch{}
+    return null;
+  };
+  const getChatRoot=()=>{
+    try{
+      return document.querySelector("ms-code-assistant-chat, ms-autoscroll-container, chat-window, main")||document;
+    }catch{return document}
+  };
+  const getLastBoundary=(root)=>{
+    const boundaries=Array.from(root.querySelectorAll('.function-result-container, [data-turn-role="user"], user-query, .user-prompt-container')).filter(el=>el.isConnected);
+    const results=boundaries.filter(el=>el.classList.contains("function-result-container"));
+    return {lastBoundary:boundaries.length?boundaries[boundaries.length-1]:null,resultCount:results.length};
+  };
+  const isAfter=(el,lb)=>{
+    if(!lb)return!0;
+    if(el===lb)return!1;
+    return (lb.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING)!==0;
+  };
+  const cleanNodeText=(node,maxLen,mode)=>{
+    try{
+      const clone=node.cloneNode(!0);
+      clone.querySelectorAll('.cdk-visually-hidden, .visually-hidden, .sr-only, [aria-hidden="true"], model-thoughts, .model-thoughts, .thought-container, .thoughts-container, .thinking-container, .response-footer, .follow-up-suggestions, .suggested-prompts, .suggestions-container, [data-test-id*="follow-up"], [data-test-id*="suggestion"], [class*="suggestion-"], [class*="follow-up"], [class*="next-step"], .function-block, .function-results-panel, .function-result-container, #mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, script, style, mat-icon, svg, button').forEach(n=>n.remove());
+      let raw=String((clone.textContent||"").replace(/\\r\\n/g,"\\n").replace(/[ \\t]+\\n/g,"\\n").replace(/\\n{3,}/g,"\\n\\n")).trim();
+      if(mode==="gemini"){
+        raw=raw.replace(/^(?:Gemini\\s*(?:说|said)\\s*)+/i,"").replace(/(?:\\s*[^\\n。！？.!?]{0,24}(?:您可以继续|您还可以|接下来您可以)[：:]\\s*|\\s*[^\\n.!?]{0,30}You can continue[：:]\\s*)$/i,"").trim();
+      }
+      if(raw.length<=maxLen)return raw;
+      return raw.slice(0,Math.floor(maxLen*0.35))+"\\n...[truncated "+(raw.length-maxLen)+" chars]...\\n"+raw.slice(-Math.floor(maxLen*0.6));
+    }catch{return ""}
+  };
+  const collectTurns=(root,mode,maxTurns)=>{
+    let rawNodes=[];
+    try{
+      if(mode==="gemini"){
+        rawNodes=Array.from(root.querySelectorAll("user-query, model-response"));
+      }else if(mode.startsWith("aistudio_build")){
+        rawNodes=Array.from(root.querySelectorAll(".bubble"));
+        if(rawNodes.length===0)rawNodes=Array.from(root.querySelectorAll("[data-turn-role]"));
+        if(rawNodes.length===0)rawNodes=Array.from(root.querySelectorAll("ms-chat-turn, ms-turn"));
+        if(rawNodes.length===0)rawNodes=Array.from(root.querySelectorAll('ms-prompt-chunk, .chat-turn-container, .turn-container, [class*="user-turn"], [class*="model-turn"]'));
+      }else{
+        rawNodes=Array.from(root.querySelectorAll("[data-turn-role]"));
+        if(rawNodes.length===0)rawNodes=Array.from(root.querySelectorAll("ms-chat-turn, ms-turn"));
+        if(rawNodes.length===0)rawNodes=Array.from(root.querySelectorAll('ms-prompt-chunk, .chat-turn-container, .turn-container, [class*="user-turn"], [class*="model-turn"]'));
+      }
+    }catch{}
+    const nodes=[];
+    for(const n of rawNodes){
+      if(!n||!n.isConnected)continue;
+      if(n.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar"))continue;
+      if(rawNodes.some(p=>p!==n&&p.contains(n)))continue;
+      nodes.push(n);
+    }
+    const turns=[];
+    const slice=nodes.slice(-Math.max(1,maxTurns||3));
+    for(let i=0;i<slice.length;i++){
+      const n=slice[i];
+      const tag=(n.tagName||"").toLowerCase();
+      const roleAttr=(n.getAttribute("data-turn-role")||"").toLowerCase();
+      const cls=String(n.className||"").toLowerCase();
+      const isBubble=n.classList&&n.classList.contains("bubble");
+      const isUser=isBubble
+        ? n.classList.contains("user")
+        : (tag==="user-query"||roleAttr==="user"||cls.includes("user-turn")||cls.includes("user-prompt")||n.classList.contains("function-result-container"));
+      const role=isUser?"user":"assistant";
+      const isLast=i===slice.length-1;
+      const text=cleanNodeText(n,isLast&&role==="assistant"?12000:1800,mode);
+      const blocks=Array.from(n.querySelectorAll(".function-block")).filter(b=>!b.closest(".function-results-panel")).map(b=>{
+        const fn=(b.querySelector(".function-name, .function-block-title")?.textContent||"").trim().slice(0,80);
+        const st=b.classList.contains("exec-running")?"running":b.classList.contains("exec-success")?"success":b.classList.contains("exec-error")?"error":"pending";
+        return {name:fn||"tool",status:st};
+      });
+      turns.push({role,text,toolBlocks:blocks});
+    }
+    return {totalTurnNodes:nodes.length,recentTurns:turns};
+  };
+  const parseSentinel=(text)=>{
+    const raw=String(text||"");
+    if(!raw)return {sentinel:null,sentinelReason:""};
+    // Strip fenced code blocks and inline backticks so prompt examples never trigger false positives
+    const cleaned=raw.replace(/\`\`\`[\\s\\S]*?\`\`\`/g," ").replace(/\`[^\`]*\`/g," ");
+    const tail=cleaned.slice(-800);
+    const bm=tail.match(/\\[\\[SUPERVISOR_BLOCKED(?::\\s*([^\\]]+))?\\]\\]/);
+    if(bm)return {sentinel:"BLOCKED",sentinelReason:(bm[1]||"").trim()};
+    if(/\\[\\[SUPERVISOR_DONE\\]\\]/.test(tail))return {sentinel:"DONE",sentinelReason:""};
+    return {sentinel:null,sentinelReason:""};
+  };
+  const readDraft=(adapter)=>{
+    try{
+      if(adapter&&typeof adapter.captureComposerSnapshot==="function"){
+        const snap=adapter.captureComposerSnapshot();
+        if(snap&&typeof snap.draft==="string")return snap.draft;
+      }
+    }catch{}
+    try{
+      const el=document.querySelector('ms-applet-generator-form textarea, ms-code-assistant-chat textarea, rich-textarea [contenteditable="true"], textarea, [role="textbox"][contenteditable="true"]');
+      if(el)return String("value" in el?el.value:(el.innerText||el.textContent||""));
+    }catch{}
+    return "";
+  };
+  const inspectNow=async(opts)=>{
+    const adapter=await getAdapter();
+    const mode=getChannelMode();
+    const root=getChatRoot();
+    const {lastBoundary,resultCount}=getLastBoundary(root);
+    const wd=window.__mcpWatchdog&&typeof window.__mcpWatchdog.getStatus==="function"?window.__mcpWatchdog.getStatus():null;
+    const stopBtn=findStopBtn(adapter);
+    const stopVisible=!!stopBtn;
+    const runningExecCards=Array.from(root.querySelectorAll(".function-block.exec-running")).filter(b=>b.isConnected).length;
+    const loadingPanels=Array.from(root.querySelectorAll(".function-results-loading")).filter(isVis).length;
+    const pendingExecCards=Array.from(root.querySelectorAll(".function-block")).filter(b=>{
+      if(!b.isConnected||!isAfter(b,lastBoundary))return!1;
+      if(b.classList.contains("exec-running")||b.classList.contains("exec-success")||b.classList.contains("exec-error"))return!1;
+      const btn=b.querySelector(".execute-button");
+      return!!(btn&&!btn.disabled&&isVis(btn));
+    }).length;
+    const pendingInsertButtons=Array.from(root.querySelectorAll(".insert-result-button")).filter(b=>{
+      return b.isConnected&&isAfter(b,lastBoundary)&&!b.disabled&&!b.classList.contains("insert-success")&&isVis(b);
+    }).length;
+    const draft=readDraft(adapter);
+    const chipList=typeof ve<"u"&&ve&&Array.isArray(ve.chips)?ve.chips:[];
+    const composerHasResult=draft.includes("<function_result")||chipList.some(c=>c&&(c.source==="tool-result"||String(c.text||"").includes("<function_result")));
+    const hasInstructionsChip=chipList.some(c=>c&&c.source==="instructions");
+    const busy=!!(stopVisible||(wd&&wd.busy)||runningExecCards>0||loadingPanels>0||(window.__mcpExecPending||0)>0);
+    let state="idle";
+    if(runningExecCards>0||loadingPanels>0||(window.__mcpExecPending||0)>0)state="tool_running";
+    else if(busy)state="generating";
+    else if(pendingInsertButtons>0||composerHasResult)state="waiting_insert";
+    else if(pendingExecCards>0)state="plan_b_recovering";
+    else if(wd&&wd.consecutiveFormatNudges>=2)state="circuit_breaker";
+    else if(wd&&wd.idleNotified)state="stalled";
+    let mcpStatus="unknown";
+    try{if(typeof _n<"u"&&_n&&typeof _n.getState==="function")mcpStatus=_n.getState().status||"unknown";}catch{}
+    let autoSettings=null;
+    try{
+      const st=typeof an<"u"&&an&&typeof an.getState==="function"?an.getState():null;
+      const prefs=window.__mcpAutomationState||(st&&st.preferences)||null;
+      autoSettings={mcpEnabled:st?st.mcpEnabled!==!1:!0,autoExecute:!!(prefs&&prefs.autoExecute),autoInsert:!!(prefs&&prefs.autoInsert),autoSubmit:!!(prefs&&prefs.autoSubmit)};
+    }catch{}
+    const maxTurns=opts&&opts.summaryOnly?1:Math.max(1,Math.min(12,Number(opts&&opts.recentTurns)||3));
+    const {totalTurnNodes,recentTurns}=collectTurns(root,mode,maxTurns);
+    const turnCount=Math.max(totalTurnNodes,resultCount);
+    const domNodes=document.getElementsByTagName("*").length;
+    const oomRisk=(mode.startsWith("aistudio_build")&&(turnCount>=85||domNodes>=45000))?"high":(mode.startsWith("aistudio_build")&&(turnCount>=60||domNodes>=25000))?"medium":"low";
+    const lastAsst=[...recentTurns].reverse().find(t=>t.role==="assistant")||null;
+    const lastAssistantReply=lastAsst?lastAsst.text:"";
+    const {sentinel,sentinelReason}=parseSentinel(lastAssistantReply);
+    const out={
+      ok:!0,
+      site:(adapter&&adapter.name)||mode,
+      channelMode:mode,
+      url:location.href,
+      title:document.title,
+      ts:Date.now(),
+      state,
+      busy,
+      stopVisible,
+      mcpConnected:mcpStatus==="connected",
+      mcpStatus,
+      autoSettings,
+      pendingExecCards,
+      runningExecCards,
+      pendingInsertButtons,
+      composerHasResult,
+      composerDraftLen:draft.trim().length,
+      hasInstructionsChip,
+      turnCount,
+      toolResultCount:resultCount,
+      domNodes,
+      oomRisk,
+      watchdog:wd,
+      sentinel,
+      sentinelReason,
+      lastReplyLen:lastAssistantReply.length,
+      lastReplyTail:lastAssistantReply.slice(-300)
+    };
+    if(!(opts&&opts.summaryOnly)){
+      out.recentTurns=recentTurns;
+      out.lastAssistantReply=lastAssistantReply;
+    }
+    return out;
+  };
+  if(action==="inspect"){
+    return await inspectNow(pl);
+  }
+  if(action==="dispatch"){
+    const adapter=await getAdapter();
+    if(!adapter||typeof adapter.insertText!=="function")return {ok:!1,error:"no_active_adapter"};
+    const prompt=String(pl.prompt||"").trim();
+    if(!prompt)return {ok:!1,error:"empty_prompt"};
+    const pre=await inspectNow({summaryOnly:!0});
+    if(pre.composerDraftLen>0&&!pl.forceOverwriteDraft){
+      return {ok:!1,error:"composer_has_user_draft",draftLen:pre.composerDraftLen,draftPreview:readDraft(adapter).trim().slice(0,120)};
+    }
+    const injMode=String(pl.injectInstructions||"auto").toLowerCase();
+    const shouldInject=injMode==="always"||(injMode==="auto"&&pre.turnCount===0&&!pre.hasInstructionsChip);
+    let instructionsInjected=!1;
+    if(shouldInject&&typeof yw==="function"){
+      try{
+        const insText=String(yw()||"").trim();
+        if(insText){
+          const lbl=typeof Ve==="function"?Ve("chips.mcpInstructions"):"MCP Instructions";
+          const okIns=await adapter.insertText(insText,{source:"instructions",label:lbl,chipKey:"mcp-instructions"});
+          instructionsInjected=okIns!==!1;
+          await new Promise(r=>setTimeout(r,120));
+        }
+      }catch{}
+    }
+    const reqTool=String(pl.geminiTool||"none").toLowerCase();
+    let geminiToolSelected=!1;
+    let geminiToolWarning="";
+    if(reqTool&&reqTool!=="none"&&typeof $e==="function"&&$e()){
+      const TOOL_PATTERNS={
+        search:/在\\s*Google\\s*上搜索|Google\\s*Search|Search\\s*with\\s*Google/i,
+        image:/制作图片|Create\\s*image|Generate\\s*image|Imagen/i,
+        canvas:/\\bCanvas\\b/i,
+        deep_research:/Deep\\s*Research|深度研究/i,
+        video:/制作视频|Create\\s*video|Generate\\s*video/i,
+        music:/制作音乐|Create\\s*music|Generate\\s*music/i
+      };
+      const pat=TOOL_PATTERNS[reqTool];
+      if(pat){
+        const isExtNode=(el)=>!!(el&&el.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, .function-block"));
+        const waitMenu=async(fn,ms=1800)=>{
+          const end=Date.now()+ms;
+          while(Date.now()<end){
+            const v=fn();
+            if(v)return v;
+            await new Promise(r=>setTimeout(r,80));
+          }
+          return fn();
+        };
+        const getMenuRoots=()=>{
+          const roots=Array.from(document.querySelectorAll('.gem-menu, .submenu-gem-menu, [role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane')).filter(el=>isVis(el)&&!isExtNode(el));
+          return roots;
+        };
+        const findMenuItem=(re)=>{
+          const roots=getMenuRoots();
+          const pool=[];
+          const seen=new Set();
+          const addNode=(el)=>{if(el&&!seen.has(el)&&isVis(el)&&!isExtNode(el)&&!el.disabled&&el.getAttribute("aria-disabled")!=="true"){seen.add(el);pool.push(el);}};
+          for(const r of roots){
+            r.querySelectorAll('button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="button"], a, li, .gem-menu-item').forEach(addNode);
+          }
+          if(pool.length===0){
+            document.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], button.mat-mdc-menu-item, .gem-menu button, .submenu-gem-menu button').forEach(addNode);
+          }
+          const matches=[];
+          for(const it of pool){
+            const txt=((it.getAttribute("aria-label")||"")+" "+(it.textContent||"")).replace(/\\s+/g," ").trim();
+            if(txt&&txt.length<=120&&re.test(txt))matches.push({el:it,len:txt.length});
+          }
+          if(matches.length>0){
+            const leafMatches=matches.filter(m=>!matches.some(o=>o.el!==m.el&&m.el.contains(o.el)));
+            const list=leafMatches.length>0?leafMatches:matches;
+            list.sort((a,b)=>a.len-b.len);
+            return list[0].el;
+          }
+          const leafFallback=[];
+          for(const r of roots){
+            if(!r.matches||(!r.matches('.gem-menu, .submenu-gem-menu, [role="menu"]')&&!String(r.id||"").startsWith("ng-menu-")))continue;
+            const els=Array.from(r.querySelectorAll("div, span, p")).filter(el=>isVis(el)&&!isExtNode(el));
+            for(const el of els){
+              const txt=String(el.textContent||"").replace(/\\s+/g," ").trim();
+              if(txt&&txt.length<=64&&re.test(txt))leafFallback.push({el,len:txt.length});
+            }
+          }
+          if(leafFallback.length>0){
+            const deepest=leafFallback.filter(m=>!leafFallback.some(o=>o.el!==m.el&&m.el.contains(o.el)));
+            const pick=(deepest.length>0?deepest:leafFallback).sort((a,b)=>a.len-b.len)[0].el;
+            return pick.closest('button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="button"], li, [tabindex], .gem-menu-item')||pick;
+          }
+          return null;
+        };
+        const findPlusBtn=()=>{
+          const ctx=typeof adapter.resolveComposerContext==="function"?adapter.resolveComposerContext():null;
+          const inputEl=(ctx&&ctx.input)||document.querySelector('rich-textarea, [contenteditable="true"][role="textbox"], .ql-editor');
+          const composerScope=(ctx&&(ctx.root||ctx.container))||(inputEl&&typeof inputEl.closest==="function"&&inputEl.closest("input-container, .input-area-container, .input-area, form, fieldset, .bottom-container"))||null;
+          const isPlus=(b)=>{
+            const aria=String(b.getAttribute("aria-label")||"").trim();
+            const tip=String(b.getAttribute("mattooltip")||"").trim();
+            const rawTxt=String(b.textContent||"").replace(/\\s+/g," ").trim();
+            const lbl=(aria+" "+tip+" "+rawTxt).trim();
+            if(/主菜单|Main\\s*menu|关闭菜单|收起|侧边栏|navigation/i.test(aria+" "+tip))return!1;
+            const iconEl=b.querySelector("mat-icon, .material-symbols-outlined, .material-icons, .google-symbols");
+            const icon=String((iconEl&&(iconEl.getAttribute("fonticon")||iconEl.textContent))||"").trim().toLowerCase();
+            return icon==="add"||icon==="add_circle"||icon==="add_2"||rawTxt==="+"||/上传和工具|Upload\\s*and\\s*tools|打开上传文件菜单|添加文件|添加内容|上传文件|Open\\s*upload|Add\\s*files|Upload\\s*file|Plus\\s*menu|菜单选项|工具菜单|Tools\\s*menu/i.test(lbl);
+          };
+          const scan=(sc)=>Array.from(sc.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtNode(b)&&!b.disabled&&isPlus(b));
+          const leadWrap=document.querySelector(".leading-actions-wrapper");
+          if(leadWrap){
+            const inLead=scan(leadWrap);
+            if(inLead.length>0)return inLead[0];
+            const firstLeadBtn=Array.from(leadWrap.querySelectorAll("button")).find(b=>isVis(b)&&!isExtNode(b)&&!b.disabled);
+            if(firstLeadBtn)return firstLeadBtn;
+          }
+          if(composerScope){
+            const inScope=scan(composerScope);
+            if(inScope.length>0)return inScope[0];
+          }
+          const all=scan(document);
+          if(all.length===0)return null;
+          if(all.length===1)return all[0];
+          if(inputEl&&typeof inputEl.getBoundingClientRect==="function"){
+            const ir=inputEl.getBoundingClientRect();
+            const scored=all.map(b=>{const br=typeof b.getBoundingClientRect==="function"?b.getBoundingClientRect():{top:0};return {b,d:Math.abs(br.top-ir.top)};}).sort((a,b)=>a.d-b.d);
+            return scored[0].b;
+          }
+          return all[all.length-1];
+        };
+        const alreadyOpen=!!findMenuItem(/更多工具|More\\s*tools|制作图片|在\\s*Google\\s*上搜索|Canvas|Deep\\s*Research/i);
+        const plusBtn=alreadyOpen?null:findPlusBtn();
+        if(alreadyOpen||plusBtn){
+          if(plusBtn)plusBtn.click();
+          let targetItem=await waitMenu(()=>findMenuItem(pat),900);
+          if(!targetItem){
+            const moreItem=findMenuItem(/更多工具|More\\s*tools/i);
+            if(moreItem){
+              try{if(typeof PointerEvent==="function")moreItem.dispatchEvent(new PointerEvent("pointerenter",{bubbles:!0}));}catch{}
+              try{moreItem.dispatchEvent(new MouseEvent("mouseenter",{bubbles:!0}));}catch{}
+              try{moreItem.dispatchEvent(new MouseEvent("mouseover",{bubbles:!0}));}catch{}
+              targetItem=await waitMenu(()=>findMenuItem(pat),320);
+              if(!targetItem){
+                moreItem.click();
+                targetItem=await waitMenu(()=>findMenuItem(pat),1200);
+              }
+            }
+          }
+          if(targetItem){
+            targetItem.click();
+            geminiToolSelected=!0;
+            await new Promise(r=>setTimeout(r,220));
+          }else{
+            const pLbl=plusBtn?String(plusBtn.getAttribute("aria-label")||plusBtn.textContent||"").replace(/\\s+/g," ").trim().slice(0,40):"already_open";
+            const mRoots=getMenuRoots();
+            const sample=[];
+            for(const r of mRoots){
+              Array.from(r.querySelectorAll('button, [role="menuitem"], li, .gem-menu-item')).slice(0,8).forEach(el=>{
+                const t=String(el.getAttribute("aria-label")||el.textContent||"").replace(/\\s+/g," ").trim().slice(0,32);
+                if(t&&sample.length<6)sample.push(t);
+              });
+            }
+            geminiToolWarning="gemini_tool_menu_item_not_found:"+reqTool+"|plus="+pLbl+"|menus="+mRoots.length+"|items="+sample.join(",");
+            try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+          }
+        }else{
+          geminiToolWarning="gemini_plus_button_not_found";
+        }
+      }
+    }
+    let inserted=!1;
+    const prevFlushing=typeof ve<"u"&&ve?ve.flushing:void 0;
+    if(typeof ve<"u"&&ve)ve.flushing=!0;
+    try{inserted=await adapter.insertText(prompt)!==!1;}finally{if(typeof ve<"u"&&ve)ve.flushing=prevFlushing;}
+    if(!inserted)return {ok:!1,error:"insert_text_failed",channelMode:pre.channelMode};
+    let attachedCount=0;
+    const rawAttachments=Array.isArray(pl.files)&&pl.files.length>0?pl.files:(Array.isArray(pl.images)?pl.images:[]);
+    if(rawAttachments.length>0){
+      const files=[];
+      for(const im of rawAttachments){
+        if(!im||!im.dataBase64)continue;
+        try{
+          const bin=atob(String(im.dataBase64).replace(/\\s+/g,""));
+          const bytes=new Uint8Array(bin.length);
+          for(let k=0;k<bin.length;k++)bytes[k]=bin.charCodeAt(k);
+          files.push(new File([bytes],im.fileName||"supervisor_attachment.bin",{type:im.mimeType||"application/octet-stream",lastModified:Date.now()}));
+        }catch{}
+      }
+      if(files.length>0){
+        if(typeof adapter.attachMediaFiles==="function"){
+          if(await adapter.attachMediaFiles(files))attachedCount=files.length;
+        }else if(typeof adapter.attachFile==="function"){
+          for(const f of files){if(await adapter.attachFile(f))attachedCount++;}
+        }
+      }
+      if(attachedCount===0){
+        return {ok:!1,error:"attachment_inject_failed",requestedAttachments:rawAttachments.length,channelMode:pre.channelMode};
+      }
+    }
+    let submitted=!1;
+    if(pl.autoSubmit!==!1&&typeof adapter.submitForm==="function"){
+      await new Promise(r=>setTimeout(r,200));
+      try{if(typeof Qn==="function"&&Qn()&&typeof od==="function")od();}catch{}
+      try{submitted=await adapter.submitForm({submissionKind:"user",canProceed:()=>!0})!==!1;}catch{}
+      if(submitted&&window.__mcpWatchdog&&typeof window.__mcpWatchdog.markActivity==="function"){
+        window.__mcpWatchdog.markActivity("supervisor-dispatch");
+      }
+    }
+    return {
+      ok:pl.autoSubmit===!1?inserted:submitted,
+      inserted,
+      submitted,
+      instructionsInjected,
+      attachedCount,
+      geminiToolSelected,
+      geminiToolWarning,
+      channelMode:pre.channelMode,
+      beforeTurnCount:pre.turnCount,
+      beforeResultCount:pre.toolResultCount,
+      beforeReplyLen:pre.lastReplyLen
+    };
+  }
+  if(action==="intervene"){
+    const sub=String(pl.interveneAction||pl.action||"").toLowerCase();
+    const adapter=await getAdapter();
+    if(sub==="stop"){
+      const btn=findStopBtn(adapter);
+      if(!btn)return {ok:!0,stopped:!1,reason:"no_visible_stop_button"};
+      btn.click();
+      return {ok:!0,stopped:!0};
+    }
+    if(sub==="dismiss_alert"){
+      if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.dismissAlert==="function")window.__mcpWatchdog.dismissAlert();
+      return {ok:!0,dismissed:!0};
+    }
+    if(sub==="start_research"){
+      const btns=Array.from(document.querySelectorAll("button")).filter(b=>isVis(b)&&!b.disabled&&!b.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar"));
+      for(const b of btns){
+        const lbl=((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).trim();
+        if(/^(?:开始研究|Start\\s*research|开始深度研究)$/i.test(lbl)){
+          b.click();
+          if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("start-research");
+          return {ok:!0,started:!0,label:lbl};
+        }
+      }
+      return {ok:!1,error:"start_research_button_not_found"};
+    }
+    if(sub==="rescue"){
+      const root=getChatRoot();
+      const {lastBoundary}=getLastBoundary(root);
+      const execBtns=Array.from(root.querySelectorAll(".function-block")).filter(b=>{
+        if(!b.isConnected||!isAfter(b,lastBoundary))return!1;
+        if(b.classList.contains("exec-running")||b.classList.contains("exec-success")||b.classList.contains("exec-error"))return!1;
+        const btn=b.querySelector(".execute-button");
+        return!!(btn&&!btn.disabled&&isVis(btn));
+      }).map(b=>b.querySelector(".execute-button")).filter(Boolean);
+      if(execBtns.length>0){
+        for(const btn of execBtns){
+          btn.setAttribute("data-mcp-watchdog-exec","1");
+          btn.click();
+          await new Promise(r=>setTimeout(r,220));
+        }
+        return {ok:!0,rescueAction:"clicked_execute_buttons",count:execBtns.length};
+      }
+      const draft=readDraft(adapter);
+      const chipList=typeof ve<"u"&&ve&&Array.isArray(ve.chips)?ve.chips:[];
+      const hasRes=draft.includes("<function_result")||chipList.some(c=>c&&(c.source==="tool-result"||String(c.text||"").includes("<function_result")));
+      if(hasRes&&adapter&&typeof adapter.submitForm==="function"){
+        try{if(typeof Qn==="function"&&Qn()&&typeof od==="function")od();}catch{}
+        const subOk=await adapter.submitForm({submissionKind:"auto",canProceed:()=>!0})!==!1;
+        return {ok:subOk,rescueAction:"submitted_stuck_composer",submitted:subOk};
+      }
+      const insBtns=Array.from(root.querySelectorAll(".insert-result-button")).filter(b=>b.isConnected&&isAfter(b,lastBoundary)&&!b.disabled&&!b.classList.contains("insert-success")&&isVis(b));
+      if(insBtns.length>0){
+        for(const ib of insBtns){
+          ib.setAttribute("data-mcp-wd-batch-insert","1");
+          ib.click();
+          await new Promise(r=>setTimeout(r,260));
+        }
+        let subOk=!1;
+        if(adapter&&typeof adapter.submitForm==="function"){
+          await new Promise(r=>setTimeout(r,280));
+          try{if(typeof Qn==="function"&&Qn()&&typeof od==="function")od();}catch{}
+          try{subOk=await adapter.submitForm({submissionKind:"auto",canProceed:()=>!0})!==!1;}catch{}
+        }
+        return {ok:!0,rescueAction:"batch_inserted_results",count:insBtns.length,submitted:subOk};
+      }
+      if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.tick==="function"){
+        await window.__mcpWatchdog.tick();
+        return {ok:!0,rescueAction:"watchdog_tick"};
+      }
+      return {ok:!0,rescueAction:"noop"};
+    }
+    return {ok:!1,error:"unknown_intervene_action:"+sub};
+  }
+  if(action==="custom_instructions"){
+    if(!(typeof pr==="function"&&pr())){
+      return {ok:!1,error:"only_supported_on_aistudio_build",channelMode:getChannelMode()};
+    }
+    const mode=String(pl.mode||"get").toLowerCase();
+    const waitFor=async(fn,ms=3000)=>{
+      const end=Date.now()+ms;
+      while(Date.now()<end){
+        const v=fn();
+        if(v)return v;
+        await new Promise(r=>setTimeout(r,100));
+      }
+      return fn();
+    };
+    const isExtEl=(el)=>!!(el&&el.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, .function-block"));
+    const findDrawerTextarea=()=>{
+      const exact=document.querySelector('#custom-si-textarea, textarea.custom-system-instructions-textarea');
+      if(exact&&isVis(exact)&&!isExtEl(exact)){
+        const panel=exact.closest('mat-dialog-container, [role="dialog"], .cdk-overlay-pane')||exact.parentElement||document;
+        return {ta:exact,panel};
+      }
+      const dialogs=Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]')).filter(d=>isVis(d)&&!isExtEl(d));
+      for(const dlg of dialogs){
+        const ta=dlg.querySelector("textarea");
+        if(ta&&isVis(ta)&&!ta.closest("ms-applet-generator-form, ms-code-assistant-chat")){
+          return {ta,panel:dlg};
+        }
+      }
+      return null;
+    };
+    const findCloseBtn=(scope)=>{
+      const root=scope||document;
+      const exact=root.querySelector('button[aria-label="关闭面板"], button[aria-label="Close panel"], button[aria-label="Close"]');
+      if(exact&&isVis(exact)&&!isExtEl(exact)&&!exact.disabled)return exact;
+      const btns=Array.from(root.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtEl(b)&&!b.disabled);
+      for(const b of btns){
+        const lbl=((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).trim();
+        const icon=(b.querySelector("mat-icon, .material-symbols-outlined, .material-icons")?.textContent||"").trim().toLowerCase();
+        if(/^(?:取消|Cancel)$/i.test(lbl))return b;
+        if(icon==="close"||/^(?:close|关闭|关闭面板|×|✕)$/i.test(lbl))return b;
+      }
+      return null;
+    };
+    const closePanel=async()=>{
+      for(let step=0;step<3;step++){
+        const dialogs=Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]')).filter(d=>isVis(d)&&!isExtEl(d));
+        const topDlg=dialogs.length?dialogs[dialogs.length-1]:null;
+        if(!topDlg)break;
+        const cb=findCloseBtn(topDlg);
+        if(!cb)break;
+        cb.click();
+        await new Promise(r=>setTimeout(r,240));
+      }
+    };
+    const findCustomInstrRow=()=>{
+      const exact=document.querySelector('button[aria-label="View or modify system instructions"], button[aria-label*="system instructions" i]');
+      if(exact&&isVis(exact)&&!isExtEl(exact))return exact;
+      const dialogs=Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]')).filter(d=>isVis(d)&&!isExtEl(d));
+      for(const dlg of dialogs){
+        const cands=Array.from(dlg.querySelectorAll('button, [role="button"], .card-container')).filter(el=>isVis(el)&&!isExtEl(el));
+        for(const el of cands){
+          const t=((el.getAttribute("aria-label")||"")+" "+(el.textContent||"")).trim();
+          if(/Custom instructions|View or modify system instructions|自定义指令/i.test(t))return el;
+        }
+      }
+      return null;
+    };
+    const findHeaderSettingsGear=()=>{
+      const exactBtns=Array.from(document.querySelectorAll('button[aria-label="设置"], button[aria-label="Settings"]')).filter(b=>isVis(b)&&!isExtEl(b)&&!b.disabled&&!b.closest('mat-dialog-container, [role="dialog"], [class*="usage"], [class*="subscription"], ms-applet-generator-form, ms-code-assistant-chat'));
+      if(exactBtns.length>0)return exactBtns[0];
+      const btns=Array.from(document.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtEl(b)&&!b.disabled);
+      const hits=[];
+      for(const b of btns){
+        if(b.closest('mat-dialog-container, [role="dialog"], [class*="usage"], [class*="subscription"], ms-applet-generator-form, ms-code-assistant-chat'))continue;
+        const lbl=((b.getAttribute("aria-label")||"")+" "+(b.getAttribute("mattooltip")||"")+" "+(b.textContent||"")).trim();
+        const icon=(b.querySelector("mat-icon, .material-symbols-outlined, .material-icons")?.textContent||"").trim().toLowerCase();
+        if(icon==="settings"||/\\bsettings\\b|设置/i.test(lbl)){
+          const rect=typeof b.getBoundingClientRect==="function"?b.getBoundingClientRect():{top:0};
+          hits.push({b,top:rect.top});
+        }
+      }
+      hits.sort((a,b)=>a.top-b.top);
+      return hits.length?hits[0].b:null;
+    };
+    let found=findDrawerTextarea();
+    if(!found){
+      let row=findCustomInstrRow();
+      if(!row){
+        const gear=findHeaderSettingsGear();
+        if(!gear)return {ok:!1,error:"settings_gear_not_found"};
+        gear.click();
+        row=await waitFor(findCustomInstrRow,3000);
+      }
+      if(!row)return {ok:!1,error:"custom_instructions_row_not_found"};
+      row.click();
+      found=await waitFor(findDrawerTextarea,3000);
+    }
+    if(!found)return {ok:!1,error:"custom_instructions_textarea_not_found"};
+    const {ta,panel}=found;
+    const prevVal=String(ta.value||"");
+    if(mode==="get"){
+      await closePanel();
+      return {ok:!0,mode:"get",instructions:prevVal,length:prevVal.length};
+    }
+    const findActionBtn=(re)=>{
+      const scopes=[panel,document].filter(Boolean);
+      for(const sc of scopes){
+        const btns=Array.from(sc.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtEl(b));
+        for(const b of btns){
+          const lbl=((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).trim();
+          if(re.test(lbl))return b;
+        }
+      }
+      return null;
+    };
+    const isEnabledBtn=(b)=>!!(b&&!b.disabled&&b.getAttribute("aria-disabled")!=="true"&&!b.classList.contains("mat-mdc-button-disabled"));
+    if(mode==="reset"){
+      const resetBtn=findActionBtn(/^(?:重置|Reset)$/i);
+      if(resetBtn&&isEnabledBtn(resetBtn)){
+        resetBtn.click();
+        await new Promise(r=>setTimeout(r,250));
+      }else{
+        const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value")?.set;
+        try{ta.focus();}catch{}
+        if(setter)setter.call(ta,"");else ta.value="";
+        ta.dispatchEvent(new Event("input",{bubbles:!0,composed:!0}));
+        ta.dispatchEvent(new Event("change",{bubbles:!0,composed:!0}));
+      }
+      const saveBtn=await waitFor(()=>{const b=findActionBtn(/Save changes|保存更改|保存/i);return isEnabledBtn(b)?b:null;},1800);
+      let saved=!1;
+      if(saveBtn){saveBtn.click();saved=!0;await new Promise(r=>setTimeout(r,500));}
+      await closePanel();
+      return {ok:!0,mode:"reset",saved,previousLength:prevVal.length,newLength:0};
+    }
+    if(mode==="set"){
+      const nextVal=String(pl.instructions??"");
+      if(nextVal===prevVal){
+        await closePanel();
+        return {ok:!0,mode:"set",unchanged:!0,saved:!1,length:nextVal.length};
+      }
+      const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value")?.set;
+      try{ta.focus();}catch{}
+      ta.dispatchEvent(new Event("focus",{bubbles:!0}));
+      if(setter)setter.call(ta,nextVal);else ta.value=nextVal;
+      try{ta.dispatchEvent(new InputEvent("input",{bubbles:!0,composed:!0,inputType:"insertText",data:nextVal}));}catch{ta.dispatchEvent(new Event("input",{bubbles:!0,composed:!0}));}
+      ta.dispatchEvent(new Event("change",{bubbles:!0,composed:!0}));
+      try{ta.dispatchEvent(new KeyboardEvent("keyup",{bubbles:!0,key:" "}));}catch{}
+      let saveBtn=await waitFor(()=>{const b=findActionBtn(/Save changes|保存更改|保存/i);return isEnabledBtn(b)?b:null;},1200);
+      if(!saveBtn){
+        try{
+          ta.focus();
+          if(typeof ta.select==="function")ta.select();
+          document.execCommand&&document.execCommand("insertText",!1,nextVal);
+          ta.dispatchEvent(new Event("input",{bubbles:!0,composed:!0}));
+          ta.dispatchEvent(new Event("change",{bubbles:!0,composed:!0}));
+          ta.dispatchEvent(new Event("blur",{bubbles:!0}));
+        }catch{}
+        saveBtn=await waitFor(()=>{const b=findActionBtn(/Save changes|保存更改|保存/i);return isEnabledBtn(b)?b:null;},1800);
+      }
+      if(!saveBtn){
+        const diagBtns=Array.from((panel||document).querySelectorAll("button")).filter(b=>isVis(b)&&!isExtEl(b)).map(b=>({txt:String(b.textContent||"").trim().slice(0,30),aria:b.getAttribute("aria-label")||"",dis:!!b.disabled,ariaDis:b.getAttribute("aria-disabled")||""})).slice(0,10);
+        await closePanel();
+        return {ok:!1,error:"save_changes_button_disabled_or_not_found",taId:ta.id||"",taClass:String(ta.className||"").slice(0,80),previousLength:prevVal.length,attemptedLength:nextVal.length,diagBtns};
+      }
+      saveBtn.click();
+      await new Promise(r=>setTimeout(r,600));
+      await closePanel();
+      return {ok:!0,mode:"set",saved:!0,previousLength:prevVal.length,newLength:nextVal.length};
+    }
+    await closePanel();
+    return {ok:!1,error:"unknown_custom_instructions_mode:"+mode};
+  }
+  return {ok:!1,error:"unknown_supervisor_action:"+action};
+};`;
+
+const ATP_CONTENT_TARGET = 'else if(o.type==="browser-bridge:insert-capture")kC(o.payload),e({success:!0});';
+const ATP_CONTENT_REPLACEMENT = `else if(o.type==="browser-bridge:insert-capture")kC(o.payload),e({success:!0});else if(o.type==="supervisor:cmd"){return __mcpSupervisorHandleCmd(o.action,o.payload).then(_res=>e(_res),_err=>e({ok:!1,error:_err instanceof Error?_err.message:String(_err)})),!0;}else if(o.type==="atp:inject"){return(async()=>{try{const _pl=o.payload||{};const _ad=Rn.getState().getActiveAdapter();const _p=(_ad&&(_ad.plugin||_ad.instance))||null;if(!_p||typeof _p.insertText!=="function"){e({ok:!1,error:"no_active_adapter"});return}const _txt=String(_pl.text||"");let _ins=!1;const _pf=typeof ve<"u"?ve.flushing:void 0;if(typeof ve<"u")ve.flushing=!0;try{_ins=await _p.insertText(_txt)!==!1}finally{if(typeof ve<"u")ve.flushing=_pf}let _att=0;if(Array.isArray(_pl.images)&&_pl.images.length>0){const _files=[];for(const _im of _pl.images){if(!_im||!_im.dataBase64)continue;try{const _bin=atob(String(_im.dataBase64).replace(/\\s+/g,"")),_b=new Uint8Array(_bin.length);for(let _k=0;_k<_bin.length;_k++)_b[_k]=_bin.charCodeAt(_k);_files.push(new File([_b],_im.fileName||"atp_pick.png",{type:_im.mimeType||"image/png",lastModified:Date.now()}))}catch{}}if(_files.length>0){if(typeof _p.attachMediaFiles==="function"){if(await _p.attachMediaFiles(_files))_att=_files.length}else if(typeof _p.attachFile==="function"){for(const _f of _files){if(await _p.attachFile(_f))_att++}}}}let _sub=!1;if(_pl.autoSubmit&&_ins&&typeof _p.submitForm==="function"){await new Promise(_r=>setTimeout(_r,180));try{_sub=await _p.submitForm({submissionKind:"user",canProceed:()=>!0})!==!1}catch{}}if(_sub){try{if(window.__atpTurnWatchTimer)clearInterval(window.__atpTurnWatchTimer);const _isBusy=()=>{try{if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.getStatus==="function"&&window.__mcpWatchdog.getStatus().busy)return!0}catch{}const _st=document.querySelectorAll('button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i], [data-test-id*="stop"]');for(const _b of _st){if(_b&&_b.isConnected){const _r=_b.getBoundingClientRect();if(_r.width>0&&_r.height>0)return!0}}return!1};let _saw=!1,_idle=0,_t0=Date.now();window.__atpTurnWatchTimer=setInterval(()=>{const _b=_isBusy();if(_b){_saw=!0;_idle=0}else if(_saw||Date.now()-_t0>8000){_idle++;if(_idle>=2){clearInterval(window.__atpTurnWatchTimer);window.__atpTurnWatchTimer=0;try{chrome.runtime.sendMessage({type:"atp:turn_done"})}catch{}}}if(Date.now()-_t0>180000){clearInterval(window.__atpTurnWatchTimer);window.__atpTurnWatchTimer=0}},500)}catch{}}e({ok:!!_ins,site:_p.name||"",inserted:!!_ins,attachedCount:_att,submitted:_sub})}catch(_err){e({ok:!1,error:_err instanceof Error?_err.message:String(_err)})}})(),!0;}`;
+replaceExact('Patch 7a+8a (ATP + Supervisor native handlers in content script)', ATP_CONTENT_TARGET, ATP_CONTENT_REPLACEMENT);
+replaceExact('Patch 8a-helper (attach __mcpSupervisorHandleCmd)', 'const __mcpInitWatchdog=()=>{', SUPERVISOR_HELPER + '\nconst __mcpInitWatchdog=()=>{');
+
+fs.writeFileSync(EXT_BUNDLE, code, 'utf8');
+execFileSync(process.execPath, ['--check', EXT_BUNDLE], { stdio: 'inherit' });
+console.log('Successfully patched v0.3.0 and syntax-checked:', EXT_BUNDLE);
+
+// Patch 7b: ATP Loopback SSE + Tab Sync Bridge in background.js (connects to local bridge 127.0.0.1:17755)
+const BG_BUNDLE = path.join(EXT_DIR, 'background.js');
+const BG_BACKUP = path.join(BACKUP_DIR, 'background.js.v0.3.0.bak');
+if (!fs.existsSync(BG_BACKUP) && fs.existsSync(BG_BUNDLE)) {
+  fs.copyFileSync(BG_BUNDLE, BG_BACKUP);
+}
+if (fs.existsSync(BG_BACKUP)) {
+  let bgCode = fs.readFileSync(BG_BACKUP, 'utf8').replace(/^\uFEFF/, '');
+  const BG_ANCHOR = 'B.debug("Background script loaded");';
+  const bgIdx = bgCode.indexOf(BG_ANCHOR);
+  if (bgIdx === -1) {
+    throw new Error('[Patch 7b] background.js anchor not found');
+  }
+  const ATP_BG_BRIDGE = `
+/* === ATP Native Injection Bridge (127.0.0.1:17755) === */
+(function __initAtpBridge() {
+  const ATP_BASE = "http://127.0.0.1:17755";
+  const AI_HOST_RE = /(?:^|\\.)(?:gemini\\.google\\.com|aistudio\\.google\\.com|chatgpt\\.com|chat\\.openai\\.com|claude\\.ai|chat\\.deepseek\\.com|kimi\\.com|kimi\\.ai|chat\\.qwen\\.ai|grok\\.com|perplexity\\.ai|chat\\.mistral\\.ai|chat\\.z\\.ai|openrouter\\.ai|t3\\.chat)$/i;
+  let sseRunning = false;
+  let tabSyncTimer = null;
+
+  function siteFromUrl(u) {
+    try {
+      const h = new URL(u).hostname.toLowerCase();
+      if (h.includes("gemini.google.com")) return "Gemini";
+      if (h.includes("aistudio.google.com")) return "AI Studio";
+      if (h.includes("chatgpt.com") || h.includes("chat.openai.com")) return "ChatGPT";
+      if (h.includes("claude.ai")) return "Claude";
+      if (h.includes("deepseek.com")) return "DeepSeek";
+      if (h.includes("kimi.")) return "Kimi";
+      if (h.includes("qwen.ai")) return "Qwen";
+      if (h.includes("grok.com")) return "Grok";
+      if (h.includes("perplexity.ai")) return "Perplexity";
+      return h;
+    } catch { return ""; }
+  }
+
+  async function collectAiTabs() {
+    const [tabs, wins] = await Promise.all([
+      chrome.tabs.query({}),
+      chrome.windows.getAll({}).catch(() => []),
+    ]);
+    const focusedWinIds = new Set(wins.filter(w => w && w.focused).map(w => w.id));
+    const rows = [];
+    for (const t of tabs) {
+      if (!t || typeof t.id !== "number" || !t.url) continue;
+      let host = "";
+      try { host = new URL(t.url).hostname; } catch { continue; }
+      if (!AI_HOST_RE.test(host)) continue;
+      rows.push({
+        tabId: t.id,
+        windowId: t.windowId ?? 0,
+        title: (t.title || host).trim(),
+        url: t.url,
+        site: siteFromUrl(t.url),
+        active: !!t.active,
+        focused: !!t.active && focusedWinIds.has(t.windowId),
+      });
+    }
+    rows.sort((a, b) => (Number(b.focused) - Number(a.focused)) || (Number(b.active) - Number(a.active)) || a.title.localeCompare(b.title));
+    return rows;
+  }
+
+  async function syncTabsNow() {
+    try {
+      const tabs = await collectAiTabs();
+      await fetch(ATP_BASE + "/atp/tabs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tabs }),
+      });
+    } catch {}
+  }
+
+  function scheduleTabSync() {
+    if (tabSyncTimer) clearTimeout(tabSyncTimer);
+    tabSyncTimer = setTimeout(() => { tabSyncTimer = null; syncTabsNow(); }, 250);
+  }
+
+  async function postAck(obj) {
+    try {
+      await fetch(ATP_BASE + "/atp/ack", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(obj),
+      });
+    } catch {}
+  }
+
+  async function handleInjectEvent(payload) {
+    const reqId = String(payload && payload.requestId || "");
+    try {
+      const tabs = await collectAiTabs();
+      if (tabs.length === 0) {
+        await postAck({ requestId: reqId, ok: false, error: "no_ai_tabs_open" });
+        return;
+      }
+      let target = null;
+      if (typeof payload.tabId === "number") {
+        target = tabs.find(t => t.tabId === payload.tabId) || null;
+      }
+      if (!target && payload.targetTitle) {
+        const needle = String(payload.targetTitle).toLowerCase();
+        target = tabs.find(t => t.title.toLowerCase().includes(needle) || needle.includes(t.title.toLowerCase())) || null;
+      }
+      if (!target) target = tabs[0];
+      const resp = await chrome.tabs.sendMessage(target.tabId, {
+        type: "atp:inject",
+        expectResponse: true,
+        payload,
+      });
+      await postAck({
+        requestId: reqId,
+        ok: !!(resp && resp.ok),
+        tabId: target.tabId,
+        tabTitle: target.title,
+        site: (resp && resp.site) || target.site,
+        inserted: !!(resp && resp.inserted),
+        attachedCount: (resp && resp.attachedCount) || 0,
+        submitted: !!(resp && resp.submitted),
+        error: resp && resp.error ? String(resp.error) : undefined,
+      });
+    } catch (err) {
+      await postAck({
+        requestId: reqId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function postSupAck(obj) {
+    try {
+      await fetch(ATP_BASE + "/supervisor/ack", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(obj),
+      });
+    } catch {}
+  }
+
+  function sendTabMsgTimeout(tabId, msg, timeoutMs = 2000) {
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) { done = true; resolve({ ok: false, error: "tab_timeout" }); }
+      }, timeoutMs);
+      chrome.tabs.sendMessage(tabId, msg).then((resp) => {
+        if (!done) { done = true; clearTimeout(timer); resolve(resp || { ok: false, error: "empty_response" }); }
+      }).catch((err) => {
+        if (!done) { done = true; clearTimeout(timer); resolve({ ok: false, error: err instanceof Error ? err.message : String(err) }); }
+      });
+    });
+  }
+
+  async function waitTabComplete(tabId, maxMs = 12000) {
+    const start = Date.now();
+    while (Date.now() - start < maxMs) {
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (t && t.status === "complete") return t;
+      } catch {
+        return null;
+      }
+      await new Promise(r => setTimeout(r, 300));
+    }
+    try { return await chrome.tabs.get(tabId); } catch { return null; }
+  }
+
+  async function handleSupervisorCmd(cmd) {
+    const reqId = String(cmd && cmd.requestId || "");
+    const action = String(cmd && cmd.action || "");
+    const payload = (cmd && cmd.payload && typeof cmd.payload === "object") ? cmd.payload : {};
+    try {
+      if (action === "list_workers") {
+        const allTabs = await collectAiTabs();
+        const targets = allTabs.filter(t => t.site === "Gemini" || t.site === "AI Studio");
+        const workers = await Promise.all(targets.map(async (t) => {
+          const snap = await sendTabMsgTimeout(t.tabId, {
+            type: "supervisor:cmd",
+            expectResponse: true,
+            action: "inspect",
+            payload: { summaryOnly: true },
+          }, 4000);
+          if (snap && snap.ok) {
+            return { ...t, responsive: true, ...snap };
+          }
+          return {
+            ...t,
+            responsive: false,
+            state: "offline_or_crashed",
+            error: (snap && snap.error) || "unresponsive",
+          };
+        }));
+        await postSupAck({ requestId: reqId, ok: true, workers, totalAiTabs: allTabs.length });
+        return;
+      }
+
+      if (action === "open_worker") {
+        const ch = String(payload.channel || "").toLowerCase();
+        const url = String(payload.url || "").trim() || (
+          ch === "aistudio_build" ? "https://aistudio.google.com/apps" :
+          ch === "gemini" ? "https://gemini.google.com/app" :
+          "https://aistudio.google.com/apps"
+        );
+        if (!/^https:\\/\\/(?:gemini\\.google\\.com|aistudio\\.google\\.com)(?:\\/|$)/i.test(url)) {
+          await postSupAck({ requestId: reqId, ok: false, error: "disallowed_worker_url" });
+          return;
+        }
+        const bg = payload.background !== false;
+        let targetWindowId = Number.isFinite(Number(payload.windowId)) ? Number(payload.windowId) : undefined;
+        if (targetWindowId === undefined) {
+          const existing = await collectAiTabs();
+          const wantSite = ch === "gemini" ? "Gemini" : "AI Studio";
+          const match = existing.find(t => t.site === wantSite && t.active) || existing.find(t => t.site === wantSite);
+          if (match && typeof match.windowId === "number") targetWindowId = match.windowId;
+        }
+        const createOpts = { url, active: !bg };
+        if (typeof targetWindowId === "number") createOpts.windowId = targetWindowId;
+        const created = await chrome.tabs.create(createOpts);
+        const loaded = created && typeof created.id === "number" ? await waitTabComplete(created.id, 12000) : created;
+        scheduleTabSync();
+        await postSupAck({
+          requestId: reqId,
+          ok: !!(created && typeof created.id === "number"),
+          tabId: created ? created.id : null,
+          url: (loaded && loaded.url) || url,
+          title: (loaded && loaded.title) || "",
+          status: (loaded && loaded.status) || "loading",
+        });
+        return;
+      }
+
+      if (action === "reload_worker" || action === "close_worker" || action === "focus_worker" || action === "new_session") {
+        const tabId = Number(cmd.tabId);
+        if (!Number.isFinite(tabId)) {
+          await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
+          return;
+        }
+        const allowedTabs = await collectAiTabs();
+        const tabInfo = allowedTabs.find(t => t.tabId === tabId);
+        if (!tabInfo) {
+          await postSupAck({ requestId: reqId, ok: false, error: "tab_not_allowed_ai_worker", tabId });
+          return;
+        }
+        if (action === "new_session") {
+          const nextUrl = String(payload.url || "").trim() || (
+            tabInfo.site === "Gemini" ? "https://gemini.google.com/app" : "https://aistudio.google.com/apps"
+          );
+          if (!/^https:\\/\\/(?:gemini\\.google\\.com|aistudio\\.google\\.com)(?:\\/|$)/i.test(nextUrl)) {
+            await postSupAck({ requestId: reqId, ok: false, error: "disallowed_worker_url" });
+            return;
+          }
+          await chrome.tabs.update(tabId, { url: nextUrl });
+          const loaded = await waitTabComplete(tabId, 12000);
+          scheduleTabSync();
+          await postSupAck({
+            requestId: reqId,
+            ok: true,
+            tabId,
+            url: (loaded && loaded.url) || nextUrl,
+            title: (loaded && loaded.title) || "",
+            status: (loaded && loaded.status) || "loading",
+            inPlaceReset: true,
+          });
+          return;
+        }
+        if (action === "reload_worker") {
+          await chrome.tabs.reload(tabId);
+          const loaded = await waitTabComplete(tabId, 12000);
+          scheduleTabSync();
+          await postSupAck({
+            requestId: reqId,
+            ok: true,
+            tabId,
+            url: (loaded && loaded.url) || "",
+            title: (loaded && loaded.title) || "",
+            status: (loaded && loaded.status) || "reloading",
+          });
+          return;
+        }
+        if (action === "close_worker") {
+          await chrome.tabs.remove(tabId);
+          scheduleTabSync();
+          await postSupAck({ requestId: reqId, ok: true, tabId, closed: true });
+          return;
+        }
+        const t = await chrome.tabs.update(tabId, { active: true });
+        if (t && typeof t.windowId === "number") {
+          try { await chrome.windows.update(t.windowId, { focused: true }); } catch {}
+        }
+        await postSupAck({ requestId: reqId, ok: true, tabId, focused: true });
+        return;
+      }
+
+      if (action === "inspect" || action === "dispatch" || action === "intervene" || action === "custom_instructions") {
+        const tabId = Number(cmd.tabId);
+        if (!Number.isFinite(tabId)) {
+          await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
+          return;
+        }
+        const timeoutMs = action === "dispatch" ? 26000 : (action === "intervene" ? 22000 : 14000);
+        const resp = await sendTabMsgTimeout(tabId, {
+          type: "supervisor:cmd",
+          expectResponse: true,
+          action,
+          payload,
+        }, timeoutMs);
+        await postSupAck({ requestId: reqId, tabId, ...(resp || { ok: false, error: "no_response" }) });
+        return;
+      }
+
+      await postSupAck({ requestId: reqId, ok: false, error: "unknown_action:" + action });
+    } catch (err) {
+      await postSupAck({
+        requestId: reqId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function connectSseLoop() {
+    if (sseRunning) return;
+    sseRunning = true;
+    try {
+      await syncTabsNow();
+      const res = await fetch(ATP_BASE + "/atp/events", {
+        headers: { Accept: "text/event-stream" },
+        cache: "no-store",
+      });
+      if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        for (;;) {
+          const lfIdx = buf.indexOf("\\n\\n");
+          const crlfIdx = buf.indexOf("\\r\\n\\r\\n");
+          if (lfIdx === -1 && crlfIdx === -1) break;
+          const useCrlf = crlfIdx !== -1 && (lfIdx === -1 || crlfIdx < lfIdx);
+          const idx = useCrlf ? crlfIdx : lfIdx;
+          const sep = useCrlf ? 4 : 2;
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + sep);
+          let evt = "message";
+          const dataLines = [];
+          for (const line of block.split(/\\r?\\n/)) {
+            if (line.startsWith("event:")) evt = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (evt === "atp_inject" && dataLines.length > 0) {
+            try {
+              const payload = JSON.parse(dataLines.join("\\n"));
+              handleInjectEvent(payload);
+            } catch {}
+          } else if (evt === "supervisor_cmd" && dataLines.length > 0) {
+            try {
+              const cmd = JSON.parse(dataLines.join("\\n"));
+              handleSupervisorCmd(cmd);
+            } catch {}
+          }
+        }
+      }
+    } catch {
+      // facade offline or restarting; periodic timer will reconnect cleanly
+    } finally {
+      sseRunning = false;
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === "atp:turn_done") {
+      fetch(ATP_BASE + "/atp/turn_done", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ts: Date.now() }),
+      }).catch(() => {});
+      try { sendResponse({ ok: true }); } catch {}
+      return false;
+    }
+  });
+  chrome.tabs.onUpdated.addListener((_id, info) => { if (info.status === "complete" || info.title || info.url) scheduleTabSync(); });
+  chrome.tabs.onActivated.addListener(() => scheduleTabSync());
+  chrome.tabs.onRemoved.addListener(() => scheduleTabSync());
+  if (chrome.windows && chrome.windows.onFocusChanged) {
+    chrome.windows.onFocusChanged.addListener(() => scheduleTabSync());
+  }
+  setInterval(() => {
+    if (!sseRunning) connectSseLoop();
+    else syncTabsNow();
+  }, 10000);
+  try {
+    chrome.alarms.create("mcp-supervisor-keepalive", { periodInMinutes: 1 });
+    chrome.alarms.onAlarm.addListener((al) => {
+      if (al && al.name === "mcp-supervisor-keepalive") {
+        if (!sseRunning) connectSseLoop();
+        else syncTabsNow();
+      }
+    });
+  } catch {}
+  connectSseLoop();
+})();
+`;
+  bgCode = bgCode.slice(0, bgIdx) + ATP_BG_BRIDGE + '\n' + bgCode.slice(bgIdx);
+  fs.writeFileSync(BG_BUNDLE, bgCode, 'utf8');
+  execFileSync(process.execPath, ['--check', BG_BUNDLE], { stdio: 'inherit' });
+  console.log('Applied Patch 7b (ATP loopback SSE bridge) & syntax-checked:', BG_BUNDLE);
+}

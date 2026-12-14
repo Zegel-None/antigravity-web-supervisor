@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "web-supervisor": {
+      "command": "python",
+      "args": [
+        "<PATH_TO_REPO>/mcp/supervisor_mcp.py"
+      ]
+    }
+  }
+}

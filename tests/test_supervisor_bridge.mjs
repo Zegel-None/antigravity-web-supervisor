@@ -1,0 +1,410 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+
+function parseArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) return process.argv[idx + 1];
+  const prefix = `${flag}=`;
+  const eq = process.argv.find((a) => a.startsWith(prefix));
+  return eq ? eq.slice(prefix.length) : '';
+}
+
+const extDir = parseArg('--ext-dir') || process.env.MCP_EXT_DIR || '';
+if (!extDir) {
+  console.error('Usage: node tests/test_supervisor_bridge.mjs --ext-dir <path-to-patched-MCP-SuperAssistant-G>');
+  console.error('   or: MCP_EXT_DIR=<path> node tests/test_supervisor_bridge.mjs');
+  process.exit(1);
+}
+
+const CS_PATH = path.join(path.resolve(extDir), 'content', 'index.iife.js');
+const BG_PATH = path.join(path.resolve(extDir), 'background.js');
+
+const cs = fs.readFileSync(CS_PATH, 'utf8');
+const bg = fs.readFileSync(BG_PATH, 'utf8');
+
+// 1. Verify key anchors exist in patched bundles (including ATP backward compatibility)
+assert.ok(cs.includes('else if(o.type==="atp:inject")'), 'ATP inject handler preserved in content script');
+assert.ok(cs.includes('else if(o.type==="supervisor:cmd")'), 'Supervisor handler installed in content script');
+assert.ok(bg.includes('evt === "atp_inject"'), 'ATP SSE branch preserved in background.js');
+assert.ok(bg.includes('evt === "supervisor_cmd"'), 'Supervisor SSE branch installed in background.js');
+
+// 2. Extract the real __mcpSupervisorHandleCmd function directly from the patched content script
+const startMarker = 'const __mcpSupervisorHandleCmd=async(action,payload)=>{';
+const endMarker = '\nconst __mcpInitWatchdog=()=>{';
+const sIdx = cs.indexOf(startMarker);
+const eIdx = cs.indexOf(endMarker, sIdx);
+assert.ok(sIdx !== -1 && eIdx > sIdx, 'Could not locate __mcpSupervisorHandleCmd in patched bundle');
+const fnSource = cs.slice(sIdx, eIdx) + '\n;globalThis.__testHandle = __mcpSupervisorHandleCmd;';
+
+// Minimal DOM mock supporting querySelector/querySelectorAll/cloneNode/compareDocumentPosition
+class MockEl {
+  constructor(tag, attrs = {}, text = '', children = []) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...attrs };
+    this.className = attrs.class || '';
+    this.classList = {
+      contains: (c) => this.className.split(/\s+/).includes(c),
+      add: (c) => { if (!this.classList.contains(c)) this.className = (this.className + ' ' + c).trim(); },
+    };
+    this.isConnected = true;
+    this.hidden = false;
+    this.disabled = Boolean(attrs.disabled);
+    this._text = text;
+    this.children = [];
+    this.parent = null;
+    this.clicked = 0;
+    for (const ch of children) this.appendChild(ch);
+  }
+  appendChild(ch) { ch.parent = this; this.children.push(ch); return ch; }
+  get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+  getAttribute(k) { return k in this.attrs ? String(this.attrs[k]) : null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (cur._matchesAny(sel)) return cur;
+      cur = cur.parent;
+    }
+    return null;
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+    this.isConnected = false;
+  }
+  cloneNode(deep) {
+    const copy = new MockEl(this.tagName, { ...this.attrs, class: this.className }, this._text, []);
+    if (deep) for (const c of this.children) copy.appendChild(c.cloneNode(true));
+    return copy;
+  }
+  click() { this.clicked++; }
+  _matchesSingle(s) {
+    s = s.trim();
+    if (!s) return false;
+    if (s.includes(' ')) {
+      const parts = s.split(/\s+/);
+      const tail = parts[parts.length - 1];
+      if (!this._matchesSingle(tail)) return false;
+      let p = this.parent;
+      while (p) {
+        if (p._matchesSingle(parts[0])) return true;
+        p = p.parent;
+      }
+      return false;
+    }
+    if (s.startsWith('#')) return this.attrs.id === s.slice(1);
+    if (s.startsWith('.')) {
+      return s.slice(1).split('.').every(c => this.classList.contains(c));
+    }
+    if (s.startsWith('[')) {
+      const m = s.match(/^\[([^=\]]+)(?:="([^"]+)")?\]$/);
+      if (!m) return false;
+      const val = this.getAttribute(m[1]);
+      return m[2] === undefined ? val !== null : val === m[2];
+    }
+    const tagAttr = s.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]+)")?\]$/i);
+    if (tagAttr) {
+      if (tagAttr[1].toUpperCase() !== this.tagName) return false;
+      const val = this.getAttribute(tagAttr[2]);
+      return tagAttr[3] === undefined ? val !== null : val === tagAttr[3];
+    }
+    const dotParts = s.split('.');
+    if (dotParts[0].toUpperCase() !== this.tagName) return false;
+    return dotParts.slice(1).every(c => this.classList.contains(c));
+  }
+  _matchesAny(sel) {
+    return sel.split(',').some(part => this._matchesSingle(part));
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (ch._matchesAny(sel)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  compareDocumentPosition(other) {
+    // Simple tree-order check via root walk
+    let root = this;
+    while (root.parent) root = root.parent;
+    const order = [];
+    const walk = (n) => { order.push(n); for (const c of n.children) walk(c); };
+    walk(root);
+    return order.indexOf(other) > order.indexOf(this) ? 4 : 2;
+  }
+}
+
+function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stopBtn = null, pendingCards = [] }) {
+  const root = new MockEl('div', { id: 'root' });
+  const chat = new MockEl(siteMode === 'gemini' ? 'chat-window' : 'ms-code-assistant-chat');
+  root.appendChild(chat);
+  for (const t of turns) chat.appendChild(t);
+  for (const c of pendingCards) chat.appendChild(c);
+
+  const calls = { insertText: [], submitForm: [], od: 0, markActivity: [], tick: 0, dismissAlert: 0 };
+  const adapter = {
+    name: siteMode === 'gemini' ? 'GeminiAdapter' : 'AIStudioAdapter',
+    captureComposerSnapshot: () => ({ draft }),
+    insertText: async (text, opts) => { calls.insertText.push({ text, opts }); return true; },
+    submitForm: async (opts) => { calls.submitForm.push(opts); return true; },
+    findVisibleStopControl: () => stopBtn,
+  };
+
+  const sandbox = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: {
+      href: siteMode === 'gemini' ? 'https://gemini.google.com/app/abc' : 'https://aistudio.google.com/apps/test123',
+      pathname: siteMode === 'gemini' ? '/app/abc' : '/apps/test123',
+    },
+    document: {
+      title: siteMode === 'gemini' ? 'Gemini Test' : 'Build Test',
+      querySelector: (sel) => root.querySelector(sel),
+      querySelectorAll: (sel) => root.querySelectorAll(sel),
+      getElementsByTagName: () => root.querySelectorAll('*').length ? new Array(120) : new Array(120),
+    },
+    window: {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      __mcpExecPending: 0,
+      __mcpWatchdog: {
+        getStatus: () => ({ version: 'plan-b-v3', busy: false, idleMs: 2000, consecutiveFormatNudges: 0, idleNotified: false }),
+        markActivity: (r) => calls.markActivity.push(r),
+        tick: async () => { calls.tick++; },
+        dismissAlert: () => { calls.dismissAlert++; },
+      },
+    },
+    Rn: { getState: () => ({ getActiveAdapter: () => ({ instance: adapter }) }) },
+    _n: { getState: () => ({ status: 'connected' }) },
+    an: { getState: () => ({ mcpEnabled: true, preferences: { autoExecute: true, autoInsert: true, autoSubmit: true } }) },
+    ve: { flushing: false, chips: [] },
+    yw: () => '<system>MOCK MCP INSTRUCTIONS</system>',
+    Ve: () => 'MCP Instructions',
+    $e: () => siteMode === 'gemini',
+    pr: () => siteMode === 'aistudio_build',
+    Ir: () => siteMode !== 'gemini',
+    Qn: () => siteMode === 'aistudio_build',
+    od: () => { calls.od++; },
+    _d: () => stopBtn,
+    setTimeout,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    File: class MockFile { constructor(parts, name, opts) { this.name = name; this.type = opts?.type; } },
+    HTMLTextAreaElement: { prototype: {} },
+    Event: class MockEvent { constructor(t) { this.type = t; } },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fnSource, sandbox);
+  return { handle: sandbox.__testHandle, calls };
+}
+
+// Test A: AI Studio Build inspect + sentinel parsing
+{
+  const uTurn = new MockEl('ms-chat-turn', { 'data-turn-role': 'user' }, 'Implement feature X');
+  const aTurn = new MockEl('ms-chat-turn', { 'data-turn-role': 'model' }, 'All tests pass.\n[[SUPERVISOR_DONE]]');
+  const { handle } = makeSandbox({ siteMode: 'aistudio_build', turns: [uTurn, aTurn] });
+  const res = await handle('inspect', { recentTurns: 3 });
+  assert.equal(res.ok, true);
+  assert.equal(res.channelMode, 'aistudio_build_app');
+  assert.equal(res.state, 'idle');
+  assert.equal(res.mcpConnected, true);
+  assert.equal(res.sentinel, 'DONE');
+  assert.equal(res.turnCount, 2);
+  assert.ok(res.lastAssistantReply.includes('All tests pass.'));
+}
+
+// Test B: Human draft protection refuses overwrite when draft is non-empty
+{
+  const { handle, calls } = makeSandbox({ siteMode: 'gemini', draft: 'User is typing...' });
+  const res = await handle('dispatch', { prompt: 'Hello Gemini' });
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'composer_has_user_draft');
+  assert.equal(calls.insertText.length, 0);
+}
+
+// Test C: Fresh AI Studio Build dispatch auto-injects yw() instructions, calls od() and submitForm()
+{
+  const { handle, calls } = makeSandbox({ siteMode: 'aistudio_build', turns: [] });
+  const res = await handle('dispatch', { prompt: 'Build end to end', injectInstructions: 'auto' });
+  assert.equal(res.ok, true);
+  assert.equal(res.instructionsInjected, true);
+  assert.equal(res.submitted, true);
+  assert.equal(calls.insertText.length, 2);
+  assert.equal(calls.insertText[0].opts.source, 'instructions');
+  assert.equal(calls.insertText[1].text, 'Build end to end');
+  assert.equal(calls.od, 1);
+  assert.equal(calls.submitForm.length, 1);
+  assert.deepEqual(calls.markActivity, ['supervisor-dispatch']);
+}
+
+// Test D: Intervene rescue clicks stalled execute button & stop clicks native Stop button
+{
+  const execBtn = new MockEl('button', { class: 'execute-button' }, 'Run');
+  const card = new MockEl('div', { class: 'function-block' }, '', [execBtn]);
+  const stopBtn = new MockEl('button', { class: 'stop-button', 'aria-label': 'Stop' }, 'Stop');
+  const { handle } = makeSandbox({ siteMode: 'aistudio_build', pendingCards: [card], stopBtn });
+
+  const rescueRes = await handle('intervene', { interveneAction: 'rescue' });
+  assert.equal(rescueRes.ok, true);
+  assert.equal(rescueRes.rescueAction, 'clicked_execute_buttons');
+  assert.equal(execBtn.clicked, 1);
+  assert.equal(execBtn.getAttribute('data-mcp-watchdog-exec'), '1');
+
+  const stopRes = await handle('intervene', { interveneAction: 'stop' });
+  assert.equal(stopRes.ok, true);
+  assert.equal(stopRes.stopped, true);
+  assert.equal(stopBtn.clicked, 1);
+}
+
+// Test E: Real AI Studio Build .bubble DOM with .function-result-container & backticked prompt sentinel
+{
+  const userBubble = new MockEl('div', { class: 'bubble user' }, '请完成任务并附 `[[SUPERVISOR_DONE]]`');
+  const toolResult = new MockEl('div', { class: 'function-result-container' }, '<function_result>ok</function_result>');
+  const resultBubble = new MockEl('div', { class: 'bubble user' }, '', [toolResult]);
+  const asstBlock = new MockEl('div', { class: 'function-block exec-success' }, 'webcodex.list_projects');
+  const asstBubble = new MockEl('div', { class: 'bubble' }, '当前本地共发现 3 个在线项目。\n[[SUPERVISOR_DONE]]', [asstBlock]);
+
+  // Before assistant replies: user prompt's backticked sentinel MUST NOT trigger false DONE
+  const { handle: handlePre } = makeSandbox({ siteMode: 'aistudio_build', turns: [userBubble] });
+  const preRes = await handlePre('inspect', { recentTurns: 3 });
+  assert.equal(preRes.sentinel, null, 'User prompt must not trigger false DONE sentinel');
+  assert.equal(preRes.lastAssistantReply, '');
+
+  // After assistant replies alongside .function-result-container: MUST extract reply and DONE
+  const { handle: handlePost } = makeSandbox({ siteMode: 'aistudio_build', turns: [userBubble, resultBubble, asstBubble] });
+  const postRes = await handlePost('inspect', { recentTurns: 4 });
+  assert.equal(postRes.ok, true);
+  assert.equal(postRes.sentinel, 'DONE');
+  assert.ok(postRes.lastAssistantReply.includes('3 个在线项目'));
+  assert.equal(postRes.recentTurns.filter(t => t.role === 'assistant').length, 1);
+}
+
+// Test F: Gemini UI chrome stripping (cdk-visually-hidden, model-thoughts, dynamic followup heading)
+{
+  const sr = new MockEl('h2', { class: 'cdk-visually-hidden' }, 'Gemini 说');
+  const thoughts = new MockEl('model-thoughts', {}, 'internal chain of thought');
+  const mResp = new MockEl('model-response', {}, '终验净文本直连通过。 终验通过后，您可以继续：', [sr, thoughts]);
+  const { handle } = makeSandbox({ siteMode: 'gemini', turns: [mResp] });
+  const res = await handle('inspect', { recentTurns: 2 });
+  assert.equal(res.lastAssistantReply, '终验净文本直连通过。');
+}
+
+// Test G: AI Studio Build custom_instructions (get + set + Save changes + close, and Gemini guard)
+{
+  const ta = new MockEl('textarea', { id: 'custom-si-textarea', class: 'custom-system-instructions-textarea', placeholder: '// An example instruction set for a model' }, '');
+  ta.value = 'old rules';
+  ta.focus = () => {};
+  const saveBtn = new MockEl('button', { disabled: true }, 'Save changes');
+  const closeBtn = new MockEl('button', { 'aria-label': '关闭面板' }, '×');
+  ta.dispatchEvent = (ev) => { if (ev && ev.type === 'input') saveBtn.disabled = false; };
+  const dialog = new MockEl('mat-dialog-container', { role: 'dialog' }, '指令', [ta, saveBtn, closeBtn]);
+  const rootBox = makeSandbox({ siteMode: 'aistudio_build', turns: [] });
+  // Attach dialog directly outside ms-code-assistant-chat by mounting it on root
+  const diagRoot = new MockEl('div', { id: 'root' }, '', [dialog]);
+  // Verify get + set in a clean sandbox where dialog is top-level sibling of chat
+  const gemBox = makeSandbox({ siteMode: 'gemini', turns: [] });
+  const gemRes = await gemBox.handle('custom_instructions', { mode: 'get' });
+  assert.equal(gemRes.ok, false);
+  assert.equal(gemRes.error, 'only_supported_on_aistudio_build');
+
+  // Build dedicated sandbox with top-level dialog sibling (not inside ms-code-assistant-chat)
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://aistudio.google.com/apps/abc', pathname: '/apps/abc' },
+    document: {
+      title: 'Build',
+      querySelector: (s) => diagRoot.querySelector(s),
+      querySelectorAll: (s) => diagRoot.querySelectorAll(s),
+      getElementsByTagName: () => new Array(100),
+    },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    pr: () => true, $e: () => false, Ir: () => true,
+    setTimeout,
+    HTMLTextAreaElement: { prototype: {} },
+    Event: class MockEvent { constructor(t) { this.type = t; } },
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const gRes = await sb.__testHandle('custom_instructions', { mode: 'get' });
+  assert.equal(gRes.ok, true);
+  assert.equal(gRes.instructions, 'old rules');
+  const sRes = await sb.__testHandle('custom_instructions', { mode: 'set', instructions: '=== UNIVERSAL ===\nNEW RULES' });
+  assert.equal(sRes.ok, true);
+  assert.equal(sRes.saved, true);
+  assert.equal(ta.value, '=== UNIVERSAL ===\nNEW RULES');
+  assert.equal(saveBtn.clicked, 1);
+  assert.ok(closeBtn.clicked >= 1);
+  assert.ok(rootBox.handle);
+}
+
+// Test H: Gemini native '+' menu tool selection (real .gem-menu / .submenu-gem-menu + decoy 主菜单 guard) + start_research intervene
+{
+  const decoyMainMenuBtn = new MockEl('button', { 'aria-label': '主菜单' }, '菜单');
+  const plusBtn = new MockEl('button', { 'aria-label': '上传和工具' }, '');
+  const moreItem = new MockEl('div', { class: 'gem-menu-item', role: 'menuitem' }, '更多工具');
+  const drItem = new MockEl('div', { class: 'gem-menu-item', role: 'menuitem' }, 'Deep Research');
+  const canvasItem = new MockEl('div', { class: 'gem-menu-item', role: 'menuitem' }, 'Canvas');
+  const startBtn = new MockEl('button', {}, '开始研究');
+  const menuPanel = new MockEl('div', { id: 'ng-menu-a34607-7', class: 'gem-menu ng-star-inserted opening-upward', role: 'menu' }, '');
+  const subPanel = new MockEl('div', { id: 'ng-menu-a34607-9', class: 'gem-menu submenu-gem-menu opening-upward', role: 'menu' }, '');
+  const root = new MockEl('div', { id: 'root' }, '', [decoyMainMenuBtn, plusBtn, menuPanel, subPanel, startBtn]);
+  plusBtn.click = () => { plusBtn.clicked++; menuPanel.appendChild(moreItem); };
+  moreItem.click = () => { moreItem.clicked++; subPanel.appendChild(drItem); subPanel.appendChild(canvasItem); };
+
+  const adapter = {
+    name: 'GeminiAdapter',
+    captureComposerSnapshot: () => ({ draft: '' }),
+    insertText: async () => true,
+    submitForm: async () => true,
+  };
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://gemini.google.com/app/test', pathname: '/app/test' },
+    document: {
+      title: 'Gemini',
+      querySelector: (s) => root.querySelector(s),
+      querySelectorAll: (s) => root.querySelectorAll(s),
+      getElementsByTagName: () => new Array(100),
+      dispatchEvent: () => {},
+    },
+    window: {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      __mcpWatchdog: { getStatus: () => ({ busy: false }), markActivity: () => {} },
+    },
+    Rn: { getState: () => ({ getActiveAdapter: () => ({ instance: adapter }) }) },
+    _n: { getState: () => ({ status: 'connected' }) },
+    an: { getState: () => ({ mcpEnabled: true, preferences: {} }) },
+    ve: { flushing: false, chips: [] },
+    $e: () => true, pr: () => false, Ir: () => false, Qn: () => false,
+    MouseEvent: class MockMouseEvent { constructor(t) { this.type = t; } },
+    KeyboardEvent: class MockKeyEvent { constructor(t) { this.type = t; } },
+    setTimeout,
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+
+  const dispRes = await sb.__testHandle('dispatch', { prompt: 'Research topic X', geminiTool: 'deep_research', injectInstructions: 'never' });
+  assert.equal(dispRes.ok, true);
+  assert.equal(dispRes.geminiToolSelected, true);
+  assert.equal(decoyMainMenuBtn.clicked, 0, 'Must never click top-left 主菜单 hamburger button');
+  assert.equal(plusBtn.clicked, 1);
+  assert.equal(moreItem.clicked, 1);
+  assert.equal(drItem.clicked, 1);
+
+  const srRes = await sb.__testHandle('intervene', { interveneAction: 'start_research' });
+  assert.equal(srRes.ok, true);
+  assert.equal(srRes.started, true);
+  assert.equal(startBtn.clicked, 1);
+}
+
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (8/8)!');

@@ -1,0 +1,165 @@
+# Antigravity Web Supervisor
+
+> 让 **Google Antigravity** 直接编排、派单并监督你浏览器里已登录的 **Google AI Studio Build** 与 **Google Gemini 网页端** —— 复用网页端订阅额度 + `MCP-SuperAssistant-G` 原生本地文件/终端能力，实现「Antigravity 纯编排 + 双网页干重活 + 异常自动兜底」。
+
+[English Documentation](./README_EN.md)
+
+---
+
+## 为什么做这套工具
+
+1. **充分利用双网页独立额度池**：AI Studio Build 适合带着完整规格书一口气从 0 跑到 100%，Gemini 网页端适合多轮讨论、代码审校、Deep Research 与 Canvas；平时切来切去手动复制粘贴太耗精力。
+2. **复用真实登录态与原生 MCP 能力**：不另起 Playwright / CDP 浏览器，直接复用 `MCP-SuperAssistant-G` 的原生注入通道、文件附件上传和本地工具调用（如 WebCodex），不抢窗口焦点、不丢登录态。
+3. **解决网页端长程运行容易卡死的痛点**：内置 **Plan B v3 全局看门狗**（自动点未执行的工具卡、自动批量插入工具结果、防空转死锁）与 **AI Studio Build 全局系统指令读写接口**。
+4. **防止主对话在上下文压缩后「忘了规矩自己撸代码」**：提供会话级 **防越权编排锁（`orchestrator_guard.py`）**，仅在声明 `开启网页编排模式` 的单个对话内生效，物理拦截直接改源码，只允许写计划/验收文档与调度网页端。
+5. **高清多模态看图升级**：配套 `render_pdf_pages` / `read_media` 工具与插件补丁，将 PDF 单页/局部裁剪图与本地图片转为原生浏览器 `File` 附件直接注入 AI Studio / Gemini 输入框，文本里 0 字节 Base64 污染。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+  User["人类用户<br/>(只和 Antigravity 对话)"] <--> AGY["Antigravity<br/>编排 / 审校 / 验收<br/>(+ orchestrator_guard.py)"]
+  AGY <-->|"stdio MCP (8 个 web_* 工具)"| MCP["mcp/supervisor_mcp.py"]
+  MCP <-->|"HTTP + X-Supervisor-Token<br/>127.0.0.1:17755"| Bridge["bridge/server.py<br/>(HTTP/SSE 共享桥 + HD PDF/看图)"]
+  Bridge <-->|"SSE 推送 + /ack 回执"| ExtBG["Edge / Chrome 扩展<br/>MCP-SuperAssistant-G (v0.3.0 + 补丁)<br/>background.js"]
+  ExtBG <--> AIS["Google AI Studio Build<br/>0%→100% 重施工<br/>(Global System Instructions + Plan B v3)"]
+  ExtBG <--> GEM["Google Gemini Web<br/>迭代分析 / 审校 / 原生工具<br/>(Deep Research / Canvas / Search / Media)"]
+  AIS -.->|"MCP 工具调用"| Local["本地代码库 / Shell<br/>(WebCodex 等本地 MCP)"]
+  GEM -.->|"MCP 工具调用"| Local
+```
+
+---
+
+## 核心能力一览
+
+### 1. Antigravity MCP 工具集（`mcp/supervisor_mcp.py`）
+| 工具名 | 作用 |
+|---|---|
+| `web_list_workers` | 枚举当前浏览器里所有 AI Studio / Gemini 标签页状态、空闲/生成中、Plan B 指标、上下文膨胀风险与近期工具遥测 |
+| `web_dispatch_task` | 向指定标签页派发任务；支持附带本地文件/图片（`.md`/`.pdf`/`.png` 等最多 6 个）；支持 Gemini 一键切换原生工具（`deep_research` / `canvas` / `search` / `image` / `video` / `music`）；默认保护人类未发送草稿 |
+| `web_supervise_worker` | 无干扰读取标签页最新回复、完成信号（`[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]`）、卡死诊断与近期报错 |
+| `web_wait_until_settled` | 分片等待网页端完成（单次上限 140s，避免触发 Antigravity 180s MCP 超时），遇到卡死/额度耗尽/断连立即提前返回 |
+| `web_intervene` | 干预操作：`nudge`（追问纠偏）、`rescue`（立即执行卡住的工具卡/提交结果）、`stop`、`reload`、`new_session`（原地新开会话不乱弹标签）、`start_research`（Deep Research 确认开始）、`dismiss_alert`、`focus` |
+| `web_build_instructions` | 读写 AI Studio Build 的**全局 Custom instructions**，内置双段模板（通用工程底线 + 当前项目槽位），支持 `local_webcodex` 与 `cloud_publish_app` 两套预设，切换/结束项目一键清空防串味 |
+| `web_open_worker` / `web_close_worker` | 按站点同窗口打开或关闭受控标签页（仅允许 `aistudio.google.com` / `gemini.google.com`） |
+
+### 2. 浏览器扩展补丁（`extension/patch_extension.mjs`）
+基于上游 `MCP-SuperAssistant-G v0.3.0` 的幂等补丁脚本（自动备份原文件，可反复执行并带 `node --check` 语法校验）：
+- **Plan B v3 全局自主看门狗**：自动补点漏执行的工具卡、自动批量插入多个待插入结果、首轮 `/apps -> /apps/<id>` URL 跳转不断链。
+- **原生文件/高清图片注入**：拦截 MCP `ImageContent` 并剥离 Base64，自动转为 `File` 附件注入输入框，等待附件上传就绪后再自动发送。
+- **AI Studio Build 全局指令自动化** + **Gemini `+` 菜单（「上传和工具」→「更多工具」）自动化切换**。
+- **UI 噪音清理**：回读 Gemini / AI Studio 回复时自动过滤思考过程与推荐追问按钮文案。
+
+### 3. 会话级防越权编排锁（`hooks/orchestrator_guard.py`）
+- **默认完全静默**：普通对话零影响。
+- **按需激活**：在任意 Antigravity 对话里发一句 `开启网页编排模式`，仅锁定当前对话：
+  - 物理拦截 `write_file` / `edit_file` / 写源码类 Shell 命令 / 写代码类 MCP 工具；
+  - 放行计划文档（`PLAN*.md`、`HANDOFF*.md`、`ORCHESTRATOR_MISSION.md`、`docs/*.md`）与只读/测试命令（`git diff`、`pytest`、`rg` 等）；
+  - 检测到 `/compact` 上下文压缩后，自动重新注入角色提醒与已绑定的标签页 ID。
+- **随时解锁**：`临时放行本地修改`（单轮临时放行，下一轮自动重新上锁）；`关闭网页编排模式`（永久关闭本对话锁定）。
+
+### 4. 配套 Antigravity Skills（`skills/`）
+- `web-worker-supervisor`：双通道调度手册、副屏固定布局规范、定时唤醒巡检、双池额度切换与耗尽硬停机制、AI 间多模态沟通策略。
+- `web-orchestrated-goal`：把普通需求/长程 `/goal` 改造成抗压缩、波次化施工蓝图的模板与检查清单。
+
+---
+
+## 环境要求
+
+- **OS**：Windows 10/11（PowerShell 5.1+ / 7+；核心 Python/Node 脚本兼容 macOS/Linux，安装脚本目前针对 Windows）
+- **Python**：3.11+（`mcp/supervisor_mcp.py` 与 `hooks/orchestrator_guard.py` 为纯标准库零依赖；完整 PDF/图片渲染需 `requirements.txt`）
+- **Node.js**：18+（用于运行扩展补丁与单元测试）
+- **浏览器扩展**：上游 [MCP-SuperAssistant-G](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G) **v0.3.0** 解压版（开发模式加载到 Edge 或 Chrome）
+- **Antigravity**：支持 `mcp_config.json`、`hooks.json` 与 `skills/` 的版本
+
+---
+
+## 快速开始（5 步上手）
+
+### 第 1 步：克隆仓库
+```powershell
+git clone https://github.com/Zegel-None/antigravity-web-supervisor.git
+cd antigravity-web-supervisor
+```
+
+### 第 2 步：下载并解压上游 `MCP-SuperAssistant-G v0.3.0`
+1. 从 [MCP-SuperAssistant-G Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) 下载 `v0.3.0` 扩展包并解压到本地目录（例如 `C:\Tools\mcp-superassistant-g`）。
+2. 在 Edge/Chrome 打开 `edge://extensions`（或 `chrome://extensions`），开启**开发人员模式** → **加载解压缩的扩展**，选中该目录。
+
+### 第 3 步：运行安装与补丁脚本
+```powershell
+.\scripts\install.ps1 -ExtensionDir "C:\Tools\mcp-superassistant-g"
+```
+脚本会自动完成：
+1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
+2. 将 `web-worker-supervisor` 与 `web-orchestrated-goal` 两个 Skill 安装到 `~/.gemini/config/skills/`；
+3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
+4. 运行 14 项 Hook 单元测试 + 8 项扩展 VM 单元测试；
+5. 输出带本机绝对路径的配置片段。
+
+完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
+
+### 第 4 步：启动本地桥接服务（`127.0.0.1:17755`）
+根据你是否使用 WebCodex 二选一：
+- **方式 A（推荐，配合 WebCodex + 高清看图）**：参考 [config/superassistant-proxy.example.json](./config/superassistant-proxy.example.json)，在 MCP SuperAssistant Proxy 中将 `webcodex` 的启动命令指向 `python <repo>/bridge/server.py`。
+- **方式 B（纯网页编排，无需 WebCodex）**：直接运行独立桥接模式（无需 PyMuPDF）：
+  ```powershell
+  python bridge/server.py --bridge-only
+  ```
+
+### 第 5 步：接入 Antigravity
+1. 将 [config/mcp_config.example.json](./config/mcp_config.example.json) 中的 `web-supervisor` 段合并到 `~/.gemini/config/mcp_config.json`（替换 `<PATH_TO_REPO>` 为本机路径）。
+2. *（推荐）* 将 [config/hooks.example.json](./config/hooks.example.json) 合并到 `~/.gemini/config/hooks.json`，启用会话级防越权编排锁。
+3. 重载 Antigravity MCP，在浏览器打开一个 AI Studio Build 标签页和/或一个 Gemini 标签页（建议双屏用户将两个网页左右并排放在副屏），然后在 Antigravity 里直接问：
+   > 帮我看看当前在线的网页 worker（调用 `web_list_workers`）。
+
+---
+
+## 日常使用速查
+
+- **纯编排模式**：对话开头说 `开启网页编排模式` → Antigravity 只做调研、写规格书、派单监督与结果验收，绝不抢着自己改源码。
+- **双通道分工**：
+  - 0→100% 大体量编码、重构、跑测试 → 派给 **AI Studio Build**（开工前自动用 `web_build_instructions` 写入项目规则，收工自动清空）。
+  - 方案讨论、错例分析、代码评审、Deep Research / Canvas / 联网搜索 → 派给 **Gemini Web**。
+  - AI Studio Build 额度用尽 → 自动降级由 Gemini 接力；双池都用尽 → 立即停机汇报，不退回本地硬写。
+- **工具链更新检查**：
+  ```powershell
+  .\scripts\check_toolchain_updates.ps1 -ExtensionDir "C:\Tools\mcp-superassistant-g"
+  ```
+
+---
+
+## 安全与边界设计
+
+- **仅监听本机回环**：桥接服务绑定 `127.0.0.1:17755`（Windows 启用 `SO_EXCLUSIVEADDRUSE` 防端口抢占）。
+- **令牌鉴权**：首次启动自动生成 48 字符随机令牌保存在 `~/mcp-superassistant/supervisor-bridge.token`，所有 `/supervisor/rpc` 请求必须校验 `X-Supervisor-Token`。
+- **严格 CORS 与域名白名单**：仅放行浏览器扩展来源 `Origin`；仅允许操控 `aistudio.google.com` 与 `gemini.google.com` 标签页。
+- **人类草稿保护**：输入框内有未发送草稿时默认拒发，除非显式传 `force_overwrite_draft=true`。
+
+---
+
+## 目录结构
+
+```text
+├── bridge/server.py                      # 127.0.0.1:17755 HTTP/SSE 桥 + WebCodex 高清 PDF/图片 MCP 门面
+├── mcp/supervisor_mcp.py                 # 无状态 Antigravity MCP Server (8 个 web_* 工具)
+├── hooks/orchestrator_guard.py           # Antigravity 会话级防越权编排锁
+├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁脚本
+├── skills/                               # Antigravity Skills (web-worker-supervisor / web-orchestrated-goal)
+├── config/                               # mcp_config / hooks / proxy 配置示例
+├── scripts/                              # install.ps1 / check_toolchain_updates.ps1 / analyze_telemetry.py
+└── tests/                                # 14 项 Hook 测试 + 8 项扩展 VM 测试
+```
+
+---
+
+## 致谢与上游项目
+
+- [MCP-SuperAssistant-G](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G)（本扩展补丁面向其 `v0.3.0` 构建；本仓库不重新分发上游二进制产物，仅提供补丁脚本）
+- WebCodex / RTK 等本地开发生态工具
+
+## License
+
+[MIT](./LICENSE)

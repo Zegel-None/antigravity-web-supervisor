@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "PreInvocation": [
+      {
+        "command": "python \"<PATH_TO_REPO>/hooks/orchestrator_guard.py\"",
+        "timeout": 5000
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command|call_mcp_tool",
+        "command": "python \"<PATH_TO_REPO>/hooks/orchestrator_guard.py\"",
+        "timeout": 5000
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "web_dispatch_task|web_wait_until_settled|web_supervise_worker|web_open_worker|call_mcp_tool",
+        "command": "python \"<PATH_TO_REPO>/hooks/orchestrator_guard.py\"",
+        "timeout": 5000
+      }
+    ],
+    "Stop": [
+      {
+        "command": "python \"<PATH_TO_REPO>/hooks/orchestrator_guard.py\"",
+        "timeout": 5000
+      }
+    ]
+  }
+}

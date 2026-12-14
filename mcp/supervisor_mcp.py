@@ -1,0 +1,1165 @@
+# -*- coding: utf-8 -*-
+"""Stateless stdio MCP Server for supervising Gemini Web & AI Studio Build workers.
+
+Talks to the existing local loopback bridge inside webcodex-media-facade (127.0.0.1:17755)
+and cross-references ~/mcp-superassistant/tool-telemetry.jsonl.
+Zero third-party dependencies; multi-session safe across Antigravity conversations.
+"""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import datetime
+import json
+import mimetypes
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
+LOG_DIR = Path(os.path.expanduser("~")) / "mcp-superassistant"
+TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
+SUPERVISOR_LOG = LOG_DIR / "web-supervisor-mcp.log"
+SUPERVISOR_TOKEN_FILE = LOG_DIR / "supervisor-bridge.token"
+MAX_SLICE_TIMEOUT_SEC = 140
+_stdout_lock = threading.Lock()
+
+SENTINEL_INSTRUCTION = (
+    "\n\n---\n"
+    "[监工完成约定] 请按计划端到端自主完成并自测验证；全部完成后，在最终总结最后一行直接输出纯文本 [[SUPERVISOR_DONE]]（不要加反引号或代码块）。"
+    "若遇到必须由人类拍板或无法自行解决的阻塞，请立即说明原因并在最后一行直接输出纯文本 [[SUPERVISOR_BLOCKED: 简短原因]]。"
+)
+
+DEFAULT_UNIVERSAL_BUILD_RULES = """=== UNIVERSAL_ENGINEERING_RULES (MODE: LOCAL_WEBCODEX) ===
+1. Local Workspace First: When working on local repositories via MCP SuperAssistant (WebCodex), perform ALL reads, edits, builds, and tests in the local workspace via WebCodex tools. Do NOT create throwaway code in AI Studio's browser preview sandbox unless explicitly asked to build a web preview applet.
+2. Continuous 0% -> 100% Autonomy: When given a plan or Spec Packet (e.g. docs/plans/PLAN_*.md), read it completely and execute end-to-end autonomously without pausing mid-way for progress chatter or unnecessary confirmations.
+3. Strict MCP Tool Protocol: Always emit valid 4-line JSONL tool calls (function_call_start / description / parameter / function_call_end). Use rtk output compression for verbose read-only/test CLI commands and observe_jobs(wait_secs: 75) for long jobs.
+4. Red-Green Verification: For features and bug fixes, establish verifiable tests (Red -> Green) and run regression checks before finishing. Never claim verification passed without real command output.
+5. Completion Sentinel: Once 100% complete and verified, output a concise delivery summary (changed files, verification outputs, metrics) and end with plain text [[SUPERVISOR_DONE]] on the last line (no backticks). If genuinely blocked by a requirement conflict or human decision, stop and end with [[SUPERVISOR_BLOCKED: brief reason]]."""
+
+CLOUD_PUBLISH_APP_RULES = """=== UNIVERSAL_ENGINEERING_RULES (MODE: CLOUD_PUBLISH_APP) ===
+1. Native AI Studio Build Web App: Build a complete, responsive, production-ready web application directly inside AI Studio Build's native app workspace so it can be deployed via one-click Publish (public URL with private chat/code).
+2. Continuous 0% -> 100% Delivery: Execute the full specification end-to-end from UI layout, state management, error/loading states, and optional Google Workspace Integrations (Drive/Sheets/Gmail/Calendar) to self-check in the live preview without stopping mid-way for unnecessary confirmations.
+3. Clean Architecture & Security: Never hardcode secrets or personal tokens; separate configuration cleanly; handle empty states, invalid inputs, and API failures gracefully with clear user-facing feedback.
+4. Verification Before Done: Confirm zero runtime/console errors in the preview and verify all primary user flows end-to-end.
+5. Completion Sentinel: Output a concise summary (implemented features, required Integrations/env configuration if any, and readiness for Publish) and end with plain text [[SUPERVISOR_DONE]] on the last line (no backticks). If blocked by a design decision or missing external endpoint, end with [[SUPERVISOR_BLOCKED: brief reason]]."""
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "web_list_workers",
+        "description": (
+            "List all open Gemini Web (gemini.google.com) and Google AI Studio Build/Prompts "
+            "(aistudio.google.com) tabs in Edge, along with each tab's live channelMode, "
+            "state (idle/generating/tool_running/waiting_insert/plan_b_recovering/circuit_breaker/stalled/offline_or_crashed), "
+            "mcpConnected status, turnCount, oomRisk, and Plan B v3 watchdog counters."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_dispatch_task",
+        "description": (
+            "Send a prompt (and optional local images or document files such as .md/.pdf/.txt/.csv/.json) "
+            "to a Gemini Web or AI Studio Build worker tab using MCP SuperAssistant G's native adapter "
+            "(insertText + attachMediaFiles + submitForm + Plan B v3). "
+            "Supports two channel-optimized profiles: "
+            "'gemini_iterative' (default for Gemini: step-by-step sync wait, 5s settle grace) and "
+            "'aistudio_autonomous' (default for AI Studio Build: front-loaded 0->100% autonomous run, "
+            "default async return with completion sentinel, 18s settle grace so Plan B v3 never gets cut off). "
+            "Refuses to overwrite an unsent human draft unless force_overwrite_draft=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Target Edge tabId from web_list_workers or web_open_worker.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "The prompt / task specification to send to the web worker.",
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["auto", "gemini_iterative", "aistudio_autonomous"],
+                    "default": "auto",
+                    "description": "Execution profile. 'auto' picks gemini_iterative for Gemini Web and aistudio_autonomous for AI Studio Build.",
+                },
+                "inject_instructions": {
+                    "type": "string",
+                    "enum": ["auto", "always", "never"],
+                    "default": "auto",
+                    "description": "Whether to inject native MCP SuperAssistant instructions via yw() before the prompt ('auto' injects on fresh empty sessions).",
+                },
+                "wait_mode": {
+                    "type": "string",
+                    "enum": ["auto", "sync", "async"],
+                    "default": "auto",
+                    "description": "'auto' uses sync for gemini_iterative and async for aistudio_autonomous. Use sync to wait for completion in one call.",
+                },
+                "image_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of local image file paths (max 6 combined with file_paths) to attach natively.",
+                },
+                "file_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of local file paths (.md, .pdf, .txt, .json, .csv, or images; max 6 combined with image_paths) to upload natively as web attachments.",
+                },
+                "gemini_tool": {
+                    "type": "string",
+                    "enum": ["none", "deep_research", "canvas", "image", "video", "music", "search"],
+                    "default": "none",
+                    "description": "Optional native Gemini Web tool to toggle via the '+' menu before sending (only applies to Gemini tabs: deep_research, canvas, image, video, music, search).",
+                },
+                "append_sentinel": {
+                    "type": "boolean",
+                    "description": "Optional override for appending [[SUPERVISOR_DONE]] / [[SUPERVISOR_BLOCKED]] completion convention (default: true for aistudio_autonomous, false for gemini_iterative).",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 15,
+                    "maximum": 140,
+                    "description": "Max wait seconds per slice when wait_mode resolves to sync (default 120, capped at 140s to stay below Antigravity's 180s MCP hard timeout).",
+                },
+                "force_overwrite_draft": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If false (default), refuses to send if the composer already has an unsent human draft.",
+                },
+            },
+            "required": ["tab_id", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_supervise_worker",
+        "description": (
+            "Inspect a web worker tab in depth: combines live DOM state (generating/tool_running/waiting_insert/stalled/idle), "
+            "Plan B v3 watchdog stats, OOM risk (turnCount & domNodes), recent conversation turns + latest assistant reply, "
+            "and correlated WebCodex tool calls from tool-telemetry.jsonl, plus an automated health diagnosis."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Target Edge tabId.",
+                },
+                "recent_turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12,
+                    "default": 3,
+                    "description": "How many recent turns to return (default 3).",
+                },
+                "telemetry_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 120,
+                    "default": 10,
+                    "description": "Time window in minutes for correlating tool-telemetry.jsonl calls (default 10).",
+                },
+            },
+            "required": ["tab_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_wait_until_settled",
+        "description": (
+            "Actively supervise a worker tab until its full turn / multi-tool autonomous loop settles, "
+            "or return early immediately on anomalies (tab offline/OOM, Plan B circuit breaker, "
+            "consecutive WebCodex tool error loop, stall alert, or [[SUPERVISOR_BLOCKED]] sentinel). "
+            "Respects channel settle grace (5s for Gemini, 18s for AI Studio Build so Plan B v3 never gets cut short)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Target Edge tabId.",
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["auto", "gemini_iterative", "aistudio_autonomous"],
+                    "default": "auto",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 15,
+                    "maximum": 140,
+                    "description": "Max seconds to wait in this supervision slice (default 120, max 140s to avoid Antigravity 180s MCP timeout; if still running, returns slice_timeout_still_running so you can call again).",
+                },
+                "poll_sec": {
+                    "type": "number",
+                    "minimum": 2,
+                    "maximum": 30,
+                    "default": 5,
+                    "description": "Polling interval in seconds (default 5).",
+                },
+                "settle_grace_sec": {
+                    "type": "number",
+                    "minimum": 3,
+                    "maximum": 60,
+                    "description": "Continuous idle seconds required before declaring settled (default 5 for Gemini, 18 for AI Studio Build).",
+                },
+            },
+            "required": ["tab_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_intervene",
+        "description": (
+            "Perform a supervisor intervention on a web worker tab: "
+            "'nudge' (send a corrective/follow-up message), "
+            "'rescue' (immediately execute stalled tool cards / submit stuck composer / batch-insert un-inserted results), "
+            "'stop' (click native Stop generating button), "
+            "'reload' (reload an unresponsive/frozen tab), "
+            "'new_session' (navigate THIS EXACT secondary-monitor tab in-place to a fresh /apps or /app session without opening extra tabs; confirm with user first before resetting active work), "
+            "'start_research' (on Gemini Deep Research: click the '开始研究 / Start research' button after reviewing the proposed research plan), "
+            "'dismiss_alert' (clear Plan B-4 idle banner), or "
+            "'focus' (bring the Edge tab to foreground for human takeover)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Target Edge tabId.",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["nudge", "rescue", "stop", "reload", "new_session", "start_research", "dismiss_alert", "focus"],
+                    "description": "Intervention action to perform.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Required when action='nudge': the corrective/follow-up message to inject and send.",
+                },
+                "force_overwrite_draft": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Optional for action='nudge': whether to overwrite an existing unsent draft.",
+                },
+            },
+            "required": ["tab_id", "action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_open_worker",
+        "description": (
+            "Open a fresh Gemini Web (https://gemini.google.com/app) or AI Studio Build "
+            "(https://aistudio.google.com/apps) tab in Edge (background by default so desktop focus is never stolen). "
+            "Useful for parallel multi-channel work or rotating to a clean Build session before OOM."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {
+                    "type": "string",
+                    "enum": ["aistudio_build", "gemini"],
+                    "description": "Which web channel to open.",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Optional explicit URL override (e.g. an existing /apps/<id> or /app/<id> URL).",
+                },
+                "background": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Open in background tab without stealing focus (default true).",
+                },
+            },
+            "required": ["channel"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_close_worker",
+        "description": (
+            "Close an Edge worker tab by tab_id. Under the semi-auto safety guardrail, "
+            "confirm with the user before closing active/unreviewed tabs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Target Edge tabId to close.",
+                },
+            },
+            "required": ["tab_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_build_instructions",
+        "description": (
+            "Read or update Google AI Studio Build's GLOBAL 'System Instructions / Custom instructions' "
+            "(Settings gear -> Chat settings -> Custom instructions). "
+            "WARNING: This setting is GLOBAL across all AI Studio Build chats! Always use 'set_project' "
+            "before starting a new project's heavy Build run (maintains two clean sections: "
+            "UNIVERSAL_ENGINEERING_RULES + ACTIVE_PROJECT), and call 'clear_project' when finishing or "
+            "switching projects so Project A's rules never leak into Project B."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Target AI Studio Build Edge tabId.",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["get", "set_project", "clear_project", "set_raw", "reset"],
+                    "description": (
+                        "'get': read current Custom instructions; "
+                        "'set_project': write Universal Build Rules + ACTIVE_PROJECT slot and click Save changes; "
+                        "'clear_project': remove ACTIVE_PROJECT slot leaving only Universal Build Rules; "
+                        "'set_raw': write exact 'instructions' text verbatim; "
+                        "'reset': click Reset to empty Custom instructions."
+                    ),
+                },
+                "project_name": {
+                    "type": "string",
+                    "description": "Required for action='set_project': short name of the active project.",
+                },
+                "project_instructions": {
+                    "type": "string",
+                    "description": "Required for action='set_project': project root path, hard red lines, test commands, and active constraints.",
+                },
+                "mode_preset": {
+                    "type": "string",
+                    "enum": ["local_webcodex", "cloud_publish_app"],
+                    "default": "local_webcodex",
+                    "description": "Preset for UNIVERSAL_ENGINEERING_RULES: 'local_webcodex' (default, local repository development via WebCodex) or 'cloud_publish_app' (hosted web app built for one-click Publish & Google Workspace Integrations).",
+                },
+                "universal_rules": {
+                    "type": "string",
+                    "description": "Optional explicit override for the UNIVERSAL_ENGINEERING_RULES section (takes precedence over mode_preset).",
+                },
+                "instructions": {
+                    "type": "string",
+                    "description": "Required for action='set_raw': full verbatim text to write.",
+                },
+            },
+            "required": ["tab_id", "action"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _log(msg: str) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with SUPERVISOR_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _read_bridge_token() -> str:
+    try:
+        if SUPERVISOR_TOKEN_FILE.exists():
+            return SUPERVISOR_TOKEN_FILE.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _http_json(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+    url = f"{BRIDGE_BASE}{path}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {"Accept": "application/json"}
+    tok = _read_bridge_token()
+    if tok:
+        headers["X-Supervisor-Token"] = tok
+    if data is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            return parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed.setdefault("ok", False)
+                parsed.setdefault("httpStatus", exc.code)
+                return parsed
+        except Exception:
+            pass
+        return {"ok": False, "error": f"bridge_http_{exc.code}", "detail": raw[:400]}
+    except urllib.error.URLError as exc:
+        return {
+            "ok": False,
+            "error": "bridge_unreachable",
+            "detail": f"Cannot reach {BRIDGE_BASE} ({exc.reason}). Is McpSuperAssistantProxy / server.py running?",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": "bridge_request_error", "detail": str(exc)}
+
+
+def _rpc(action: str, tab_id: int | None = None, payload: dict[str, Any] | None = None, timeout_sec: float = 25.0) -> dict[str, Any]:
+    req_body: dict[str, Any] = {
+        "action": action,
+        "payload": payload or {},
+        "timeoutSec": timeout_sec,
+    }
+    if tab_id is not None:
+        req_body["tabId"] = int(tab_id)
+    return _http_json("POST", "/supervisor/rpc", req_body, timeout=timeout_sec + 5.0)
+
+
+def _parse_iso_ts(raw_ts: Any) -> float | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    s = raw_ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            return dt.timestamp()
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _read_telemetry_summary(minutes: int = 10) -> dict[str, Any]:
+    if not TELEMETRY_FILE.exists():
+        return {
+            "available": False,
+            "windowMinutes": minutes,
+            "totalCalls": 0,
+            "okCalls": 0,
+            "errorCalls": 0,
+            "consecutiveTailErrors": 0,
+            "recentCalls": [],
+        }
+
+    cutoff = time.time() - max(1, minutes) * 60.0
+    rows: list[dict[str, Any]] = []
+    try:
+        size = TELEMETRY_FILE.stat().st_size
+        read_bytes = min(size, 512 * 1024)
+        with TELEMETRY_FILE.open("rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            chunk = fh.read().decode("utf-8", errors="replace")
+        lines = chunk.splitlines()
+        if size > read_bytes and lines:
+            lines = lines[1:]
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ts_val = _parse_iso_ts(obj.get("ts"))
+            if ts_val is not None and ts_val >= cutoff:
+                obj["_ts_epoch"] = ts_val
+                rows.append(obj)
+    except Exception as exc:
+        return {"available": False, "error": str(exc), "totalCalls": 0, "recentCalls": []}
+
+    ok_calls = sum(1 for r in rows if r.get("status") == "ok")
+    err_calls = len(rows) - ok_calls
+    consec_err = 0
+    for r in reversed(rows):
+        if r.get("status") != "ok":
+            consec_err += 1
+        else:
+            break
+
+    last_age = None
+    if rows and rows[-1].get("_ts_epoch"):
+        last_age = round(max(0.0, time.time() - float(rows[-1]["_ts_epoch"])), 1)
+
+    recent = []
+    for r in rows[-6:]:
+        item: dict[str, Any] = {
+            "ts": r.get("ts"),
+            "tool": r.get("tool"),
+            "status": r.get("status"),
+            "duration_ms": r.get("duration_ms"),
+        }
+        if r.get("status") != "ok":
+            item["error"] = str(r.get("error_summary") or r.get("error") or r.get("err_msg") or "")[:240]
+        if r.get("target_paths"):
+            item["target_paths"] = r.get("target_paths")[:3]
+        recent.append(item)
+
+    return {
+        "available": True,
+        "windowMinutes": minutes,
+        "totalCalls": len(rows),
+        "okCalls": ok_calls,
+        "errorCalls": err_calls,
+        "consecutiveTailErrors": consec_err,
+        "lastToolCallAgeSec": last_age,
+        "recentCalls": recent,
+    }
+
+
+QUOTA_LIMIT_PHRASES = (
+    "quota exceeded",
+    "rate limit",
+    "usage limit",
+    "reached your limit",
+    "limit reached",
+    "daily limit",
+    "too many requests",
+    "resource exhausted",
+    "配额已用完",
+    "额度已用完",
+    "额度不足",
+    "达到使用上限",
+    "已达上限",
+    "超出配额",
+    "请求过于频繁",
+)
+
+
+def _looks_like_quota_exhausted(inspect_data: dict[str, Any]) -> bool:
+    sentinel = inspect_data.get("sentinel")
+    if sentinel == "DONE":
+        return False
+    reason = str(inspect_data.get("sentinelReason") or "").lower()
+    if sentinel == "BLOCKED" and any(p in reason for p in QUOTA_LIMIT_PHRASES):
+        return True
+    tail = str(inspect_data.get("lastReplyTail") or "").strip()
+    total_len = int(inspect_data.get("lastReplyLen") or len(tail))
+    # Only classify reply text as quota exhaustion when the reply is a short error notice (avoids false positives on code/docs discussing rate limits)
+    if not tail or total_len > 360:
+        return False
+    low = tail.lower()
+    return any(p in low for p in QUOTA_LIMIT_PHRASES)
+
+
+def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) -> tuple[str, str]:
+    if not inspect_data.get("ok"):
+        return ("offline_or_crashed", "Tab unresponsive or crashed; consider web_intervene(action='reload') or web_open_worker.")
+    if inspect_data.get("mcpConnected") is False:
+        return ("mcp_proxy_disconnected", "Extension lost connection to localhost:3006 MCP proxy; check McpSuperAssistantProxy.")
+
+    state = str(inspect_data.get("state") or "idle")
+    wd = inspect_data.get("watchdog") if isinstance(inspect_data.get("watchdog"), dict) else {}
+    idle_ms = int(wd.get("idleMs") or 0)
+    consec_fmt = int(wd.get("consecutiveFormatNudges") or 0)
+    consec_err = int(telemetry.get("consecutiveTailErrors") or 0)
+    oom_risk = str(inspect_data.get("oomRisk") or "low")
+    sentinel = inspect_data.get("sentinel")
+
+    if state == "circuit_breaker" or consec_fmt >= 2:
+        return ("circuit_breaker_tripped", "Plan B-5 format correction hit 2-nudge circuit breaker; use web_intervene(action='nudge') with clear JSONL guidance.")
+    if state in ("generating", "tool_running"):
+        if oom_risk == "high":
+            return ("working_oom_warning", "Worker is active, but AI Studio Build turn/DOM count is high; plan a HANDOFF.md rotation after this run.")
+        return ("working", "Worker is actively generating or executing a WebCodex tool.")
+    if state in ("waiting_insert", "plan_b_recovering"):
+        if idle_ms >= 20000:
+            return ("needs_rescue", f"Worker has pending cards/results for {round(idle_ms/1000,1)}s; call web_intervene(action='rescue').")
+        return ("working_plan_b_pending", "Tool cards/results pending auto-execution or Plan B v3 rescue.")
+    if state == "stalled":
+        return ("stalled", "Plan B-4 5-minute idle alert triggered; inspect lastAssistantReply and nudge or stop.")
+    if consec_err >= 3 and (telemetry.get("lastToolCallAgeSec") or 9999) < 300:
+        return ("error_loop", f"{consec_err} consecutive WebCodex tool errors in recent telemetry; inspect errors and send a Debug nudge.")
+    if sentinel == "BLOCKED":
+        reason = inspect_data.get("sentinelReason") or "unspecified"
+        return ("blocked_sentinel", f"Worker explicitly reported BLOCKED ({reason}); review and decide next action with user.")
+    if _looks_like_quota_exhausted(inspect_data):
+        mode = str(inspect_data.get("channelMode") or "")
+        if mode == "gemini":
+            return (
+                "quota_exhausted",
+                "Gemini Web quota/rate-limit detected. If AI Studio Build is also exhausted, HARD STOP, save ORCHESTRATOR_MISSION.md, and report to human (NEVER code locally).",
+            )
+        return (
+            "quota_exhausted",
+            "AI Studio Build quota/rate-limit detected. Fail over remaining work to Gemini Web; if BOTH pools are exhausted, HARD STOP, save ORCHESTRATOR_MISSION.md, and report to human (NEVER code locally).",
+        )
+    if sentinel == "DONE":
+        if oom_risk == "high":
+            return ("done_oom_warning", "Worker reported [[SUPERVISOR_DONE]]. Verify outputs and consider rotating to a fresh Build tab next.")
+        return ("done_sentinel", "Worker reported [[SUPERVISOR_DONE]]; ready for Antigravity verification and Debug check.")
+    if oom_risk == "high":
+        return ("oom_high_risk", "AI Studio Build session is heavy (turnCount>=85 or DOM>=45k); ask user before rotating to a fresh Build tab with HANDOFF.md.")
+    return ("healthy_idle", "Worker is idle and ready for next prompt or review.")
+
+
+def _resolve_profile(requested: str, channel_mode: str) -> str:
+    if requested in ("gemini_iterative", "aistudio_autonomous"):
+        return requested
+    if channel_mode == "gemini":
+        return "gemini_iterative"
+    return "aistudio_autonomous"
+
+
+EXT_MIME_MAP = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".json": "application/json",
+    ".jsonl": "application/json",
+    ".csv": "text/csv",
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".gif": "image/gif",
+}
+
+
+def _load_attachments(file_paths: list[str]) -> tuple[list[dict[str, str]], list[str]]:
+    encoded: list[dict[str, str]] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    total_raw_bytes = 0
+    max_total_raw = 24 * 1024 * 1024
+    for raw_path in file_paths:
+        if len(encoded) >= 6:
+            errors.append(f"max_6_attachments_reached_skipped: {raw_path}")
+            continue
+        p = Path(str(raw_path)).expanduser()
+        key = str(p).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not p.is_file():
+            errors.append(f"file_not_found: {raw_path}")
+            continue
+        try:
+            data = p.read_bytes()
+            if len(data) > 20 * 1024 * 1024:
+                errors.append(f"file_too_large(>20MB): {raw_path}")
+                continue
+            if total_raw_bytes + len(data) > max_total_raw:
+                errors.append(f"total_attachments_exceed_24MB_skipped: {raw_path}")
+                continue
+            total_raw_bytes += len(data)
+            ext = p.suffix.lower()
+            mime = EXT_MIME_MAP.get(ext) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+            encoded.append(
+                {
+                    "fileName": p.name,
+                    "mimeType": mime,
+                    "dataBase64": base64.b64encode(data).decode("ascii"),
+                }
+            )
+        except Exception as exc:
+            errors.append(f"read_error({raw_path}): {exc}")
+    return encoded, errors
+
+
+def _opt_int(d: dict[str, Any] | None, key: str) -> int:
+    if not isinstance(d, dict):
+        return -1
+    val = d.get(key)
+    if val is None or isinstance(val, bool):
+        return -1
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _wait_loop(
+    tab_id: int,
+    profile: str,
+    timeout_sec: int,
+    poll_sec: float,
+    settle_grace_sec: float,
+    baseline: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    timeout_sec = max(15, min(MAX_SLICE_TIMEOUT_SEC, int(timeout_sec)))
+    t0 = time.time()
+    saw_activity = False
+    idle_since: float | None = None
+    unresponsive_streak = 0
+    base_turns = _opt_int(baseline, "beforeTurnCount")
+    base_results = _opt_int(baseline, "beforeResultCount")
+    base_reply_len = _opt_int(baseline, "beforeReplyLen")
+    last_snap: dict[str, Any] = {}
+    polls = 0
+
+    while True:
+        polls += 1
+        elapsed = time.time() - t0
+        snap = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
+        last_snap = snap
+
+        if not snap.get("ok"):
+            unresponsive_streak += 1
+            if unresponsive_streak >= 2 or elapsed >= timeout_sec:
+                telem = _read_telemetry_summary(10)
+                diag, rec = _classify_health(snap, telem)
+                return {
+                    "ok": False,
+                    "settled": False,
+                    "reason": "tab_unresponsive_or_offline",
+                    "elapsedSec": round(elapsed, 1),
+                    "polls": polls,
+                    "diagnosis": diag,
+                    "recommendedAction": rec,
+                    "inspect": snap,
+                    "telemetry": telem,
+                }
+            time.sleep(min(poll_sec, max(1.0, timeout_sec - elapsed)))
+            continue
+
+        unresponsive_streak = 0
+        state = str(snap.get("state") or "idle")
+        cur_turns = int(snap.get("turnCount") or 0)
+        cur_results = int(snap.get("toolResultCount") or 0)
+        cur_reply_len = int(snap.get("lastReplyLen") or 0)
+
+        active_now = state in ("generating", "tool_running", "waiting_insert", "plan_b_recovering")
+        changed_from_base = (
+            (base_turns >= 0 and cur_turns > base_turns)
+            or (base_results >= 0 and cur_results > base_results)
+            or (base_reply_len >= 0 and cur_reply_len != base_reply_len)
+        )
+        if active_now or changed_from_base:
+            saw_activity = True
+
+        # Check immediate anomaly exits via unified _classify_health (covers needs_rescue, quota_exhausted, mcp_proxy_disconnected, circuit_breaker, stalled)
+        wd = snap.get("watchdog") if isinstance(snap.get("watchdog"), dict) else {}
+        telem_live = _read_telemetry_summary(10)
+        diag_live, rec_live = _classify_health(snap, telem_live)
+        if diag_live in ("circuit_breaker_tripped", "stalled", "needs_rescue", "quota_exhausted", "mcp_proxy_disconnected"):
+            return {
+                "ok": True,
+                "settled": False,
+                "anomaly": True,
+                "reason": diag_live,
+                "elapsedSec": round(elapsed, 1),
+                "polls": polls,
+                "profile": profile,
+                "diagnosis": diag_live,
+                "recommendedAction": rec_live,
+                "inspect": snap,
+                "telemetry": telem_live,
+            }
+
+        if active_now:
+            idle_since = None
+        else:
+            if idle_since is None:
+                idle_since = time.time()
+            idle_dur = time.time() - idle_since
+            sentinel = snap.get("sentinel")
+            min_grace = min(settle_grace_sec, 4.0) if (saw_activity and sentinel in ("DONE", "BLOCKED")) else settle_grace_sec
+            if (saw_activity or elapsed >= 15.0) and idle_dur >= min_grace:
+                telem = _read_telemetry_summary(15)
+                diag, rec = _classify_health(snap, telem)
+                return {
+                    "ok": True,
+                    "settled": True,
+                    "anomaly": diag in ("blocked_sentinel", "error_loop", "mcp_proxy_disconnected", "quota_exhausted"),
+                    "reason": f"settled_{sentinel.lower()}" if sentinel else "settled_idle",
+                    "elapsedSec": round(elapsed, 1),
+                    "polls": polls,
+                    "profile": profile,
+                    "diagnosis": diag,
+                    "recommendedAction": rec,
+                    "sentinel": sentinel,
+                    "sentinelReason": snap.get("sentinelReason") or "",
+                    "lastAssistantReply": snap.get("lastAssistantReply") or "",
+                    "turnCount": cur_turns,
+                    "oomRisk": snap.get("oomRisk"),
+                    "watchdog": wd,
+                    "telemetry": telem,
+                }
+
+        if polls % 3 == 0 and elapsed >= 25.0:
+            if int(telem_live.get("consecutiveTailErrors") or 0) >= 4 and (telem_live.get("lastToolCallAgeSec") or 9999) < 120:
+                return {
+                    "ok": True,
+                    "settled": False,
+                    "anomaly": True,
+                    "reason": "telemetry_error_loop",
+                    "elapsedSec": round(elapsed, 1),
+                    "polls": polls,
+                    "profile": profile,
+                    "diagnosis": diag_live,
+                    "recommendedAction": rec_live,
+                    "inspect": snap,
+                    "telemetry": telem_live,
+                }
+
+        if elapsed >= timeout_sec:
+            telem = _read_telemetry_summary(15)
+            diag, rec = _classify_health(snap, telem)
+            return {
+                "ok": True,
+                "settled": False,
+                "anomaly": False,
+                "reason": "slice_timeout_still_running" if active_now else "slice_timeout",
+                "continueHint": "Worker has not settled within this supervision slice. Call web_wait_until_settled again to continue monitoring.",
+                "elapsedSec": round(elapsed, 1),
+                "polls": polls,
+                "profile": profile,
+                "diagnosis": diag,
+                "recommendedAction": rec,
+                "inspect": last_snap,
+                "telemetry": telem,
+            }
+
+        time.sleep(min(poll_sec, max(0.5, timeout_sec - (time.time() - t0))))
+
+
+def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "web_list_workers":
+        res = _rpc("list_workers", timeout_sec=15.0)
+        if not res.get("ok"):
+            return res
+        telem = _read_telemetry_summary(10)
+        workers = res.get("workers") if isinstance(res.get("workers"), list) else []
+        enriched = []
+        for w in workers:
+            if not isinstance(w, dict):
+                continue
+            diag, rec = _classify_health(w, telem) if w.get("responsive") else ("offline_or_crashed", "Tab unresponsive; reload or open fresh tab.")
+            item = dict(w)
+            ch_hint = str(w.get("channelMode") or ("gemini" if str(w.get("site") or "").lower() == "gemini" else ""))
+            item["recommendedProfile"] = _resolve_profile("auto", ch_hint)
+            item["diagnosis"] = diag
+            item["recommendedAction"] = rec
+            enriched.append(item)
+        return {
+            "ok": True,
+            "workerCount": len(enriched),
+            "workers": enriched,
+            "recentTelemetry": telem,
+        }
+
+    if name == "web_open_worker":
+        channel = str(args.get("channel") or "aistudio_build")
+        payload = {
+            "channel": channel,
+            "url": str(args.get("url") or "").strip(),
+            "background": args.get("background", True) is not False,
+        }
+        return _rpc("open_worker", payload=payload, timeout_sec=20.0)
+
+    if name == "web_close_worker":
+        tab_id = int(args["tab_id"])
+        return _rpc("close_worker", tab_id=tab_id, timeout_sec=10.0)
+
+    if name == "web_build_instructions":
+        tab_id = int(args["tab_id"])
+        act = str(args.get("action") or "get").strip().lower()
+        mode_preset = str(args.get("mode_preset") or "local_webcodex").strip().lower()
+        default_univ = CLOUD_PUBLISH_APP_RULES if mode_preset == "cloud_publish_app" else DEFAULT_UNIVERSAL_BUILD_RULES
+        if act == "get":
+            return _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "get"}, timeout_sec=16.0)
+        if act == "reset":
+            return _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "reset"}, timeout_sec=18.0)
+        if act == "clear_project":
+            univ = str(args.get("universal_rules") or default_univ).strip()
+            res = _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": univ}, timeout_sec=18.0)
+            res["activeProjectCleared"] = True
+            res["modePreset"] = mode_preset
+            return res
+        if act == "set_project":
+            pname = str(args.get("project_name") or "").strip()
+            pinstr = str(args.get("project_instructions") or "").strip()
+            if not pname or not pinstr:
+                return {"ok": False, "error": "missing_project_name_or_project_instructions"}
+            univ = str(args.get("universal_rules") or default_univ).strip()
+            combined = f"{univ}\n\n=== ACTIVE_PROJECT: {pname} ===\n{pinstr}"
+            res = _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": combined}, timeout_sec=18.0)
+            res["projectName"] = pname
+            res["modePreset"] = mode_preset
+            return res
+        if act == "set_raw":
+            raw_text = str(args.get("instructions") or "")
+            return _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": raw_text}, timeout_sec=18.0)
+        return {"ok": False, "error": f"unsupported_build_instructions_action:{act}"}
+
+    if name == "web_supervise_worker":
+        tab_id = int(args["tab_id"])
+        recent_turns = int(args.get("recent_turns") or 3)
+        telemetry_minutes = int(args.get("telemetry_minutes") or 10)
+        inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
+        telem = _read_telemetry_summary(telemetry_minutes)
+        diag, rec = _classify_health(inspect_res, telem)
+        return {
+            "ok": bool(inspect_res.get("ok")),
+            "tabId": tab_id,
+            "diagnosis": diag,
+            "recommendedAction": rec,
+            "recommendedProfile": _resolve_profile("auto", str(inspect_res.get("channelMode") or "")),
+            "orchestratorHint": (
+                "Gemini 增量模式：审阅本步输出与改动后再派下一小步；源码修改请继续派给网页端。"
+                if str(inspect_res.get("channelMode") or "") == "gemini"
+                else "AI Studio Build 长闭环模式：验收 diff 与测试后若有缺陷，打包成一次集中 Debug 单派回 Build，勿自己改业务源码。"
+            ),
+            "worker": inspect_res,
+            "telemetry": telem,
+        }
+
+    if name == "web_dispatch_task":
+        tab_id = int(args["tab_id"])
+        raw_prompt = str(args.get("prompt") or "").strip()
+        if not raw_prompt:
+            return {"ok": False, "error": "empty_prompt"}
+
+        req_profile = str(args.get("profile") or "auto")
+        channel_mode = ""
+        if req_profile == "auto":
+            probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
+            if not probe.get("ok"):
+                return {"ok": False, "error": "worker_probe_failed", "detail": probe}
+            channel_mode = str(probe.get("channelMode") or "")
+        profile = _resolve_profile(req_profile, channel_mode)
+
+        append_sentinel = args.get("append_sentinel")
+        if append_sentinel is None:
+            append_sentinel = profile == "aistudio_autonomous"
+        final_prompt = raw_prompt
+        if append_sentinel and "[[SUPERVISOR_DONE]]" not in raw_prompt:
+            final_prompt = raw_prompt + SENTINEL_INSTRUCTION
+
+        image_paths = args.get("image_paths") if isinstance(args.get("image_paths"), list) else []
+        file_paths = args.get("file_paths") if isinstance(args.get("file_paths"), list) else []
+        all_paths = [*image_paths, *file_paths]
+        encoded_files, file_errors = _load_attachments(all_paths)
+        if all_paths and file_errors:
+            return {"ok": False, "error": "attachment_load_failed", "details": file_errors}
+
+        gemini_tool = str(args.get("gemini_tool") or "none").strip().lower()
+        dispatch_payload = {
+            "prompt": final_prompt,
+            "injectInstructions": str(args.get("inject_instructions") or "auto"),
+            "files": encoded_files,
+            "geminiTool": gemini_tool,
+            "autoSubmit": True,
+            "forceOverwriteDraft": bool(args.get("force_overwrite_draft", False)),
+        }
+        disp = _rpc("dispatch", tab_id=tab_id, payload=dispatch_payload, timeout_sec=28.0)
+        if not disp.get("ok"):
+            return {"ok": False, "profile": profile, "dispatch": disp, "attachmentWarnings": file_errors}
+
+        req_wait = str(args.get("wait_mode") or "auto")
+        effective_wait = req_wait if req_wait in ("sync", "async") else (
+            "async" if (profile == "aistudio_autonomous" or gemini_tool in ("deep_research", "video")) else "sync"
+        )
+        if effective_wait == "async":
+            return {
+                "ok": True,
+                "mode": "async",
+                "profile": profile,
+                "tabId": tab_id,
+                "dispatch": disp,
+                "attachmentWarnings": file_errors,
+                "orchestratorHint": "任务已异步派发。保持编排者职责：用 web_wait_until_settled 或 web_supervise_worker 监督进度，勿在本地重复动手改代码。",
+                "nextHint": "Use web_supervise_worker(tab_id) for status snapshots or web_wait_until_settled(tab_id) to monitor until completion.",
+            }
+
+        default_timeout = 120
+        default_grace = 5.0 if profile == "gemini_iterative" else 18.0
+        timeout_sec = min(MAX_SLICE_TIMEOUT_SEC, int(args.get("timeout_sec") or default_timeout))
+        time.sleep(1.5)
+        wait_res = _wait_loop(
+            tab_id=tab_id,
+            profile=profile,
+            timeout_sec=timeout_sec,
+            poll_sec=4.0 if profile == "gemini_iterative" else 6.0,
+            settle_grace_sec=default_grace,
+            baseline=disp,
+        )
+        wait_res["mode"] = "sync"
+        wait_res["dispatch"] = disp
+        if file_errors:
+            wait_res["attachmentWarnings"] = file_errors
+        return wait_res
+
+    if name == "web_wait_until_settled":
+        tab_id = int(args["tab_id"])
+        req_profile = str(args.get("profile") or "auto")
+        channel_mode = ""
+        if req_profile == "auto":
+            probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
+            if not probe.get("ok"):
+                return {"ok": False, "error": "worker_probe_failed", "detail": probe}
+            channel_mode = str(probe.get("channelMode") or "")
+        profile = _resolve_profile(req_profile, channel_mode)
+        default_timeout = 120
+        default_grace = 5.0 if profile == "gemini_iterative" else 18.0
+        timeout_sec = min(MAX_SLICE_TIMEOUT_SEC, int(args.get("timeout_sec") or default_timeout))
+        poll_sec = float(args.get("poll_sec") or (4.0 if profile == "gemini_iterative" else 6.0))
+        settle_grace_sec = float(args.get("settle_grace_sec") or default_grace)
+        return _wait_loop(
+            tab_id=tab_id,
+            profile=profile,
+            timeout_sec=timeout_sec,
+            poll_sec=poll_sec,
+            settle_grace_sec=settle_grace_sec,
+        )
+
+    if name == "web_intervene":
+        tab_id = int(args["tab_id"])
+        action = str(args.get("action") or "").strip().lower()
+        if action == "reload":
+            return _rpc("reload_worker", tab_id=tab_id, timeout_sec=20.0)
+        if action == "new_session":
+            return _rpc("new_session", tab_id=tab_id, payload={}, timeout_sec=20.0)
+        if action == "focus":
+            return _rpc("focus_worker", tab_id=tab_id, timeout_sec=10.0)
+        if action == "nudge":
+            msg = str(args.get("message") or "").strip()
+            if not msg:
+                return {"ok": False, "error": "missing_nudge_message"}
+            return _rpc(
+                "dispatch",
+                tab_id=tab_id,
+                payload={
+                    "prompt": msg,
+                    "injectInstructions": "never",
+                    "autoSubmit": True,
+                    "forceOverwriteDraft": bool(args.get("force_overwrite_draft", False)),
+                },
+                timeout_sec=28.0,
+            )
+        if action in ("rescue", "stop", "dismiss_alert", "start_research"):
+            return _rpc("intervene", tab_id=tab_id, payload={"interveneAction": action}, timeout_sec=26.0)
+        return {"ok": False, "error": f"unsupported_action:{action}"}
+
+    return {"ok": False, "error": f"unknown_tool:{name}"}
+
+
+def _write_jsonrpc(obj: dict[str, Any]) -> None:
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _stdout_lock:
+        sys.stdout.buffer.write(line.encode("utf-8"))
+        sys.stdout.buffer.flush()
+
+
+def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
+    msg_id = msg.get("id")
+    method = str(msg.get("method") or "")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if msg_id is None:
+        return
+
+    if method == "initialize":
+        client_proto = str(params.get("protocolVersion") or "2024-11-05")
+        _write_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": client_proto,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "web-supervisor", "version": "1.1.0"},
+                },
+            }
+        )
+        return
+
+    if method == "ping":
+        _write_jsonrpc({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        return
+
+    if method == "tools/list":
+        _write_jsonrpc({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
+        return
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        try:
+            result = _handle_tool_call(tool_name, tool_args)
+            is_err = not bool(result.get("ok", True))
+            _write_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(result, ensure_ascii=False, indent=2),
+                            }
+                        ],
+                        "isError": is_err,
+                    },
+                }
+            )
+        except Exception as exc:
+            _log(f"tool {tool_name} exception: {exc}")
+            _write_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False),
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+            )
+        return
+
+    _write_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+    )
+
+
+def main() -> None:
+    _log("supervisor_mcp.py v1.1.0 started (bridge=" + BRIDGE_BASE + ")")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="sup-mcp")
+    try:
+        for raw_line in sys.stdin.buffer:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _log(f"invalid json: {exc}")
+                continue
+            if not isinstance(msg, dict) or msg.get("id") is None:
+                continue
+            pool.submit(_dispatch_jsonrpc_msg, msg)
+    finally:
+        pool.shutdown(wait=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "webcodex": {
+      "command": "python",
+      "args": [
+        "<PATH_TO_REPO>/bridge/server.py"
+      ],
+      "env": {
+        "WEBCODEX_UPSTREAM_URL": "http://127.0.0.1:7750/mcp",
+        "ATP_BRIDGE_HOST": "127.0.0.1",
+        "ATP_BRIDGE_PORT": "17755"
+      }
+    }
+  }
+}

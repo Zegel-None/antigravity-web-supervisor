@@ -1,0 +1,4 @@
+# Core runtime (required for WebCodex HD PDF/media facade mode; optional for --bridge-only mode)
+httpx>=0.27.0
+PyMuPDF>=1.24.0
+Pillow>=10.3.0
