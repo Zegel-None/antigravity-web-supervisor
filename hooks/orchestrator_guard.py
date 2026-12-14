@@ -80,7 +80,7 @@ SHELL_WRITE_RE = re.compile(
 )
 
 READONLY_CMD_HEAD_RE = re.compile(
-    r"^\s*(?:rg|grep|git\s+(?:status|diff|log|show|branch)|pytest|python(?:\.exe)?\s+-m\s+(?:pytest|py_compile)|"
+    r"^\s*(?:rg|grep|git\s+(?:status|diff|log|show|branch)|pytest|python(?:\.exe)?\s+(?:-m\s+(?:pytest|py_compile)|[^\s]*watch_worker\.py)|"
     r"node(?:\.exe)?\s+--check|agnix|nvidia-smi|Get-Content|Select-String)\b",
     re.IGNORECASE,
 )
@@ -222,6 +222,10 @@ def _is_allowed_doc_path(target_path: str, payload: dict[str, Any]) -> bool:
     name = p.name
     if PLAN_BASENAME_RE.match(name):
         return True
+    if name.lower() == "sre_escalation.json":
+        parts = {part.lower() for part in p.parts[:-1]}
+        if parts & {"mcp-superassistant", "scratch"}:
+            return True
     if p.suffix.lower() == ".md":
         parts = {part.lower() for part in p.parts[:-1]}
         if parts & PLAN_DIR_PARTS:
@@ -257,6 +261,7 @@ def _build_anchor_message(state: dict[str, Any], just_toggled: str = "") -> str:
         "仅在需要 Gemini 独占能力（Deep Research/Canvas/联网/生图视频音乐）、单次极轻秒回检查、或 Build 当日额度打空接力时，才使用 Gemini 网页端（profile='gemini_iterative'）。"
         "若两者独立额度池均耗尽，必须立即停机落盘总账本并向人类汇报，绝不允许自己代写源码。"
         "严禁静默跳过任何工具报错/告警（包括 web_build_instructions 写入失败、Max 档位切换失败、扩展断连、密钥弹窗等）：遇到故障或被迫绕行必须明确报给人类。"
+        "长程等网页端干活时优先在后台挂 0-Token 哨兵（python watch_worker.py --tab-id <id> --max-minutes 25）等待完成/异常唤醒，避免主对话每几分钟自巡浪费上下文与 Token。"
         "如项目内存在 ORCHESTRATOR_MISSION.md，压缩后请优先读取它恢复进度与红线。"
         f"{worker_str}{goal_str}"
     )

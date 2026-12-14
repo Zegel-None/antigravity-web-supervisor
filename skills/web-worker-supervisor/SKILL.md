@@ -28,14 +28,17 @@ Best for: maximizing daily-reset Google AI Ultra Build quota across both heavy 0
    - When switching to another project or finishing the project, ALWAYS call `web_build_instructions(tab_id, action="set_project", ...)` (overwrite) or `action="clear_project"` (strip `ACTIVE_PROJECT`, keeping only universal rules) so stale project rules NEVER leak across conversations!
 1. **Front-load thorough research & planning**: Before dispatching to AI Studio Build, do full codebase research (locally or via Gemini `Deep Research`) and write an exhaustive, unambiguous specification or batched light-task checklist (target files, constraints, exact steps, verification commands, and done criteria).
 2. **Dispatch once to run 0% → 100%**: Call `web_dispatch_task(..., profile="aistudio_autonomous", inject_instructions="auto", wait_mode="async")` (default appends `[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]` completion convention; use `thinking_level="max"` on new `/apps` or Remixed apps when full depth is needed, or `"default"` / `"plan"` on existing non-Max apps).
-3. **Hands-off supervision without sleeping forever (Sliced Wait + `schedule` Heartbeat Wakeup)**:
-   - **Short/medium runs (2–6 min)**: Monitor via `web_wait_until_settled(timeout_sec=120)` (uses `18s` settle grace so Plan B v3 never gets cut off, caps each slice at `120s`–`140s` below Antigravity's `180s` MCP limit, and early-exits immediately on `needs_rescue`, `env_var_required`, `quota_exhausted`, `circuit_breaker_tripped`, `stalled`, or `mcp_proxy_disconnected`).
-   - **Long runs (10 min – hours, e.g. `/goal`)**: Do NOT loop blocking calls back-to-back. Dispatch with `wait_mode="async"`, then call Antigravity's native **`schedule`** tool (e.g. `DurationSeconds=150` one-shot patrol or `CronExpression="*/3 * * * *"` with `MaxIterations=40`, `Prompt="Inspect web worker tab_id=... via web_supervise_worker; auto-rescue/nudge on stalls, fail over or hard-stop on quota exhaustion, verify on DONE"`) and end your turn to sleep at zero token cost. When woken up:
-     - `working` → re-arm next timer / keep sleeping;
-     - `needs_rescue` / `stalled` / `circuit_breaker_tripped` / `error_loop` → intervene immediately (`rescue` / `nudge`), then re-arm timer;
-     - `env_var_required` → alert the user immediately with exact missing variable name(s);
-     - `quota_exhausted` → fail over to Gemini (or cancel timer, update `ORCHESTRATOR_MISSION.md`, and hard-stop report if both pools are exhausted);
-     - `done_sentinel` / `healthy_idle` → cancel timer (`manage_task kill`) and proceed to verification & Debug pass.
+3. **Zero-Token Hands-Off Supervision (`watch_worker.py` Background Sentinel — DEFAULT FOR LONG RUNS)**:
+   - **Long / autonomous runs (>2 min, e.g. Build Waves / `/goal`)**: Do NOT wake the main conversation every 3–4 minutes via LLM `schedule` timers (that wastes hundreds of thousands of cached tokens and bloats main-chat context). Instead, dispatch with `wait_mode="async"` and immediately start the zero-token deterministic Python watcher in the background (`run_command` with `WaitMsBeforeAsync=500`, `IsDaemon=false`):
+     ```powershell
+     python <path/to/antigravity-web-supervisor>/mcp/watch_worker.py --tab-id <TAB_ID> --max-minutes 25
+     ```
+     Then end your turn to sleep at **0 LLM tokens**. `watch_worker.py` polls `127.0.0.1:17755` + `tool-telemetry.jsonl` every 15s and automatically wakes the main conversation within 15s (with a compact ~10-line JSON diagnosis) ONLY when something actually requires attention:
+     - `exitCode=0` (`done_sentinel` / `done_oom_warning` / `settled_idle`) → verify `git diff` / tests and proceed to centralized Debug or next wave;
+     - `exitCode=2` (`stalled_after_submit` / `needs_rescue` / `stalled` / `frozen_generating_no_progress` / `circuit_breaker_tripped` / `error_loop` / `tab_or_bridge_offline`) → intervene cleanly (`rescue` / `nudge` / `reload`) and re-arm `watch_worker.py`;
+     - `exitCode=2` (`env_var_required` / `quota_exhausted` / `blocked_sentinel` / `oom_high_risk`) → handle immediately (alert user on Secrets; fail over to Gemini or hard-stop if both pools exhausted; rotate session on high OOM);
+     - `exitCode=3` (`heartbeat_still_working`, every 25m) → spot-check repo `git status` / real progress to confirm Build isn't looping conceptually, then re-arm `watch_worker.py` for another 25m.
+   - **Short runs (<2 min)**: You may use `web_wait_until_settled(timeout_sec=120)` directly (uses `18s` settle grace so Plan B v3 never gets cut off). Reserve `schedule` only as a fallback if local Python watcher cannot be used.
 4. **Post-run centralized verification & Debug**: Once settled (`done_sentinel` or `healthy_idle`), inspect `lastAssistantReply`, `tool-telemetry.jsonl` summary, local `git diff`, and run local tests. If defects remain, bundle all findings into **one concentrated Debug prompt** and dispatch back.
 5. **OOM Prevention**: AI Studio Build's unvirtualized DOM bloats around 120–150+ turns. When `oomRisk` reaches `"high"` (`turnCount >= 85` or `domNodes >= 45000`), ask the Build worker to write a `HANDOFF.md` summary and confirm with the user before rotating in-place via `web_intervene(tab_id, action="new_session")` (new sessions continue consuming the same day's Build quota cleanly).
 
@@ -62,7 +65,7 @@ The user keeps **Antigravity on the primary monitor** and **Gemini Web + AI Stud
   - `web_list_workers`, `web_supervise_worker`, `web_wait_until_settled`
   - `web_dispatch_task` (respects human-draft protection: never pass `force_overwrite_draft=true` unless explicitly instructed)
   - `web_intervene(action="rescue")` when `diagnosis == "needs_rescue"`
-  - `web_intervene(action="nudge")` when `diagnosis` is `"circuit_breaker_tripped"`, `"error_loop"`, or `"stalled"`
+  - `web_intervene(action="nudge")` when `diagnosis` is `"stalled_after_submit"`, `"circuit_breaker_tripped"`, `"error_loop"`, or `"stalled"`
   - `web_intervene(action="reload")` when a tab is `"offline_or_crashed"`
   - `web_open_worker(background=true)` when spinning up a new parallel worker
 - **Ask / Report to the user IMMEDIATELY — NEVER silently skip or hide failures**:

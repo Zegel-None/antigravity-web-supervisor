@@ -27,7 +27,7 @@ Every generated new-chat launch prompt **MUST** include these 5 items (without t
 4. **Build-First Daily Quota & Hard Stop**: AI Studio Build quota resets **daily** (use-it-or-lose-it) — always prioritize exhausting Build first (all heavy tasks + batched bundles of light tasks); use Gemini Web only for Gemini-exclusive tools (`Deep Research`/`Canvas`/Search/media), single quick low-latency checks, or failover after Build's daily quota runs out. If **both** pools exhaust → save `HANDOFF.md` / `ORCHESTRATOR_MISSION.md` and STOP (never fall back to local Antigravity coding).
 5. **Stop & Teardown Criteria**: Quantitative/clear completion condition + mandatory teardown (`web_build_instructions(action="clear_project")` + update `HANDOFF.md`).
 
-**Do NOT hardcode** low-level MCP tool arguments, 120s polling loops, Plan B rescue mechanics, `schedule` intervals, or secondary-monitor rules into the prompt — the model already has `web-worker-supervisor` and can adapt autonomously.
+**Do NOT hardcode** low-level MCP tool arguments, 120s polling loops, Plan B rescue mechanics, `watch_worker.py` / `schedule` intervals, or secondary-monitor rules into the prompt — the model already has `web-worker-supervisor` and can adapt autonomously.
 
 ## 3. Minimal Launch Prompt Template
 
