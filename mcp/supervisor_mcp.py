@@ -127,7 +127,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["auto", "default", "plan", "max", "deep_think", "thinking", "pro", "flash", "neon"],
                     "default": "auto",
-                    "description": "Optional generation/reasoning mode to switch before sending ('default'/'plan'/'max' on AI Studio Build — note Max only works on new /apps or Remixed apps; 'deep_think'/'thinking'/'pro'/'flash'/'neon' on Gemini Web; 'auto' keeps current mode).",
+                    "description": "Optional generation/reasoning mode to switch before sending. On a brand-new AI Studio Build landing page (/apps), 'auto' automatically enables 'max' mode so new apps start at full power (pass 'default' or 'plan' explicitly to override). On Gemini Web supports 'deep_think'/'thinking'/'pro'/'flash'/'neon'.",
                 },
                 "append_sentinel": {
                     "type": "boolean",
@@ -1007,6 +1007,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         gemini_tool = str(args.get("gemini_tool") or "none").strip().lower()
         thinking_level = str(args.get("thinking_level") or "auto").strip().lower()
+        if thinking_level == "auto" and channel_mode == "aistudio_build_landing":
+            thinking_level = "max"
         dispatch_payload = {
             "prompt": final_prompt,
             "injectInstructions": str(args.get("inject_instructions") or "auto"),

@@ -983,7 +983,8 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         }
       }catch{}
     }
-    const reqThink=String(pl.thinkingLevel||"auto").toLowerCase();
+    let reqThink=String(pl.thinkingLevel||"auto").toLowerCase();
+    if((!reqThink||reqThink==="auto")&&pre.channelMode==="aistudio_build_landing")reqThink="max";
     let thinkingLevelChanged=!1;
     let thinkingLevelWarning="";
     let thinkingLevelCurrent="";
@@ -1023,10 +1024,10 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         const spec=BUILD_LEVELS[reqThink];
         if(spec){
           const allBtns=Array.from(document.querySelectorAll("button")).filter(b=>isVis(b)&&!isExtN(b)&&!b.disabled);
-          const lvlBtn=allBtns.find(b=>{
+          const lvlBtn=document.querySelector("button.mode-selector-button, button.mode-trigger")||allBtns.find(b=>{
             const t=cleanBtnLabel(b);
             const a=String(b.getAttribute("aria-label")||"").trim();
-            return /^(?:默认|Default|Plan|PLAN|Max|MAX|Maximum|标准|最高)$/i.test(t)||/generation\\s*mode|thinking|思考/i.test(a);
+            return /^(?:默认|Default|Plan|PLAN|Max|MAX|Maximum|标准|最高)(?:\\s*(?:mode|模式))?$/i.test(t)||/generation\\s*mode|thinking|思考/i.test(a);
           });
           if(lvlBtn){
             const cur=cleanBtnLabel(lvlBtn)||String(lvlBtn.getAttribute("aria-label")||"").trim();
@@ -1039,37 +1040,52 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
                 const cands=Array.from(document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], [role="menu"], .mat-mdc-menu-panel')).filter(el=>isVis(el)&&!isExtN(el));
                 return cands.find(el=>el.querySelector('input[type="range"], [role="slider"], .mode-callout')||/Default\\s*mode|Plan\\s*mode|Max\\s*mode|Generation\\s*mode/i.test(el.textContent||""))||null;
               };
+              const closePopup=(pop)=>{
+                try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+                try{
+                  const bd=document.querySelector(".cdk-overlay-backdrop");
+                  if(bd&&isVis(bd))bd.click();
+                  else if(pop&&isVis(pop)&&lvlBtn&&isVis(lvlBtn))lvlBtn.click();
+                }catch{}
+              };
               const popup=await waitPick(findModePopup,1000);
               if(popup){
                 const callout=popup.querySelector(".mode-callout");
                 const calloutTxt=String((callout&&callout.textContent)||popup.textContent||"");
                 if(reqThink==="max"&&/Max\\s*mode\\s*is\\s*only\\s*available\\s*in\\s*new\\s*apps|Remix\\s*this\\s*app/i.test(calloutTxt)){
                   thinkingLevelWarning="max_mode_requires_new_app_or_remix";
-                  try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+                  closePopup(popup);
                 }else{
                   let switched=!1;
-                  const slider=popup.querySelector('input[type="range"]');
-                  if(slider&&!slider.disabled){
-                    const minV=Number(slider.min||0),maxV=Number(slider.max||2);
-                    const targetV=Math.max(minV,Math.min(maxV,spec.idx));
-                    const setter=typeof HTMLInputElement<"u"&&HTMLInputElement.prototype?Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set:null;
-                    if(setter)setter.call(slider,String(targetV));else slider.value=String(targetV);
-                    slider.dispatchEvent(new Event("input",{bubbles:!0}));
-                    slider.dispatchEvent(new Event("change",{bubbles:!0}));
+                  const directBtn=Array.from(popup.querySelectorAll("button.mode-stop, button")).filter(el=>isVis(el)&&!el.disabled&&el.getAttribute("aria-disabled")!=="true").find(el=>{const t=cleanBtnLabel(el);return t.length<=24&&spec.re.test(t);});
+                  if(directBtn){
+                    directBtn.click();
                     switched=!0;
                   }
                   if(!switched){
-                    const opt=findOverlayOpt(spec.re)||Array.from(popup.querySelectorAll("button, span, div, label")).filter(el=>isVis(el)&&!el.disabled).find(el=>{const t=cleanBtnLabel(el);return t.length<=24&&spec.re.test(t);});
+                    const slider=popup.querySelector('input[type="range"]');
+                    if(slider&&!slider.disabled){
+                      const minV=Number(slider.min||0),maxV=Number(slider.max||2);
+                      const targetV=Math.max(minV,Math.min(maxV,spec.idx));
+                      const setter=typeof HTMLInputElement<"u"&&HTMLInputElement.prototype?Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set:null;
+                      if(setter)setter.call(slider,String(targetV));else slider.value=String(targetV);
+                      slider.dispatchEvent(new Event("input",{bubbles:!0}));
+                      slider.dispatchEvent(new Event("change",{bubbles:!0}));
+                      switched=!0;
+                    }
+                  }
+                  if(!switched){
+                    const opt=findOverlayOpt(spec.re)||Array.from(popup.querySelectorAll("span, div, label")).filter(el=>isVis(el)&&!el.disabled).find(el=>{const t=cleanBtnLabel(el);return t.length<=24&&spec.re.test(t);});
                     if(opt){opt.click();switched=!0;}
                   }
                   if(switched){
                     await new Promise(r=>setTimeout(r,200));
                     thinkingLevelChanged=!0;
                     thinkingLevelCurrent=cleanBtnLabel(lvlBtn)||reqThink;
-                    try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+                    closePopup(popup);
                   }else{
                     thinkingLevelWarning="build_thinking_option_not_found:"+reqThink;
-                    try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));}catch{}
+                    closePopup(popup);
                   }
                 }
               }else{

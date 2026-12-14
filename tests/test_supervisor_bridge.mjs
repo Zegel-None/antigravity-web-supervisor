@@ -420,18 +420,19 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.ok(res.envVarNames.includes('HARNESS_API_TOKEN'));
 }
 
-// Test J: Generation mode / model mode switching (AI Studio Build 3-stop slider 默认->Plan->Max + old-app Max guard & Gemini Neon->Deep Think)
+// Test J: Generation mode / model mode switching (AI Studio Build /apps landing "Default mode" auto-Max + old-app Max guard & Gemini Neon->Deep Think)
 {
-  // Build (new app): 默认 -> Max via 3-stop range slider
-  const lvlBtn = new MockEl('button', {}, '默认');
+  // Build (/apps landing): "Default mode" button + auto thinkingLevel -> automatically switches to Max
+  const lvlBtn = new MockEl('button', {}, 'Default mode');
+  const maxBtn = new MockEl('button', {}, 'MAX');
   const slider = new MockEl('input', { type: 'range', min: '0', max: '2' }, '');
   slider.value = '0';
   slider.min = '0';
   slider.max = '2';
-  slider.dispatchEvent = (ev) => { if (ev && ev.type === 'change') { lvlBtn._text = slider.value === '2' ? 'Max' : (slider.value === '1' ? 'Plan' : '默认'); } };
+  maxBtn.click = () => { maxBtn.clicked++; slider.value = '2'; lvlBtn._text = 'Max mode'; };
   const overlay = new MockEl('div', { class: 'cdk-overlay-pane' }, '');
   const bRoot = new MockEl('div', { id: 'root' }, '', [lvlBtn, overlay]);
-  lvlBtn.click = () => { lvlBtn.clicked++; if (!overlay.children.length) overlay.appendChild(slider); };
+  lvlBtn.click = () => { lvlBtn.clicked++; if (!overlay.children.length) { overlay.appendChild(maxBtn); overlay.appendChild(slider); } };
   const bAdapter = { name: 'AIStudioAdapter', captureComposerSnapshot: () => ({ draft: '' }), insertText: async () => true, submitForm: async () => true };
   const sbB = {
     Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
@@ -449,9 +450,10 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   };
   vm.createContext(sbB);
   vm.runInContext(fnSource, sbB);
-  const bRes = await sbB.__testHandle('dispatch', { prompt: 'Heavy refactor', thinkingLevel: 'max', injectInstructions: 'never' });
+  const bRes = await sbB.__testHandle('dispatch', { prompt: 'Heavy refactor', thinkingLevel: 'auto', injectInstructions: 'never' });
   assert.equal(bRes.ok, true);
   assert.equal(bRes.thinkingLevelChanged, true);
+  assert.equal(maxBtn.clicked, 1);
   assert.equal(slider.value, '2');
 
   // Build (existing non-Max app): .mode-callout guard returns max_mode_requires_new_app_or_remix
@@ -460,7 +462,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   const overlay2 = new MockEl('div', { class: 'cdk-overlay-pane' }, '');
   const bRoot2 = new MockEl('div', { id: 'root' }, '', [lvlBtn2, overlay2]);
   lvlBtn2.click = () => { lvlBtn2.clicked++; if (!overlay2.children.length) overlay2.appendChild(callout); };
-  const sbB2 = { ...sbB, document: { title: 'Build', querySelector: (s) => bRoot2.querySelector(s), querySelectorAll: (s) => bRoot2.querySelectorAll(s), getElementsByTagName: () => new Array(100), dispatchEvent: () => {} } };
+  const sbB2 = { ...sbB, location: { href: 'https://aistudio.google.com/apps/abc123', pathname: '/apps/abc123' }, document: { title: 'Build', querySelector: (s) => bRoot2.querySelector(s), querySelectorAll: (s) => bRoot2.querySelectorAll(s), getElementsByTagName: () => new Array(100), dispatchEvent: () => {} } };
   vm.createContext(sbB2);
   vm.runInContext(fnSource, sbB2);
   const bRes2 = await sbB2.__testHandle('dispatch', { prompt: 'Try max on old app', thinkingLevel: 'max', injectInstructions: 'never' });
