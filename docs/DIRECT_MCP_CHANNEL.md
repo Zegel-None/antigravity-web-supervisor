@@ -127,6 +127,15 @@ Server web-supervisor has 9 tools
 - 不要继续使用 `[[TO_BUILD]]`、`[[ASK_USER:...]]` 之类由宿主转发的标记。这些标记在直连模式下没有消费者；直接调用对方的 MCP 工具即可。
 - 宿主只做通道巡检和一次性引导，不替两个网页决定技术方案。技术判断、派活和验收由 Gemini 与 Build 直接完成。
 
+### Build 模型选择
+
+AI Studio Build 的底层模型由页面上的 `Select the model for chat` 选择器设置。`web_dispatch_task` 的 `profile` 与 `thinking_level` 不改变这个模型。派发前用 `web_list_workers` 返回的 `contextModel` 核对当前会话的模型；模型和任务不匹配时，先在 AI Studio 页面切换，或者换到同 App 内的新会话。新建会话的默认项是 `Gemini 4 Neon`。
+
+- 日常默认使用 `Gemini 4 Neon`。
+- 只用 `Gemini 4 Hydrogen` 执行重复、机械、判断量很小的任务。
+- 复杂代码、非常复杂的逻辑和长程推理使用 `Gemini 4 Carbon`。
+- 当前扩展的工具没有切换 Build 底层模型的参数，切换发生在 AI Studio 的模型选择器里。旧会话已经超过 200K 时，不要继续向旧会话加工作；轮换到新会话后先确认 `contextModel` 符合任务要求。
+
 ## 宿主的职责
 
 宿主的职责是维持通道可用，并把配置和规则一次性告诉网页：
