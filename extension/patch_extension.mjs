@@ -898,13 +898,22 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
   };
   const readDraft=(adapter)=>{
     try{
-      if(adapter&&typeof adapter.captureComposerSnapshot==="function"){
-        const snap=adapter.captureComposerSnapshot();
-        if(snap&&typeof snap.draft==="string")return snap.draft;
+      if(typeof pr==="function"&&pr()&&typeof xa==="function"){
+        const ae=xa();
+        if(ae){
+          const av=String("value" in ae?ae.value:(ae.innerText||ae.textContent||""));
+          if(av)return av;
+        }
       }
     }catch{}
     try{
-      const el=document.querySelector('ms-applet-generator-form textarea, ms-code-assistant-chat textarea, rich-textarea [contenteditable="true"], textarea, [role="textbox"][contenteditable="true"]');
+      if(adapter&&typeof adapter.captureComposerSnapshot==="function"){
+        const snap=adapter.captureComposerSnapshot();
+        if(snap&&typeof snap.draft==="string"&&snap.draft)return snap.draft;
+      }
+    }catch{}
+    try{
+      const el=document.querySelector('ms-applet-generator-form ms-autocomplete-textarea [role="textbox"][contenteditable], ms-applet-generator-form [role="textbox"][contenteditable], ms-code-assistant-chat [role="textbox"][contenteditable], ms-code-assistant-chat textarea, ms-applet-generator-form textarea, rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
       if(el)return String("value" in el?el.value:(el.innerText||el.textContent||""));
     }catch{}
     return "";
@@ -1407,13 +1416,52 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       }
     }
     let submitted=!1;
+    let landingSubmitFailed=!1;
     if(pl.autoSubmit!==!1&&typeof adapter.submitForm==="function"){
       await new Promise(r=>setTimeout(r,200));
       try{if(typeof Qn==="function"&&Qn()&&typeof od==="function")od();}catch{}
       try{submitted=await adapter.submitForm({submissionKind:"user",canProceed:()=>!0})!==!1;}catch{}
+      if(submitted&&pre.channelMode==="aistudio_build_landing"){
+        let confirmed=!1;
+        for(let step=0;step<10;step++){
+          await new Promise(r=>setTimeout(r,250));
+          const curMode=getChannelMode();
+          const curDraft=readDraft(adapter).trim();
+          const curStop=!!findStopBtn(adapter);
+          if(curMode!=="aistudio_build_landing"||curDraft.length===0||curStop){
+            confirmed=!0;
+            break;
+          }
+        }
+        if(!confirmed){
+          submitted=!1;
+          landingSubmitFailed=!0;
+        }
+      }
       if(submitted&&window.__mcpWatchdog&&typeof window.__mcpWatchdog.markActivity==="function"){
         window.__mcpWatchdog.markActivity("supervisor-dispatch");
       }
+    }
+    if(landingSubmitFailed){
+      return {
+        ok:!1,
+        error:"landing_submit_rejected_or_rate_limited",
+        hint:"Clicked Send on /apps landing page but page stayed on /apps with draft intact (often CreateApplet 429 rate limit). Reuse the project's existing /apps/<id> app and click in-app '+' (action='new_session') instead of creating a new app.",
+        inserted,
+        submitted:!1,
+        draftStillPresent:!0,
+        instructionsInjected,
+        attachedCount,
+        geminiToolSelected,
+        geminiToolWarning,
+        thinkingLevelChanged,
+        thinkingLevelCurrent,
+        thinkingLevelWarning,
+        channelMode:pre.channelMode,
+        beforeTurnCount:pre.turnCount,
+        beforeResultCount:pre.toolResultCount,
+        beforeReplyLen:pre.lastReplyLen
+      };
     }
     return {
       ok:pl.autoSubmit===!1?inserted:submitted,
@@ -1461,6 +1509,66 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     if(sub==="dismiss_alert"){
       if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.dismissAlert==="function")window.__mcpWatchdog.dismissAlert();
       return {ok:!0,dismissed:!0};
+    }
+    if(sub==="new_chat"){
+      const isExtN=(el)=>!!(el&&el.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar, .function-block"));
+      const isComposerN=(el)=>!!(el&&el.closest(".input-container, .prompt-box-container, ms-applet-generator-form, footer"));
+      const NEW_CHAT_RE=/^(?:新对话|新建对话|开始新对话|开启新对话|New\\s*chat|Start\\s*(?:a\\s*)?new\\s*chat|New\\s*conversation)$/i;
+      const getBtnLabel=(b)=>String((b.getAttribute("aria-label")||"")+" "+(b.getAttribute("mattooltip")||"")+" "+(b.getAttribute("title")||"")).replace(/\\s+/g," ").trim();
+      const getBtnText=(b)=>String(b.textContent||"").replace(/\\s+/g," ").trim();
+      const scanScope=(sc)=>Array.from(sc.querySelectorAll("button")).filter(b=>isVis(b)&&!b.disabled&&b.getAttribute("aria-disabled")!=="true"&&!isExtN(b)&&!isComposerN(b));
+      const chatHost=document.querySelector("ms-code-assistant-chat")||document;
+      const cands=scanScope(chatHost);
+      let plusBtn=cands.find(b=>{
+        const lbl=getBtnLabel(b);
+        const txt=getBtnText(b);
+        return NEW_CHAT_RE.test(lbl)||NEW_CHAT_RE.test(txt)||/新对话|New\\s*chat/i.test(lbl);
+      })||null;
+      if(!plusBtn&&chatHost!==document){
+        plusBtn=scanScope(document).find(b=>{
+          const lbl=getBtnLabel(b);
+          return NEW_CHAT_RE.test(lbl)||/新对话|New\\s*chat/i.test(lbl);
+        })||null;
+      }
+      if(!plusBtn){
+        return {ok:!1,error:"in_app_new_chat_button_not_found",channelMode:getChannelMode(),url:location.href};
+      }
+      const btnLabel=getBtnLabel(plusBtn)||getBtnText(plusBtn)||"+";
+      plusBtn.click();
+      let clickedMenuItem=!1;
+      await new Promise(r=>setTimeout(r,300));
+      const menus=Array.from(document.querySelectorAll('.mat-mdc-menu-panel, .cdk-overlay-pane [role="menu"], [role="menu"]')).filter(el=>isVis(el)&&!isExtN(el));
+      for(const m of menus){
+        const items=Array.from(m.querySelectorAll('button, [role="menuitem"], a, li')).filter(el=>isVis(el)&&!el.disabled&&el.getAttribute("aria-disabled")!=="true"&&!isExtN(el));
+        const hit=items.find(el=>{
+          const t=String((el.getAttribute("aria-label")||"")+" "+(el.textContent||"")).replace(/\\s+/g," ").trim();
+          return NEW_CHAT_RE.test(t)||/新对话|新建对话|New\\s*chat/i.test(t);
+        });
+        if(hit){
+          hit.click();
+          clickedMenuItem=!0;
+          await new Promise(r=>setTimeout(r,300));
+          break;
+        }
+      }
+      let turnCountAfter=collectTurns(getChatRoot(),getChannelMode(),1).totalTurnNodes;
+      for(let i=0;i<8&&turnCountAfter>0;i++){
+        await new Promise(r=>setTimeout(r,250));
+        turnCountAfter=collectTurns(getChatRoot(),getChannelMode(),1).totalTurnNodes;
+      }
+      if(window.__mcpWatchdog){
+        try{if(typeof window.__mcpWatchdog.dismissAlert==="function")window.__mcpWatchdog.dismissAlert();}catch{}
+        try{if(typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("new-chat");}catch{}
+      }
+      return {
+        ok:!0,
+        mode:"in_app_new_chat",
+        label:btnLabel,
+        clickedMenuItem,
+        turnCountAfter,
+        channelMode:getChannelMode(),
+        url:location.href
+      };
     }
     if(sub==="start_research"){
       const btns=Array.from(document.querySelectorAll("button")).filter(b=>isVis(b)&&!b.disabled&&!b.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar"));
@@ -1812,9 +1920,9 @@ fs.writeFileSync(EXT_BUNDLE, code, 'utf8');
 execFileSync(process.execPath, ['--check', EXT_BUNDLE], { stdio: 'inherit' });
 console.log('Successfully patched v0.3.0 and syntax-checked:', EXT_BUNDLE);
 
-// Patch 7b: ATP Loopback SSE + Tab Sync Bridge in background.js (connects to local bridge 127.0.0.1:17755)
-const BG_BUNDLE = path.join(EXT_DIR, 'background.js');
-const BG_BACKUP = path.join(BACKUP_DIR, 'background.js.v0.3.0.bak');
+// Patch 7b: ATP Loopback SSE + Tab Sync Bridge in background.js (connects to webcodex-media-facade 127.0.0.1:17755)
+const BG_BUNDLE = 'D:\\Agent-Studio\\_tools\\mcp-superassistant-g\\background.js';
+const BG_BACKUP = 'D:\\Agent-Studio\\_tools\\webcodex-media-facade\\backups\\background.js.v0.3.0.bak';
 if (!fs.existsSync(BG_BACKUP) && fs.existsSync(BG_BUNDLE)) {
   fs.copyFileSync(BG_BUNDLE, BG_BACKUP);
 }
@@ -2045,7 +2153,7 @@ if (fs.existsSync(BG_BACKUP)) {
         return;
       }
 
-      if (action === "reload_worker" || action === "close_worker" || action === "focus_worker" || action === "new_session") {
+      if (action === "reload_worker" || action === "close_worker" || action === "focus_worker" || action === "new_session" || action === "new_app") {
         const tabId = Number(cmd.tabId);
         if (!Number.isFinite(tabId)) {
           await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
@@ -2058,6 +2166,35 @@ if (fs.existsSync(BG_BACKUP)) {
           return;
         }
         if (action === "new_session") {
+          const isBuildApp = tabInfo.site === "AIStudio" && /\\/(?:app\\/)?apps\\/[^/?#]+/i.test(String(tabInfo.url || ""));
+          if (isBuildApp && !payload.forceNewApp && !payload.url) {
+            const resp = await sendTabMsgTimeout(tabId, {
+              type: "supervisor:cmd",
+              expectResponse: true,
+              action: "intervene",
+              payload: { interveneAction: "new_chat" },
+            }, 14000);
+            if (resp && resp.ok) {
+              scheduleTabSync();
+              await postSupAck({
+                requestId: reqId,
+                ok: true,
+                tabId,
+                inPlaceReset: true,
+                ...resp,
+              });
+              return;
+            }
+            await postSupAck({
+              requestId: reqId,
+              ok: false,
+              tabId,
+              error: (resp && resp.error) || "in_app_new_chat_failed",
+              hint: "In-app '+' New chat failed; do NOT silently create a new applet. Inspect the tab or call action='new_app' ONLY when starting a brand-new project.",
+              detail: resp || null,
+            });
+            return;
+          }
           const nextUrl = String(payload.url || "").trim() || (
             tabInfo.site === "Gemini" ? "https://gemini.google.com/app" : "https://aistudio.google.com/apps"
           );
@@ -2072,6 +2209,29 @@ if (fs.existsSync(BG_BACKUP)) {
             requestId: reqId,
             ok: true,
             tabId,
+            url: (loaded && loaded.url) || nextUrl,
+            title: (loaded && loaded.title) || "",
+            status: (loaded && loaded.status) || "loading",
+            inPlaceReset: true,
+          });
+          return;
+        }
+        if (action === "new_app") {
+          const nextUrl = String(payload.url || "").trim() || (
+            tabInfo.site === "Gemini" ? "https://gemini.google.com/app" : "https://aistudio.google.com/apps"
+          );
+          if (!/^https:\\/\\/(?:gemini\\.google\\.com|aistudio\\.google\\.com)(?:\\/|$)/i.test(nextUrl)) {
+            await postSupAck({ requestId: reqId, ok: false, error: "disallowed_worker_url" });
+            return;
+          }
+          await chrome.tabs.update(tabId, { url: nextUrl });
+          const loaded = await waitTabComplete(tabId, 12000);
+          scheduleTabSync();
+          await postSupAck({
+            requestId: reqId,
+            ok: true,
+            tabId,
+            mode: "new_app_landing",
             url: (loaded && loaded.url) || nextUrl,
             title: (loaded && loaded.title) || "",
             status: (loaded && loaded.status) || "loading",

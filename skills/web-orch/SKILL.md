@@ -15,7 +15,7 @@ Invocable directly via `/web-orch`. Automatically chooses between **Old-Chat Han
 - **Mode B — New Chat → Start Orchestrating** (fresh conversation, OR user pasted a launch prompt / `HANDOFF.md` path):
   1. Ensure the conversation-scoped pure orchestrator lock (`orchestrator_guard.py`) is active.
   2. If a `HANDOFF.md` path is provided, follow `session-handoff` RESUME checklist (`git status`, branch/HEAD check, read gotchas) before dispatching.
-  3. Follow `web-worker-supervisor`: bind secondary-monitor tabs via `web_list_workers`, write project red lines into AI Studio Build via `web_build_instructions(action="set_project", ...)`, and execute with 0% local source coding.
+  3. Follow `web-worker-supervisor`: bind secondary-monitor tabs via `web_list_workers`, follow **1 Project = 1 AI Studio App** (when rotating context/OOM inside the same project, write/update `HANDOFF.md` first and use `web_intervene(action="new_session")` to click the in-app `+` New chat button instead of creating new apps), write project red lines into AI Studio Build via `web_build_instructions(action="set_project", ...)`, and execute with 0% local source coding.
 
 ## 2. The 5 Mandatory Elements of a Launch Prompt (Write These — Leave the Rest Flexible)
 

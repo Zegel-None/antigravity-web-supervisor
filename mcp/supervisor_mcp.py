@@ -2,7 +2,7 @@
 """Stateless stdio MCP Server for supervising Gemini Web & AI Studio Build workers.
 
 Talks to the existing local loopback bridge inside webcodex-media-facade (127.0.0.1:17755)
-and cross-references ~/mcp-superassistant/tool-telemetry.jsonl.
+and cross-references C:\\Users\\Zegel\\mcp-superassistant\\tool-telemetry.jsonl.
 Zero third-party dependencies; multi-session safe across Antigravity conversations.
 """
 
@@ -234,7 +234,8 @@ TOOLS: list[dict[str, Any]] = [
             "'rescue' (immediately execute stalled tool cards / submit stuck composer / batch-insert un-inserted results), "
             "'stop' (click native Stop generating button), "
             "'reload' (reload an unresponsive/frozen tab), "
-            "'new_session' (navigate THIS EXACT secondary-monitor tab in-place to a fresh /apps or /app session without opening extra tabs; confirm with user first before resetting active work), "
+            "'new_session' (RECOMMENDED for same-project context reset/OOM rotation: on an AI Studio Build project app /apps/<id>, clicks the in-app '+' New chat button to start a clean 0-context chat thread INSIDE the same project app without calling CreateApplet 429; on Gemini Web, navigates in-place to /app. ALWAYS write/update HANDOFF.md BEFORE calling!), "
+            "'new_app' (navigate AI Studio Build tab in-place to /apps to create ONE brand-new dedicated App; use ONLY when starting a brand-new project, NOT for context rotation inside an existing project), "
             "'start_research' (on Gemini Deep Research: click the '开始研究 / Start research' button after reviewing the proposed research plan), "
             "'dismiss_alert' (clear Plan B-4 idle banner), or "
             "'focus' (bring the Edge tab to foreground for human takeover)."
@@ -248,7 +249,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "start_research", "dismiss_alert", "focus"],
+                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "new_app", "start_research", "dismiss_alert", "focus"],
                     "description": "Intervention action to perform.",
                 },
                 "message": {
@@ -1116,6 +1117,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return _rpc("reload_extension", timeout_sec=10.0)
         if action == "new_session":
             return _rpc("new_session", tab_id=tab_id, payload={}, timeout_sec=20.0)
+        if action == "new_app":
+            return _rpc("new_app", tab_id=tab_id, payload={}, timeout_sec=20.0)
         if action == "focus":
             return _rpc("focus_worker", tab_id=tab_id, timeout_sec=10.0)
         if action == "nudge":

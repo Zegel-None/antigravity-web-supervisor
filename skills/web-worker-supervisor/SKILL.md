@@ -40,7 +40,12 @@ Best for: maximizing daily-reset Google AI Ultra Build quota across both heavy 0
      - `exitCode=3` (`heartbeat_still_working`, every 25m) → spot-check repo `git status` / real progress to confirm Build isn't looping conceptually, then re-arm `watch_worker.py` for another 25m.
    - **Short runs (<2 min)**: You may use `web_wait_until_settled(timeout_sec=120)` directly (uses `18s` settle grace so Plan B v3 never gets cut off). Reserve `schedule` only as a fallback if local Python watcher cannot be used.
 4. **Post-run centralized verification & Debug**: Once settled (`done_sentinel` or `healthy_idle`), inspect `lastAssistantReply`, `tool-telemetry.jsonl` summary, local `git diff`, and run local tests. If defects remain, bundle all findings into **one concentrated Debug prompt** and dispatch back.
-5. **OOM Prevention**: AI Studio Build's unvirtualized DOM bloats around 120–150+ turns. When `oomRisk` reaches `"high"` (`turnCount >= 85` or `domNodes >= 45000`), ask the Build worker to write a `HANDOFF.md` summary and confirm with the user before rotating in-place via `web_intervene(tab_id, action="new_session")` (new sessions continue consuming the same day's Build quota cleanly).
+5. **1 Project = 1 App + Mandatory Pre-Rotation Handoff + In-App `+` New Chat (OOM & Rate-Limit Prevention)**:
+   - **One dedicated AI Studio App per project**: Create (or reuse) **ONE** AI Studio Build App (`/apps/<uuid>`) for each project — use `web_intervene(tab_id, action="new_app")` ONLY once when starting a brand-new project (and never touch protected user apps). Do NOT repeatedly jump back to `/apps` to create throwaway apps (that triggers `CreateApplet 429` rate limits and pollutes `My apps`).
+   - **Before ANY context reset / OOM rotation (`turnCount >= 85` or `domNodes >= 45000`, or switching to a major new wave within the same project)**:
+     1. **FIRST write/update a validated `HANDOFF.md`** (or wave checkpoint) capturing current branch/HEAD, completed work, key gotchas, and next steps;
+     2. **THEN call `web_intervene(tab_id, action="new_session")`**: inside an existing `/apps/<uuid>` project app, `new_session` automatically clicks the in-app **`+` (`新对话` / `New chat`)** button to open a brand-new 0-context chat thread **inside the same project app** (zero DOM bloat, preserves `Max` mode, zero `CreateApplet` calls, global `Custom instructions` intact);
+     3. Dispatch the fresh thread pointing to that `HANDOFF.md` + next `PLAN_*.md`.
 
 ### B. Gemini Web (`gemini.google.com`) — Exclusive Features, Single Quick Checks & Quota Failover (`profile: "gemini_iterative"`)
 Best for: Gemini-exclusive native capabilities (`Deep Research`, `Canvas`, `Google Search`, `image`/`video`/`music`), single ultra-light low-latency checks, and taking over heavy work ONLY after AI Studio Build's daily quota is exhausted.
@@ -58,7 +63,7 @@ Best for: Gemini-exclusive native capabilities (`Deep Research`, `Canvas`, `Goog
 The user keeps **Antigravity on the primary monitor** and **Gemini Web + AI Studio Build side-by-side in dedicated Edge windows on the secondary monitor** so they can glance over and monitor progress at any time.
 - **Always reuse existing secondary-monitor tabs first**: Run `web_list_workers` and bind directly to the user's already-positioned Gemini and AI Studio Build tabs. **Do NOT call `web_open_worker` unnecessarily** (creating stray tabs in another window breaks the side-by-side layout).
 - **Never hijack focus**: Keep `background=true` on any tab creation and avoid calling `focus` unless the user explicitly asks to take over.
-- **When rotating a heavy AI Studio Build session (`oomRisk == "high"`) or starting a fresh project**: Confirm with the user first, then prefer **`web_intervene(tab_id, action="new_session")`** to navigate that exact secondary-monitor tab in-place to a clean `/apps` (or `/app`) session — keeping the 1-window-1-tab side-by-side layout intact with zero extra tabs.
+- **When rotating a heavy AI Studio Build session (`oomRisk == "high"`) within the same project**: Write/update `HANDOFF.md` FIRST, then call **`web_intervene(tab_id, action="new_session")`** to click the in-app **`+` (`新对话` / `New chat`)** button inside that exact secondary-monitor project app (0 context, 0 extra tabs, 0 `CreateApplet` calls). Only use **`web_intervene(tab_id, action="new_app")`** when starting a brand-new project that needs its own dedicated App.
 
 ## 3. Supervision & Intervention Guardrails (Semi-Auto Safety Mode)
 
