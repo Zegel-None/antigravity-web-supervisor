@@ -1,10 +1,10 @@
 # Handoff: Antigravity Web Supervisor
 
 ## Session Metadata
-- Created: 2026-12-15 18:55 (+08:00)
+- Created: 2026-12-15 20:05 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: **v1.2.0** production-hardened across 24h+ live autonomous soak test; all **16/16 Hook tests + 11/11 Watch Worker tests + 15/15 Extension VM tests** green; includes 0-Token watcher (`mcp/watch_worker.py`), Patch 9 MAIN-world exact AI Studio server RPC token tap (`uncached + cached`) + Gemini `countTokens`/`tiktoken` 200K context guard, 1-project-1-app in-app `+` `new_session` (`CreateApplet 429` immune), 16:00 daily quota reset failback, Deep Research immersive panel export, and `docs/DEEPSEEK_ADAPTER_GUIDE.md` for local DeepSeek / external MCP agent self-adaptation.
+- Status: **v1.2.1** production-hardened and live-verified; all **16/16 Hook tests + 11/11 Watch Worker tests + 16/16 Extension VM tests** green; includes v1.2.0 features (0-Token watcher, exact 200K context guard on both AI Studio Build & Gemini Web, 1-project-1-app in-app `+` `new_session`, 16:00 daily quota reset failback, `docs/DEEPSEEK_ADAPTER_GUIDE.md`) plus v1.2.1 live hotfix (Patch 6b-3 ignoring AI Studio Build in-app new-chat header `Cancel` button in `_d()`, fixing background `new_session` `"AI Studio"` space regex, and clearing stale `ve.chips` on `new_chat`).
 
 ## Current State Summary
 

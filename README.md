@@ -102,7 +102,7 @@ cd antigravity-web-supervisor
 1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
 2. 将 `web-worker-supervisor` 与 `web-orch`（`/web-orch` 斜杠命令）两个 Skill 安装到 `~/.gemini/config/skills/`；
 3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
-4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 15 项扩展 VM 单元测试；
+4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 16 项扩展 VM 单元测试；
 5. 输出带本机绝对路径的配置片段。
 
 完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
@@ -158,7 +158,7 @@ cd antigravity-web-supervisor
 ├── skills/                               # Antigravity Skills (web-orch / web-worker-supervisor)
 ├── config/                               # mcp_config / hooks / proxy 配置示例
 ├── scripts/                              # install.ps1 / check_toolchain_updates.ps1 / analyze_telemetry.py
-└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 15 项扩展 VM 测试
+└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 16 项扩展 VM 测试
 ```
 
 ---
