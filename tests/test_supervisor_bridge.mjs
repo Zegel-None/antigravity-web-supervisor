@@ -548,4 +548,101 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(mRes.items[1].dataBase64, 'iVBORw0KGgo=');
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (11/11)!');
+// ---------- Test 12: /apps landing readDraft reads contenteditable even with empty textarea earlier in DOM ----------
+{
+  const hiddenTa = new MockEl('textarea', {}, '');
+  hiddenTa.value = '';
+  const ce = new MockEl('div', { role: 'textbox', contenteditable: 'true' }, 'Reply with READY');
+  ce.innerText = 'Reply with READY';
+  const form = new MockEl('ms-applet-generator-form', {}, '', [ce]);
+  const root = new MockEl('div', { id: 'root' }, '', [hiddenTa, form]);
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://aistudio.google.com/apps?showPreview=true', pathname: '/apps' },
+    document: { title: 'Build | Google AI Studio', querySelector: (s) => root.querySelector(s), querySelectorAll: (s) => root.querySelectorAll(s), getElementsByTagName: () => new Array(100) },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    $e: () => false, pr: () => true, Ir: () => true,
+    xa: () => ce,
+    setTimeout,
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const snap = await sb.__testHandle('inspect', {});
+  assert.equal(snap.ok, true);
+  assert.equal(snap.channelMode, 'aistudio_build_landing');
+  assert.equal(snap.composerDraftLen, 'Reply with READY'.length);
+}
+
+// ---------- Test 13: /apps landing dispatch rejects when Send does not navigate or clear draft (CreateApplet 429) ----------
+{
+  const ce = new MockEl('div', { role: 'textbox', contenteditable: 'true' }, '');
+  ce.innerText = '';
+  const form = new MockEl('ms-applet-generator-form', {}, '', [ce]);
+  const root = new MockEl('div', { id: 'root' }, '', [form]);
+  let marked = false;
+  const mockAdapter = {
+    insertText: async (txt) => { ce.innerText = txt; return true; },
+    submitForm: async () => true, // simulates clicking Send while CreateApplet returns 429 silently
+  };
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://aistudio.google.com/apps?showPreview=true', pathname: '/apps' },
+    document: { title: 'Build | Google AI Studio', querySelector: (s) => root.querySelector(s), querySelectorAll: (s) => root.querySelectorAll(s), getElementsByTagName: () => new Array(100) },
+    window: {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      __mcpWatchdog: { markActivity: () => { marked = true; }, getStatus: () => ({ idleNotified: false, busy: false }) },
+    },
+    $e: () => false, pr: () => true, Ir: () => true,
+    xa: () => ce,
+    Rn: { getState: () => ({ getActiveAdapter: () => ({ instance: mockAdapter }) }) },
+    setTimeout: (fn) => { fn(); return 0; },
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const disp = await sb.__testHandle('dispatch', { prompt: 'Hello Build', injectInstructions: 'never', thinkingLevel: 'none', autoSubmit: true });
+  assert.equal(disp.ok, false);
+  assert.equal(disp.submitted, false);
+  assert.equal(disp.error, 'landing_submit_rejected_or_rate_limited');
+  assert.equal(disp.draftStillPresent, true);
+  assert.equal(marked, false);
+}
+
+// ---------- Test 14: intervene(new_chat) clicks in-app '+' (新对话) button inside existing /apps/<id> ----------
+{
+  const turn1 = new MockEl('div', { class: 'chat-turn-container user' }, 'Old turn');
+  const turn2 = new MockEl('div', { class: 'chat-turn-container model' }, 'Old reply');
+  const turnsWrap = new MockEl('div', { class: 'turns' }, '', [turn1, turn2]);
+  let plusClicked = false;
+  let dismissed = false;
+  const plusBtn = new MockEl('button', { 'aria-label': '新对话', class: 'mat-mdc-menu-trigger ms-button-icon' }, '+');
+  plusBtn.click = () => {
+    plusClicked = true;
+    turnsWrap.children = [];
+  };
+  const composerPlus = new MockEl('button', { 'aria-label': 'Add attachment' }, '+');
+  const composer = new MockEl('div', { class: 'input-container' }, '', [composerPlus]);
+  const chatHost = new MockEl('ms-code-assistant-chat', {}, '', [plusBtn, turnsWrap, composer]);
+  const root = new MockEl('div', { id: 'root' }, '', [chatHost]);
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://aistudio.google.com/apps/96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c?showPreview=true&showAssistant=true', pathname: '/apps/96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c' },
+    document: { title: 'RAG-OCR | Google AI Studio', querySelector: (s) => root.querySelector(s), querySelectorAll: (s) => root.querySelectorAll(s), getElementsByTagName: () => new Array(100) },
+    window: {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      __mcpWatchdog: { dismissAlert: () => { dismissed = true; }, markActivity: () => {} },
+    },
+    $e: () => false, pr: () => true, Ir: () => true,
+    setTimeout: (fn) => { fn(); return 0; },
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const res = await sb.__testHandle('intervene', { interveneAction: 'new_chat' });
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, 'in_app_new_chat');
+  assert.equal(res.label, '新对话');
+  assert.equal(res.turnCountAfter, 0);
+  assert.equal(plusClicked, true);
+  assert.equal(dismissed, true);
+}
+
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (14/14)!');
