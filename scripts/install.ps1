@@ -48,7 +48,7 @@ function Install-SkillFile([string]$skillName, [string]$destRoot) {
 if ($InstallSkills) {
   if ($Target -in @('antigravity', 'all')) {
     Write-Host "`n[2/4] Installing Antigravity Skills to $AntigravitySkillsRoot..." -ForegroundColor Yellow
-    foreach ($skillName in @('web-supervisor', 'web-worker-supervisor', 'web-orch')) {
+    foreach ($skillName in @('web-supervisor', 'web-orch')) {
       Install-SkillFile $skillName $AntigravitySkillsRoot
     }
   }

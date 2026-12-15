@@ -11,11 +11,11 @@ Invocable directly via `/web-orch`. Automatically chooses between **Old-Chat Han
 
 - **Mode A — Old Chat → Handoff & Prompt Generator** (the current conversation already has substantial planning/discussion, OR the user asks to hand off / generate a prompt for a new chat):
   1. Follow the `session-handoff` skill to write (or update) `<project-root>/HANDOFF.md` and validate it with `validate_handoff.py` (0 secrets, all required sections complete).
-  2. Emit a **compact launch prompt** (copy-pasteable into a fresh chat) containing **ONLY** the 5 mandatory elements below — do NOT bloat it with tool parameters or workflow minutiae already covered by `web-worker-supervisor`.
+  2. Emit a **compact launch prompt** (copy-pasteable into a fresh chat) containing **ONLY** the 5 mandatory elements below — do NOT bloat it with tool parameters or workflow minutiae already covered by `web-supervisor`.
 - **Mode B — New Chat → Start Orchestrating** (fresh conversation, OR user pasted a launch prompt / `HANDOFF.md` path):
   1. Ensure the conversation-scoped pure orchestrator lock (`orchestrator_guard.py`) is active.
   2. If a `HANDOFF.md` path is provided, follow `session-handoff` RESUME checklist (`git status`, branch/HEAD check, read gotchas) before dispatching.
-  3. Follow `web-worker-supervisor`: bind secondary-monitor tabs via `web_list_workers`, follow **1 Project = 1 AI Studio App** (when rotating context/OOM inside the same project, write/update `HANDOFF.md` first and use `web_intervene(action="new_session")` to click the in-app `+` New chat button instead of creating new apps), write project red lines into AI Studio Build via `web_build_instructions(action="set_project", ...)`, and execute with 0% local source coding.
+  3. Follow `web-supervisor` (`host` mode): switch mode via `web_intervene(action="set_mode", mode="host", ...)` so browser-side `web-supervisor.*` calls are hard-blocked, bind tabs via `web_list_workers`, follow **1 Project = 1 AI Studio App** (when rotating context/OOM inside the same project, write/update `HANDOFF.md` first and use `web_intervene(action="new_session")` to click the in-app `+` New chat button instead of creating new apps), write project red lines into AI Studio Build via `web_build_instructions(action="set_project", ...)`, and execute with 0% local source coding.
 
 ## 2. The 5 Mandatory Elements of a Launch Prompt (Write These — Leave the Rest Flexible)
 
@@ -27,7 +27,7 @@ Every generated new-chat launch prompt **MUST** include these 5 items (without t
 4. **Build-First Daily Quota, 16:00 Failback & Hard Stop**: AI Studio Build quota resets **daily at 16:00 local time (UTC+8 / 00:00 PT)** (use-it-or-lose-it) — always prioritize exhausting Build first (all heavy tasks + batched bundles of light tasks); use Gemini Web only for Gemini-exclusive tools (`Deep Research`/`Canvas`/Search/media), single quick low-latency checks, or failover after Build's daily quota runs out. After failing over to Gemini, once local time passes the next **16:00** reset boundary and the current Gemini milestone cleanly wraps up, **fail back to AI Studio Build** for subsequent heavy/batched work. If **both** pools exhaust → save `HANDOFF.md` / `ORCHESTRATOR_MISSION.md` and STOP (never fall back to local Antigravity coding).
 5. **Stop & Teardown Criteria**: Quantitative/clear completion condition + mandatory teardown (`web_build_instructions(action="clear_project")` + update `HANDOFF.md`).
 
-**Do NOT hardcode** low-level MCP tool arguments, 120s polling loops, Plan B rescue mechanics, `watch_worker.py` / `schedule` intervals, or secondary-monitor rules into the prompt — the model already has `web-worker-supervisor` and can adapt autonomously.
+**Do NOT hardcode** low-level MCP tool arguments, 120s polling loops, Plan B rescue mechanics, `watch_worker.py` / `schedule` intervals, or secondary-monitor rules into the prompt — the model already has `web-supervisor` and can adapt autonomously.
 
 ## 3. Minimal Launch Prompt Template
 
