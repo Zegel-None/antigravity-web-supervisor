@@ -15,7 +15,7 @@ Alternatively, register `mcp/supervisor_mcp.py` in the browser MCP SuperAssistan
   - **AI Studio Build**: MAIN-world read-only XHR tap (`content/token_tap_main.js`) captures exact Google server-side `uncached + cached` input tokens from `LoadCodeAssistantInteractionHistory` and auto-refreshes read-only after every `StreamRunAgentTask` turn (0 generation quota). `web_intervene(action="new_session")` clicks the in-app **`+` (New chat)** button inside the existing project app (avoiding `CreateApplet 429` while preserving `Max` mode); `action="new_app"` is reserved for starting a brand-new project.
   - **Gemini Web**: collects full `textContent` (including collapsed tool result panels) and counts exact tokens via free Google `countTokens` API (3,000 RPM when `GEMINI_API_KEY` is set) or local `tiktoken o200k_base` fallback. Reaching 200K triggers `context_limit_200k` / `done_context_200k_warning` for `HANDOFF.md` + `new_session` rotation.
 - **Host-Agnostic / DeepSeek Ready**: Any local MCP-capable agent (such as DeepSeek Harness / DSH, Claude Code, or Codex) can mount `mcp/supervisor_mcp.py` and run `mcp/watch_worker.py` directly against the shared `127.0.0.1:17755` bridge — see [docs/DEEPSEEK_ADAPTER_GUIDE.md](./docs/DEEPSEEK_ADAPTER_GUIDE.md).
-- **Direct Browser MCP Channel**: The browser MCP SuperAssistant proxy can aggregate `webcodex` and `web-supervisor` in one SSE endpoint. `scripts/enable_direct_mcp.py` merges the server entry safely (preserves other servers, backs up the config, supports `--check` / `--remove` / `--dry-run`), so Gemini Web and AI Studio Build can call `web-supervisor.web_*` tools directly. The host only supervises channel health and sends a one-time bootstrap; see [docs/DIRECT_MCP_CHANNEL.md](./docs/DIRECT_MCP_CHANNEL.md) (中文).
+- **Direct Browser MCP Channel**: The browser MCP SuperAssistant proxy can aggregate `webcodex` and `web-supervisor` in one SSE endpoint. `scripts/enable_direct_mcp.py` merges the server entry safely (preserves other servers, backs up the config, supports `--check` / `--remove` / `--dry-run`), so Gemini Web and AI Studio Build can call `web-supervisor.web_*` tools directly. The host only supervises channel health and sends a one-time bootstrap; both pages can switch their underlying model through `web_intervene(action="select_model", model="neon"|"carbon"|"hydrogen")`. See [docs/DIRECT_MCP_CHANNEL.md](./docs/DIRECT_MCP_CHANNEL.md) (中文).
 - **Native Browser Extension Bridge (`extension/patch_extension.mjs` + `bridge/server.py`)**: Idempotent patcher for upstream `MCP-SuperAssistant-G v0.3.0` adding:
   - **Plan B v3 Autonomous Watchdog**: auto-executes stuck tool cards, batch-inserts pending tool results, and maintains session continuity across `/apps -> /apps/<id>` redirects.
   - **AI Studio Build Global Custom Instructions API**: cleanly manages two-section instructions (`UNIVERSAL_ENGINEERING_RULES` + `ACTIVE_PROJECT`) with `local_webcodex` and `cloud_publish_app` presets.
@@ -62,6 +62,7 @@ Alternatively, register `mcp/supervisor_mcp.py` in the browser MCP SuperAssistan
 python tests/test_orchestrator_guard.py
 python tests/test_watch_worker.py
 python tests/test_direct_mcp.py
+python tests/test_model_selection.py
 node tests/test_supervisor_bridge.mjs --ext-dir "C:\Path\To\patched-mcp-superassistant-g"
 ```
 

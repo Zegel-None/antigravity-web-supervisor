@@ -99,7 +99,7 @@ Server web-supervisor has 9 tools
 | `web-supervisor.web_dispatch_task` | 向指定标签页发送任务或消息；支持附本地文件、切换档位和运行模式 |
 | `web-supervisor.web_supervise_worker` | 读取指定标签页的最新回复、诊断、工具结果和待处理状态 |
 | `web-supervisor.web_wait_until_settled` | 分片等待指定标签页停止，单次最多 140 秒 |
-| `web-supervisor.web_intervene` | 干预标签页；`nudge`、`rescue`、`stop`、`reload`、`new_session`、`new_app` 等 |
+| `web-supervisor.web_intervene` | 干预标签页；`nudge`、`rescue`、`stop`、`reload`、`new_session`、`new_app`、`select_model` 等 |
 | `web-supervisor.web_open_worker` | 打开受控的 Gemini 或 AI Studio 标签页 |
 | `web-supervisor.web_close_worker` | 关闭标签页 |
 | `web-supervisor.web_build_instructions` | 读写 AI Studio Build 的全局自定义指令 |
@@ -127,14 +127,15 @@ Server web-supervisor has 9 tools
 - 不要继续使用 `[[TO_BUILD]]`、`[[ASK_USER:...]]` 之类由宿主转发的标记。这些标记在直连模式下没有消费者；直接调用对方的 MCP 工具即可。
 - 宿主只做通道巡检和一次性引导，不替两个网页决定技术方案。技术判断、派活和验收由 Gemini 与 Build 直接完成。
 
-### Build 模型选择
+### Build 和 Gemini 模型选择
 
-AI Studio Build 的底层模型由 AI Studio Build 页面的 `设置` 对话框里的 `Select the model for chat` 下拉设置。`web_dispatch_task` 的 `profile` 与 `thinking_level` 不改变这个模型。派发前用 `web_list_workers` 返回的 `contextModel` 核对当前模型；模型和任务不匹配时，在 `设置 → Select the model for chat` 里实际选中目标模型。不要把新会话的模型自动当成 `Gemini 4 Neon`；本机当前这个 App 的设置显示为 `Gemini 4 Hydrogen`，切换后以 `contextModel` 为准。
+AI Studio Build 的底层模型由 AI Studio Build 页面的 `设置` 对话框里的 `Select the model for chat` 下拉设置；Gemini Web 的底层模型由页面上的打开模式选择器设置。`web_dispatch_task` 的 `profile` 与 `thinking_level` 不改变这个模型。派发前用 `web_list_workers` 返回的 `contextModel` 核对当前模型。不要把新会话的模型自动当成 `Gemini 4 Neon`；本机当前这个 App 的设置显示为 `Gemini 4 Hydrogen`，切换后以 `contextModel` 为准。
 
 - 日常默认使用 `Gemini 4 Neon`。
 - 只用 `Gemini 4 Hydrogen` 执行重复、机械、判断量很小的任务。
 - 复杂代码、非常复杂的逻辑和长程推理使用 `Gemini 4 Carbon`。
-- 当前扩展的工具没有切换 Build 底层模型的参数，切换发生在 AI Studio 的模型选择器里。旧会话已经超过 200K 时，不要继续向旧会话加工作；轮换到新会话后先确认 `contextModel` 符合任务要求。
+- 页面和宿主都可以调用 `web_intervene(tab_id=<目标>, action="select_model", model="neon"|"carbon"|"hydrogen")`。对 AI Studio Build，它打开 `设置 → Select the model for chat` 并选中对应项；对 Gemini Web，它打开模式选择器并选中 `4 Neon`、`4 Hydrogen` 或 `4 Carbon`。返回结果里的 `before` 和 `after` 用于确认切换结果，之后仍用 `web_list_workers` 的 `contextModel` 复核。
+- 旧会话已经超过 200K 时，不要继续向旧会话加工作；轮换到新会话后先确认模型符合任务要求。
 
 ## 宿主的职责
 
@@ -145,7 +146,8 @@ AI Studio Build 的底层模型由 AI Studio Build 页面的 `设置` 对话框�
 3. 用宿主自己的 `web_list_workers` 检查两个标签页的 `mcpConnected` 和状态。
 4. 需要确认浏览器真的看到了 `web-supervisor` 工具时，让一个网页调用 `web-supervisor.web_list_workers`，观察调用的返回或代理日志。宿主自己的工具调用成功不能证明浏览器侧可用。
 5. 重启代理或首次启用后，给已有对话强制注入一次当前 MCP 工具说明。扩展只在 `turnCount === 0` 时自动注入；旧对话不会自动学习新工具。使用宿主的 `web_dispatch_task`，传 `inject_instructions="always"` 和 `wait_mode="async"`。新建的 Build 会话使用 `inject_instructions="auto"` 即可。
-6. 之后停止转发消息。宿主只在通道断开、代理需要重启、页面需要机械干预时行动。真正的技术协调由两个网页直连完成。
+6. 需要切换模型时调用宿主的 `web_intervene(tab_id=..., action="select_model", model="neon"|"carbon"|"hydrogen")`，核对返回的 `before`/`after`，再用 `web_list_workers` 的 `contextModel` 复核。
+7. 之后停止转发消息。宿主只在通道断开、代理需要重启、页面需要机械干预时行动。真正的技术协调由两个网页直连完成。
 
 下面的引导词可以在首次启用或换新会话时发给 Gemini，再让它直接告诉 Build：
 
@@ -161,7 +163,9 @@ web-supervisor.web_intervene。
 
 不要再使用 [[TO_BUILD]] 或其他宿主转发标记。规则：一个项目只用一个 AI Studio App，
 严禁 web_intervene(action="new_app")；只在已绑定的两个标签页之间通信；上下文达到 200K 时，
-先写 HANDOFF，再在同一个 App 内用 new_session 换新会话。
+先写 HANDOFF，再在同一个 App 内用 new_session 换新会话。切换模型时调用
+web_intervene(action="select_model", model="neon"|"carbon"|"hydrogen")；日常默认 Neon，
+机械重复用 Hydrogen，复杂代码或长程推理用 Carbon。
 ```
 
 宿主发送过一次工具说明后，不要为了“提醒规则”反复转发。规则已经进入网页对话上下文；再次长提示会增加 200K 上下文压力。

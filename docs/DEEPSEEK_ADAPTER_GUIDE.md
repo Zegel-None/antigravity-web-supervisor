@@ -70,7 +70,7 @@
 | `web_dispatch_task` | `tab_id`, `prompt`, `profile` (`aistudio_autonomous` / `gemini_iterative`), `wait_mode` (`async` / `sync`), `thinking_level` (`auto`/`max`/`default`/`plan`/`deep_think`/`pro`/`flash`/`neon`), `gemini_tool` (`none`/`deep_research`/`canvas`/`search`/`image`/`video`/`music`), `file_paths`, `image_paths` | 注入并提交任务；默认保护未发送草稿；在 AI Studio `/apps` 落地页自动校验 2.5s 跳转，若遇 `CreateApplet 429` 返回 `ok: false, error: "landing_submit_rejected_or_rate_limited"` |
 | `web_supervise_worker` | `tab_id`, `recent_turns`, `telemetry_minutes` | 获取最新回复、`sentinel`（`DONE`/`BLOCKED`）、精确 `contextTokens`（AI Studio 服务端 `uncached + cached`；Gemini `countTokens`/`tiktoken`）、`contextHighRisk`、`quotaExhausted`、`envVarRequired`、`hasImmersivePanel` |
 | `web_wait_until_settled` | `tab_id`, `timeout_sec` (≤140), `settle_grace_sec` | 适合 `<2` 分钟短任务等待；遇到异常/完成立即提前返回 |
-| `web_intervene` | `tab_id`, `action` (`nudge`/`rescue`/`stop`/`reload`/`new_session`/`new_app`/`start_research`/`dismiss_alert`/`focus`), `message` | **重要**：在 AI Studio 项目应用 (`/apps/<id>`) 内调用 `new_session` 会点击应用内右上角 **`+`（新对话）** 原地开 0 上下文空线程（保留 Max、不调 `CreateApplet`）；仅启动全新项目时才用 `new_app` |
+| `web_intervene` | `tab_id`, `action` (`nudge`/`rescue`/`stop`/`reload`/`new_session`/`new_app`/`start_research`/`select_model`/`dismiss_alert`/`focus`), `message`, `model` | **重要**：在 AI Studio 项目应用 (`/apps/<id>`) 内调用 `new_session` 会点击应用内右上角 **`+`（新对话）** 原地开 0 上下文空线程（保留 Max、不调 `CreateApplet`）；仅启动全新项目时才用 `new_app`。`select_model` 用 `model` 选 `neon`/`carbon`/`hydrogen`：Build 走 `设置 → Select the model for chat`，Gemini 走模式选择器 |
 | `web_build_instructions` | `tab_id`, `action` (`get`/`set_project`/`clear_project`/`set_raw`/`reset`), `project_name`, `project_instructions`, `mode_preset` (`local_webcodex`/`cloud_publish_app`) | 读写 AI Studio Build **全局** Custom Instructions（必须在进入 `/apps/<id>` 后调用；切换或结束项目必须 `clear_project`） |
 | `web_download_media` | `tab_id`, `save_dir`, `include_canvas`, `max_items`, `filename_prefix` | 导出 Gemini / AI Studio 生成的图片、视频、音频、Canvas 或 Deep Research 沉浸式长报告（`immersive_report.md`） |
 | `web_open_worker` | `channel` (`aistudio_build`/`gemini`), `url`, `background` | 后台打开新工位标签页（已有副屏工位时优先复用，勿乱开新标签） |
@@ -167,7 +167,7 @@ Antigravity 通过 `hooks/orchestrator_guard.py` 防止长对话压缩后主模�
 DeepSeek 完成自我适配后，必须逐项跑通以下 6 步（全部真实执行并核验输出）：
 
 1. **桥接健康探测**：请求 `GET http://127.0.0.1:17755/supervisor/health` 返回 `200 OK` 且 `ok: true`，确认共享令牌文件 `~/mcp-superassistant/supervisor-bridge.token` 存在可读。
-2. **MCP 工具发现**：宿主成功加载 `web-supervisor` MCP，工具清单包含全部 9 个 `web_*` 工具且 `web_intervene.action` 包含 `new_session` 与 `new_app`。
+2. **MCP 工具发现**：宿主成功加载 `web-supervisor` MCP，工具清单包含全部 9 个 `web_*` 工具且 `web_intervene.action` 包含 `new_session`、`new_app` 与 `select_model`。
 3. **只读工位枚举**：调用 `web_list_workers`，确认能看到在线的 AI Studio Build / Gemini 标签页且无报错（确认识别并避开人类受保护标签页）。
 4. **200K 精确 Token 通道验证**：对一个工作标签页调用 `web_supervise_worker`，确认返回 `contextTokens`（AI Studio 侧 `contextTokenSource == "aistudio_server_rpc"`；Gemini 侧 `gemini_count_tokens_api` 或 `local_tiktoken_o200k`）与 `contextLimitTokens == 200000`。
 5. **0-Token 哨兵单次探针**：终端运行 `python <PATH_TO_REPO>/mcp/watch_worker.py --tab-id <TAB_ID> --once`，确认正常输出单条紧凑 JSON 且无 Python 异常。

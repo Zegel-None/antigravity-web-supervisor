@@ -237,6 +237,7 @@ TOOLS: list[dict[str, Any]] = [
             "'new_session' (RECOMMENDED for same-project context reset/OOM rotation: on an AI Studio Build project app /apps/<id>, clicks the in-app '+' New chat button to start a clean 0-context chat thread INSIDE the same project app without calling CreateApplet 429; on Gemini Web, navigates in-place to /app. ALWAYS write/update HANDOFF.md BEFORE calling!), "
             "'new_app' (navigate AI Studio Build tab in-place to /apps to create ONE brand-new dedicated App; use ONLY when starting a brand-new project, NOT for context rotation inside an existing project), "
             "'start_research' (on Gemini Deep Research: click the '开始研究 / Start research' button after reviewing the proposed research plan), "
+            "'select_model' (choose Gemini 4 Neon/Carbon/Hydrogen for an AI Studio Build tab through the Build settings dialog or the Gemini mode menu), "
             "'dismiss_alert' (clear Plan B-4 idle banner), or "
             "'focus' (bring the Edge tab to foreground for human takeover)."
         ),
@@ -249,8 +250,13 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "new_app", "start_research", "dismiss_alert", "focus"],
+                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "new_app", "start_research", "select_model", "dismiss_alert", "focus"],
                     "description": "Intervention action to perform.",
+                },
+                "model": {
+                    "type": "string",
+                    "enum": ["neon", "carbon", "hydrogen"],
+                    "description": "Required when action='select_model': underlying Gemini model to select. Use neon for normal work, hydrogen only for repetitive mechanical work, and carbon for complex code, complex logic, or long-horizon reasoning.",
                 },
                 "message": {
                     "type": "string",
@@ -1268,6 +1274,16 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return _rpc("new_app", tab_id=tab_id, payload={}, timeout_sec=20.0)
         if action == "focus":
             return _rpc("focus_worker", tab_id=tab_id, timeout_sec=10.0)
+        if action == "select_model":
+            model = str(args.get("model") or "").strip().lower()
+            if model not in ("neon", "carbon", "hydrogen"):
+                return {"ok": False, "error": "invalid_model", "allowed": ["neon", "carbon", "hydrogen"]}
+            return _rpc(
+                "intervene",
+                tab_id=tab_id,
+                payload={"interveneAction": "select_model", "model": model},
+                timeout_sec=45.0,
+            )
         if action == "nudge":
             msg = str(args.get("message") or "").strip()
             if not msg:

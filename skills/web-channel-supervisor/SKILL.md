@@ -1,6 +1,6 @@
 ---
 name: web-channel-supervisor
-description: Supervise the direct browser MCP channel that lets Gemini Web and Google AI Studio Build call each other's web-supervisor tools through the MCP SuperAssistant proxy. Use when enabling, checking, or troubleshooting the direct channel, bootstrapping the direct rules into existing web chats, or verifying a two-way direct handshake. Do not use it to decide technical work for the two web tabs or to relay their messages.
+description: Supervise the direct browser MCP channel that lets Gemini Web and Google AI Studio Build call each other's web-supervisor tools through the MCP SuperAssistant proxy. Use when enabling, checking, or troubleshooting the direct channel, bootstrapping the direct rules into existing web chats, verifying a two-way direct handshake, or switching either page's model. Do not use it to decide technical work for the two web tabs or to relay their messages.
 ---
 
 # Web Channel Supervisor
@@ -14,15 +14,15 @@ You are the host-side channel supervisor. Keep the browser pages connected to `m
 - The two pages send messages to each other with `web-supervisor.web_dispatch_task(..., wait_mode="async")`. They end their turn after dispatching; they do not wait synchronously for each other.
 - Do not use `[[TO_BUILD]]`, `[[ASK_USER:...]]`, or any other host-relayed marker. Those markers have no consumer in direct mode.
 
-## Build model policy
+## Build and Gemini model policy
 
-The AI Studio Build model is chosen in the page's `设置` dialog under `Select the model for chat`. The `profile` and `thinking_level` arguments of `web_dispatch_task` do not change the underlying model. Check `contextModel` in `web_list_workers` before dispatching work, and select the target model in `设置 → Select the model for chat` when it does not match the task. Do not assume a new chat uses Gemini 4 Neon; this app's setting currently shows Gemini 4 Hydrogen. Verify `contextModel` after any rotation.
+The AI Studio Build model is chosen in the page's `设置` dialog under `Select the model for chat`, and the Gemini Web model is chosen from its mode selector. The `profile` and `thinking_level` arguments of `web_dispatch_task` do not change the underlying model. Check `contextModel` in `web_list_workers` before dispatching work. Do not assume a new chat uses Gemini 4 Neon; this app's setting currently shows Gemini 4 Hydrogen. Verify `contextModel` after any rotation.
 
 - Use Gemini 4 Neon for daily work.
 - Use Gemini 4 Hydrogen only for repetitive, mechanical, low-judgment tasks.
 - Use Gemini 4 Carbon for complex code, very complex logic, and long-horizon reasoning.
 
-The current extension exposes no tool parameter for switching the Build model itself. Do not send high-judgment work to a Hydrogen chat; stop and have the model switched, or start a fresh chat and verify `contextModel`.
+Switch the model through `web-supervisor.web_intervene(tab_id=<target>, action="select_model", model="neon"|"carbon"|"hydrogen")`. On AI Studio Build this opens `设置 → Select the model for chat`; on Gemini Web it opens the mode selector and selects `4 Neon`, `4 Hydrogen`, or `4 Carbon`. Confirm the returned `before`/`after` values, then check `contextModel` with `web_list_workers`. Do not send high-judgment work to a Hydrogen chat; switch it first or stop.
 
 ## Channel health checks
 
@@ -64,6 +64,7 @@ The bootstrap prompt must state these rules:
 - Only operate the two bound tabs. Do not open unrelated tabs or touch protected tabs.
 - Stop using `[[TO_BUILD]]` and other host-relayed markers.
 - Build model routing: Neon for daily work, Hydrogen only for repetitive mechanical work, Carbon for complex code, complex logic, or long-horizon reasoning. Check `contextModel` before dispatching and confirm the model after rotating to a new chat.
+- Change the model with `web-supervisor.web_intervene(action="select_model", model=...)` on the target tab, then verify the returned before/after labels.
 
 The complete bootstrap wording is in `docs/DIRECT_MCP_CHANNEL.md` under "宿主的职责".
 

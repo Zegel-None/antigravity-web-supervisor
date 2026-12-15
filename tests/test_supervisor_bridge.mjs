@@ -174,6 +174,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
       querySelector: (sel) => root.querySelector(sel),
       querySelectorAll: (sel) => root.querySelectorAll(sel),
       getElementsByTagName: () => root.querySelectorAll('*').length ? new Array(120) : new Array(120),
+      dispatchEvent: () => {},
     },
     window: {
       getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
@@ -202,10 +203,11 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
     File: class MockFile { constructor(parts, name, opts) { this.name = name; this.type = opts?.type; } },
     HTMLTextAreaElement: { prototype: {} },
     Event: class MockEvent { constructor(t) { this.type = t; } },
+    KeyboardEvent: class MockKeyboardEvent { constructor(type, opts) { this.type = type; this.key = opts && opts.key; } },
   };
   vm.createContext(sandbox);
   vm.runInContext(fnSource, sandbox);
-  return { handle: sandbox.__testHandle, calls };
+  return { handle: sandbox.__testHandle, calls, root };
 }
 
 // Test A: AI Studio Build inspect + sentinel parsing
@@ -753,4 +755,52 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.ok(bg.includes('/^AI\\s*Studio$/i.test(String(tabInfo.site'), 'background.js must match "AI Studio" with space');
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (16/16)!');
+// ---------- Test 17: intervene(select_model) switches AI Studio Build via the Settings dialog ----------
+{
+  const { handle, root } = makeSandbox({ siteMode: 'aistudio_build' });
+  let selectedModelText = 'Gemini 4 Hydrogen';
+  const settingsBtn = new MockEl('button', { 'aria-label': '设置' }, '');
+  const panel = new MockEl('div', { role: 'dialog' });
+  const select = new MockEl('mat-select', { id: 'mat-select-1', 'aria-label': 'Select the model for chat' });
+  const valueText = new MockEl('span', { class: 'mat-mdc-select-value-text' }, 'Gemini 4 Hydrogen');
+  Object.defineProperty(valueText, 'textContent', { get: () => selectedModelText, configurable: true });
+  const trigger = new MockEl('div', { class: 'mat-mdc-select-trigger' }, '');
+  select.appendChild(trigger);
+  select.appendChild(valueText);
+  panel.appendChild(select);
+  const neonOpt = new MockEl('mat-option', { role: 'option' }, 'Gemini 4 Neon (default)');
+  neonOpt.click = () => { neonOpt.clicked++; selectedModelText = 'Gemini 4 Neon (default)'; };
+  root.appendChild(settingsBtn);
+  settingsBtn.click = () => { settingsBtn.clicked++; root.appendChild(panel); root.appendChild(neonOpt); };
+  const res = await handle('intervene', { interveneAction: 'select_model', model: 'neon' });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.model, 'neon');
+  assert.match(res.before, /Gemini 4 Hydrogen/);
+  assert.match(res.after, /Gemini 4 Neon/);
+  assert.equal(neonOpt.clicked, 1);
+  assert.equal(settingsBtn.clicked, 1);
+  assert.equal(res.settingsClosed, true);
+}
+
+// ---------- Test 18: intervene(select_model) switches Gemini Web via the mode selector ----------
+{
+  const { handle, root } = makeSandbox({ siteMode: 'gemini' });
+  const modeBtn = new MockEl('button', { 'aria-label': '打开模式选择器，当前模式为“Gemini Neon”' }, '');
+  const menu = new MockEl('div', { role: 'menu' });
+  const carbonOpt = new MockEl('div', { role: 'radio', 'aria-label': '代码和复杂工作 4 Carbon' }, '');
+  const neonOpt = new MockEl('div', { role: 'radio', 'aria-label': '已选中 更深入的分析 4 Neon' }, '');
+  menu.appendChild(carbonOpt);
+  menu.appendChild(neonOpt);
+  root.appendChild(modeBtn);
+  modeBtn.click = () => { modeBtn.clicked++; root.appendChild(menu); };
+  carbonOpt.click = () => { carbonOpt.clicked++; modeBtn.setAttribute('aria-label', '打开模式选择器，当前模式为“Gemini Carbon”'); };
+  const res = await handle('intervene', { interveneAction: 'select_model', model: 'carbon' });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.model, 'carbon');
+  assert.match(res.before, /Gemini Neon/);
+  assert.match(res.after, /Gemini Carbon/);
+  assert.equal(carbonOpt.clicked, 1);
+  assert.equal(modeBtn.clicked, 1);
+}
+
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (18/18)!');

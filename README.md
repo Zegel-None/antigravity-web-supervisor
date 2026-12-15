@@ -43,7 +43,7 @@ flowchart LR
 | `web_dispatch_task` | 向指定标签页派发任务；支持附带本地文件/图片（`.md`/`.pdf`/`.png` 等最多 6 个）；支持 Gemini 切换原生工具（`deep_research` / `canvas` / `search` / `image` / `video` / `music`）以及双边思考/模型档位切换（`thinking_level`：`default` / `max` / `deep_think` / `pro` / `flash` / `neon`）；默认保护人类未发送草稿 |
 | `web_supervise_worker` | 无干扰读取标签页最新回复、完成信号（`[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]`）、精确 `contextTokens`（200K 上下文换窗预警）、限额卡片（`quota_exhausted`）、卡死/密钥弹窗（`env_var_required`）、Deep Research 沉浸式长报告与近期报错 |
 | `web_wait_until_settled` | 分片等待网页端完成（单次上限 140s，避免触发 Antigravity 180s MCP 超时），遇到卡死/额度耗尽/断连/需要填环境变量密钥立即提前返回；长任务推荐直接改用后台 0-Token 哨兵 `mcp/watch_worker.py` |
-| `web_intervene` | 干预操作：`nudge`（追问纠偏）、`rescue`（立即执行卡住的工具卡/提交结果）、`stop`（自动确认取消弹窗）、`reload`、`new_session`（AI Studio Build 内自动点击右上角 **`+` 新对话** 保持一项目一 App 避免 `CreateApplet 429`；Gemini 内原地开新会话）、`new_app`（仅启动全新项目时回 `/apps` 建新 App）、`start_research`（Deep Research 确认开始）、`dismiss_alert`、`focus` |
+| `web_intervene` | 干预操作：`nudge`（追问纠偏）、`rescue`（立即执行卡住的工具卡/提交结果）、`stop`（自动确认取消弹窗）、`reload`、`new_session`（AI Studio Build 内自动点击右上角 **`+` 新对话** 保持一项目一 App 避免 `CreateApplet 429`；Gemini 内原地开新会话）、`new_app`（仅启动全新项目时回 `/apps` 建新 App）、`start_research`（Deep Research 确认开始）、`select_model`（用 `model` 在 Build 设置或 Gemini 模式菜单里切 Neon/Carbon/Hydrogen）、`dismiss_alert`、`focus` |
 | `web_build_instructions` | 读写 AI Studio Build 的**全局 Custom instructions**，内置双段模板（通用工程底线 + 当前项目槽位），支持 `local_webcodex` 与 `cloud_publish_app` 两套预设，切换/结束项目一键清空防串味 |
 | `web_download_media` | 将 Gemini / AI Studio 最新一轮生成的图片、视频、音频或已打开的 Canvas 代码/文档直接提取并保存到指定本地目录 |
 | `web_open_worker` / `web_close_worker` | 按站点同窗口打开或关闭受控标签页（仅允许 `aistudio.google.com` / `gemini.google.com`） |
@@ -110,7 +110,7 @@ cd antigravity-web-supervisor
 1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
 2. 将 `web-worker-supervisor`、`web-orch`（`/web-orch` 斜杠命令）与 `web-channel-supervisor` 三个 Skill 安装到 `~/.gemini/config/skills/`；
 3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
-4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 16 项扩展 VM 单元测试 + 直连配置工具测试；
+4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 18 项扩展 VM 单元测试 + 直连配置工具测试 + 模型选择测试；
 5. 输出带本机绝对路径的配置片段。
 
 完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
@@ -175,7 +175,7 @@ python scripts/enable_direct_mcp.py --config "$env:LOCALAPPDATA\mcp-superassista
 ├── skills/                               # Antigravity Skills (web-orch / web-worker-supervisor / web-channel-supervisor)
 ├── config/                               # mcp_config / hooks / proxy 配置示例
 ├── scripts/                              # install.ps1 / enable_direct_mcp.py / check_toolchain_updates.ps1 / analyze_telemetry.py
-└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 16 项扩展 VM 测试 + 直连配置测试
+└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 18 项扩展 VM 测试 + 直连配置测试 + 模型选择测试
 ```
 
 ---

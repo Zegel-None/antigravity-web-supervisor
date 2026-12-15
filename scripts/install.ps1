@@ -57,6 +57,7 @@ if ($RunTests) {
   python (Join-Path $RepoRoot 'tests\test_orchestrator_guard.py')
   python (Join-Path $RepoRoot 'tests\test_watch_worker.py')
   python (Join-Path $RepoRoot 'tests\test_direct_mcp.py')
+  python (Join-Path $RepoRoot 'tests\test_model_selection.py')
   if (-not [string]::IsNullOrWhiteSpace($ExtensionDir)) {
     node (Join-Path $RepoRoot 'tests\test_supervisor_bridge.mjs') --ext-dir $ExtensionDir
   } else {

@@ -1555,6 +1555,138 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
   if(action==="intervene"){
     const sub=String(pl.interveneAction||pl.action||"").toLowerCase();
     const adapter=await getAdapter();
+    if(sub==="select_model"){
+      const wanted=String(pl.model||"").toLowerCase();
+      if(wanted!=="neon"&&wanted!=="carbon"&&wanted!=="hydrogen"){
+        return {ok:!1,error:"invalid_model",model:wanted};
+      }
+      const site=getChannelMode();
+      const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
+      const norm=(s)=>String(s||"").replace(/\\s+/g," ").trim();
+      const waitFor=async(fn,ms,step)=>{
+        const end=Date.now()+ms;
+        let v=null;
+        while(Date.now()<end){
+          try{v=fn();}catch{}
+          if(v)return v;
+          await sleep(step||120);
+        }
+        try{v=fn();}catch{}
+        return v||null;
+      };
+      const isExtUi=(el)=>!!(el&&el.closest&&el.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar"));
+      const isActionable=(el)=>!!(el&&isVis(el)&&!el.disabled&&!isExtUi(el));
+      const labelOf=(el)=>{
+        if(!el)return "";
+        let t=String((el.getAttribute&&el.getAttribute("aria-label"))||"");
+        try{
+          const ids=String((el.getAttribute&&el.getAttribute("aria-labelledby"))||"");
+          if(ids&&typeof document.getElementById==="function"){
+            t+=" "+ids.split(/\\s+/).map(id=>{const n=document.getElementById(id);return n&&n.textContent?n.textContent:"";}).join(" ");
+          }
+        }catch{}
+        t+=" "+String(el.textContent||"");
+        return norm(t);
+      };
+      const isModelText=(text)=>{
+        const s=String(text||"").toLowerCase();
+        if(!s.includes(wanted))return false;
+        return s.includes("gemini")||s.includes(" 4 ")||s.includes("4 "+wanted)||s.includes("4"+wanted);
+      };
+      const clickEl=(el)=>{try{el.click();return true;}catch{return false;}};
+      if(site==="gemini"){
+        const modeBtn=()=>Array.from(document.querySelectorAll("button, [role=button]")).filter(isActionable).find(b=>{
+          const s=labelOf(b).toLowerCase();
+          return s.includes("打开模式选择器")||s.includes("模式选择器")||s.includes("model selector")||s.includes("mode picker")||s.includes("select model");
+        })||null;
+        const menuRoot=()=>Array.from(document.querySelectorAll('[role="menu"], .gem-menu, .mat-mdc-menu-panel, .cdk-overlay-pane')).filter(isVis).find(m=>{
+          if(isExtUi(m))return false;
+          return !!m.querySelector('[role="radio"], [role="menuitemradio"], [role="option"]');
+        })||null;
+        const optionIn=(root)=>root?Array.from(root.querySelectorAll('[role="radio"], [role="menuitemradio"], [role="option"], .gem-menu-item, button, [role="menuitem"]')).filter(isVis).find(e=>isModelText(labelOf(e)))||null:null;
+        const btn=modeBtn();
+        if(!btn)return {ok:!1,error:"mode_selector_not_found",channelMode:"gemini"};
+        const before=labelOf(btn);
+        let root=menuRoot();
+        if(!root){
+          clickEl(btn);
+          root=await waitFor(()=>menuRoot(),6000,120);
+        }
+        const opt=optionIn(root||document);
+        if(!opt)return {ok:!1,error:"model_option_not_found",model:wanted,before,channelMode:"gemini"};
+        clickEl(opt);
+        await sleep(350);
+        const afterBtn=await waitFor(()=>{const b=modeBtn();return b&&isModelText(labelOf(b))?b:null;},2500,150)||modeBtn();
+        const after=labelOf(afterBtn);
+        if(menuRoot()){
+          try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));}catch{}
+          await sleep(120);
+        }
+        return {ok:isModelText(after),model:wanted,before,after,channelMode:"gemini"};
+      }
+      if(site==="aistudio_build_app"||site==="aistudio_build_landing"){
+        const panel=()=>Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane, [id^="mat-mdc-dialog"], aside')).filter(isVis).find(d=>{
+          if(!!d.querySelector("#mat-select-1"))return true;
+          const s=String(d.textContent||"").toLowerCase();
+          return s.includes("select")&&s.includes("model")&&s.includes("chat");
+        })||null;
+        const selectIn=(p)=>{
+          if(p){
+            const byId=p.querySelector("#mat-select-1");
+            if(byId&&isVis(byId))return byId;
+            const sels=Array.from(p.querySelectorAll('mat-select, [role="combobox"]')).filter(isVis);
+            const hit=sels.find(x=>{const s=labelOf(x).toLowerCase();return s.includes("select")&&s.includes("model")&&s.includes("chat");});
+            if(hit)return hit;
+          }
+          const byId=document.querySelector("#mat-select-1");
+          if(byId&&isVis(byId))return byId;
+          return Array.from(document.querySelectorAll('mat-select, [role="combobox"]')).filter(isVis).find(x=>{const s=labelOf(x).toLowerCase();return s.includes("select")&&s.includes("model")&&s.includes("chat");})||null;
+        };
+        const findSettingsBtn=()=>Array.from(document.querySelectorAll("button, [role=button]")).filter(isActionable).find(b=>{
+          const s=labelOf(b).toLowerCase();
+          return s==="设置"||s==="settings"||s.indexOf("设置 ")==0||s.indexOf("settings ")==0;
+        })||null;
+        const readSelect=(el)=>{
+          if(!el)return "";
+          const v=el.querySelector(".mat-mdc-select-value-text, .mat-mdc-select-value");
+          return norm((v&&v.textContent)||el.textContent||"");
+        };
+        let p=panel();
+        let sel=selectIn(p);
+        if(!sel){
+          const sb=findSettingsBtn();
+          if(!sb)return {ok:!1,error:"build_settings_button_not_found",channelMode:site};
+          clickEl(sb);
+          sel=await waitFor(()=>{const pp=panel();return selectIn(pp);},8000,120);
+        }
+        if(!sel)return {ok:!1,error:"build_model_selector_not_found",channelMode:site};
+        const before=readSelect(sel);
+        const trigger=sel.querySelector(".mat-mdc-select-trigger")||sel;
+        clickEl(trigger);
+        let opt=await waitFor(()=>Array.from(document.querySelectorAll('mat-option, .mat-mdc-option, [role="option"]')).filter(isVis).find(o=>isModelText(labelOf(o)))||null,2500,100);
+        if(!opt){
+          clickEl(sel);
+          opt=await waitFor(()=>Array.from(document.querySelectorAll('mat-option, .mat-mdc-option, [role="option"]')).filter(isVis).find(o=>isModelText(labelOf(o)))||null,4000,120);
+        }
+        if(!opt)return {ok:!1,error:"model_option_not_found",model:wanted,before,channelMode:site};
+        clickEl(opt);
+        await sleep(400);
+        const after=await waitFor(()=>{const v=readSelect(sel);return isModelText(v)?v:null;},2000,150)||readSelect(sel);
+        let closed=!1;
+        try{
+          let panelEl=panel();
+          if(!panelEl&&sel&&sel.closest)panelEl=sel.closest('mat-dialog-container, [role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane, [id^="mat-mdc-dialog"], aside');
+          if(panelEl){
+            const closeBtn=Array.from(panelEl.querySelectorAll("button")).filter(b=>isVis(b)&&/关闭|close/i.test(labelOf(b)))[0]||null;
+            if(closeBtn){clickEl(closeBtn);closed=true;}
+          }
+          if(!closed){try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));closed=true;}catch{}}
+          await sleep(250);
+        }catch{}
+        return {ok:isModelText(after),model:wanted,before,after,channelMode:site,settingsClosed:closed};
+      }
+      return {ok:!1,error:"select_model_unsupported_page",channelMode:site};
+    }
     if(sub==="stop"){
       const clickCancelConfirm=()=>{
         const dlgs=Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]')).filter(isVis);
@@ -1995,8 +2127,8 @@ execFileSync(process.execPath, ['--check', EXT_BUNDLE], { stdio: 'inherit' });
 console.log('Successfully patched v0.3.0 and syntax-checked:', EXT_BUNDLE);
 
 // Patch 7b: ATP Loopback SSE + Tab Sync Bridge in background.js (connects to webcodex-media-facade 127.0.0.1:17755)
-const BG_BUNDLE = 'D:\\Agent-Studio\\_tools\\mcp-superassistant-g\\background.js';
-const BG_BACKUP = 'D:\\Agent-Studio\\_tools\\webcodex-media-facade\\backups\\background.js.v0.3.0.bak';
+const BG_BUNDLE = path.join(EXT_DIR, 'background.js');
+const BG_BACKUP = path.join(BACKUP_DIR, 'background.js.v0.3.0.bak');
 if (!fs.existsSync(BG_BACKUP) && fs.existsSync(BG_BUNDLE)) {
   fs.copyFileSync(BG_BUNDLE, BG_BACKUP);
 }
@@ -2353,7 +2485,7 @@ if (fs.existsSync(BG_BACKUP)) {
           await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
           return;
         }
-        const timeoutMs = action === "extract_media" ? 42000 : (action === "dispatch" ? 26000 : (action === "intervene" ? 22000 : 14000));
+        const timeoutMs = action === "extract_media" ? 42000 : (action === "dispatch" ? 26000 : (action === "intervene" ? ((payload && payload.interveneAction === "select_model") ? 40000 : 22000) : 14000));
         const resp = await sendTabMsgTimeout(tabId, {
           type: "supervisor:cmd",
           expectResponse: true,
