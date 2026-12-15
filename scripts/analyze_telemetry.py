@@ -10,7 +10,8 @@ import statistics
 import sys
 from pathlib import Path
 
-TELEMETRY_PATH = Path(os.path.expanduser("~")) / "mcp-superassistant" / "tool-telemetry.jsonl"
+_BASE_DIR = Path((os.environ.get("MCP_SUPERASSISTANT_DIR") or "").strip()).expanduser() if (os.environ.get("MCP_SUPERASSISTANT_DIR") or "").strip() else (Path(os.path.expanduser("~")) / "mcp-superassistant")
+TELEMETRY_PATH = _BASE_DIR / "tool-telemetry.jsonl"
 
 
 def main() -> None:

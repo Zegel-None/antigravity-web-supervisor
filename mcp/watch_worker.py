@@ -55,7 +55,7 @@ DONE_DIAGNOSES = {
     "done_context_200k_warning",
 }
 
-ACTIVE_STATES = {"generating", "tool_running", "waiting_insert", "plan_b_recovering"}
+ACTIVE_STATES = sup.ACTIVE_WORKER_STATES
 
 
 def evaluate_snapshot(
@@ -136,16 +136,6 @@ def evaluate_direct_pair(
     Returns (wake_event, exit_code, director_diag, worker_diag, primary_diag, recommended_action).
     If wake_event is None, keep watching silently at 0 token cost.
     """
-    if build_quota_exhausted_at and mode_state.has_passed_next_daily_reset(build_quota_exhausted_at):
-        return (
-            "build_quota_reset_ready",
-            2,
-            "quota_reset_check",
-            "quota_reset_ready",
-            "build_quota_reset_ready",
-            "AI Studio Build daily quota crossed local 16:00 reset; reload/rotate Build tab and fail back from Gemini to Build.",
-        )
-
     worker_ok = bool(worker_snap.get("ok"))
     director_ok = bool(director_snap.get("ok"))
     if not worker_ok and worker_unresponsive_streak >= 2:
@@ -177,6 +167,21 @@ def evaluate_direct_pair(
     w_diag, w_rec = sup._classify_health(worker_snap, telem, peer_active_in_direct=False)
     # Director waiting calmly while Build worker is active is normal (not 'stalled').
     d_diag, d_rec = sup._classify_health(director_snap, telem, peer_active_in_direct=w_active)
+
+    # 0. Daily quota reset failback (only wake if Build hasn't already resumed working/done on its own)
+    if (
+        build_quota_exhausted_at
+        and mode_state.has_passed_next_daily_reset(build_quota_exhausted_at)
+        and w_diag not in ("working", "working_oom_warning", "working_context_200k_warning", "working_plan_b_pending", *DONE_DIAGNOSES)
+    ):
+        return (
+            "build_quota_reset_ready",
+            2,
+            d_diag,
+            w_diag,
+            "build_quota_reset_ready",
+            "AI Studio Build daily quota crossed 00:00 PT (16:00 UTC+8) reset; reload/rotate Build tab and fail back from Gemini to Build.",
+        )
 
     # 1. Mission completion / human escalation from Gemini director
     if d_diag in DONE_DIAGNOSES and not w_active:
@@ -263,10 +268,16 @@ def _compact_tab_summary(tab_id: int, diag: str, snap: dict[str, Any]) -> dict[s
         "contextTokens": snap.get("contextTokens"),
         "contextTokenSource": snap.get("contextTokenSource"),
         "contextModel": snap.get("contextModel"),
+        "contextLimitTokens": snap.get("contextLimitTokens"),
         "contextHighRisk": bool(snap.get("contextHighRisk")),
         "sentinel": snap.get("sentinel"),
         "sentinelReason": snap.get("sentinelReason") or "",
+        "envVarRequired": bool(snap.get("envVarRequired")),
+        "envVarNames": snap.get("envVarNames") or [],
+        "lastTurnRole": snap.get("lastTurnRole"),
         "watchdogIdleSec": round(float(wd.get("idleMs") or 0) / 1000.0, 1),
+        "watchdogLastEvent": wd.get("lastEvent"),
+        "rescuedCards": wd.get("rescuedCards"),
         "lastReplyTail": str(snap.get("lastReplyTail") or "")[-240:],
     }
 
@@ -439,6 +450,21 @@ def run_direct_pair_watcher(
         elapsed = now - t0
 
         mstate = mode_state.load_mode_state()
+        if mstate.get("mode") != "direct":
+            out_switched = {
+                "watcher": "watch_worker_v2_direct",
+                "mode": mstate.get("mode"),
+                "event": "mode_switched_to_host",
+                "exitCode": 0,
+                "elapsedSec": round(elapsed, 1),
+                "polls": polls,
+                "diagnosis": "mode_switched_to_host",
+                "recommendedAction": "Global orchestration mode switched away from 'direct'; stopping direct-pair watcher cleanly.",
+                "handoffPath": mstate.get("handoffPath") or "",
+            }
+            print(json.dumps(out_switched, ensure_ascii=False, indent=2), flush=True)
+            return 0
+
         d_snap = sup._rpc("inspect", tab_id=director_tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
         d_snap = sup._enrich_context_tokens(director_tab_id, d_snap, fetch_if_missing=True)
         w_snap = sup._rpc("inspect", tab_id=worker_tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
@@ -463,12 +489,13 @@ def run_direct_pair_watcher(
                 w_last_sig = sig
                 w_last_progress_at = now
 
-        w_active = str(w_snap.get("state") or "idle") in ACTIVE_STATES or bool(w_snap.get("busy"))
-        d_active = str(d_snap.get("state") or "idle") in ACTIVE_STATES or bool(d_snap.get("busy"))
-        if w_active or d_active:
-            both_idle_since = None
-        elif both_idle_since is None:
-            both_idle_since = now
+        if d_snap.get("ok") and w_snap.get("ok"):
+            w_active = str(w_snap.get("state") or "idle") in ACTIVE_STATES or bool(w_snap.get("busy"))
+            d_active = str(d_snap.get("state") or "idle") in ACTIVE_STATES or bool(d_snap.get("busy"))
+            if w_active or d_active:
+                both_idle_since = None
+            elif both_idle_since is None:
+                both_idle_since = now
 
         event, code, d_diag, w_diag, primary_diag, rec = evaluate_direct_pair(
             d_snap,
@@ -485,8 +512,8 @@ def run_direct_pair_watcher(
             build_quota_exhausted_at=str(mstate.get("buildQuotaExhaustedAt") or ""),
         )
 
-        # Keep Build quota exhaustion timestamp synchronized automatically
-        sup._sync_build_quota_marker(w_snap, w_diag, mstate)
+        # Keep Build quota exhaustion timestamp synchronized automatically and refresh local mstate
+        mstate = sup._sync_build_quota_marker(w_snap, w_diag, mstate)
 
         def _build_pair_out(ev: str, ec: int, diag_label: str, action_text: str) -> dict[str, Any]:
             return {
@@ -551,15 +578,15 @@ def main() -> int:
     if args.mode == "direct":
         mstate = mode_state.load_mode_state()
         bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
-        dir_id = args.director_tab or bt.get("directorTabId")
-        wrk_id = args.worker_tab or bt.get("workerTabId")
+        dir_id = mode_state.parse_opt_tab_id(args.director_tab) or mode_state.parse_opt_tab_id(bt.get("directorTabId"))
+        wrk_id = mode_state.parse_opt_tab_id(args.worker_tab) or mode_state.parse_opt_tab_id(bt.get("workerTabId"))
         if not dir_id or not wrk_id:
             print(
                 json.dumps(
                     {
                         "ok": False,
-                        "error": "missing_direct_pair_tab_ids",
-                        "hint": "Pass --director-tab <G> --worker-tab <B> or bind them via web_intervene(action='set_mode', mode='direct', director_tab_id=..., worker_tab_id=...).",
+                        "error": "missing_or_invalid_direct_pair_tab_ids",
+                        "hint": "Pass positive --director-tab <G> --worker-tab <B> or bind them via web_intervene(action='set_mode', mode='direct', director_tab_id=..., worker_tab_id=...).",
                     },
                     ensure_ascii=False,
                 ),
@@ -567,8 +594,8 @@ def main() -> int:
             )
             return 2
         return run_direct_pair_watcher(
-            director_tab_id=int(dir_id),
-            worker_tab_id=int(wrk_id),
+            director_tab_id=dir_id,
+            worker_tab_id=wrk_id,
             poll_sec=args.poll_sec,
             max_minutes=args.max_minutes,
             both_idle_sec=args.both_idle_sec,
@@ -576,11 +603,12 @@ def main() -> int:
             once=args.once,
         )
 
-    if args.tab_id is None:
-        parser.error("--tab-id is required when --mode single")
+    tab_id = mode_state.parse_opt_tab_id(args.tab_id)
+    if tab_id is None:
+        parser.error("a positive --tab-id is required when --mode single")
 
     return run_watcher(
-        tab_id=args.tab_id,
+        tab_id=tab_id,
         poll_sec=args.poll_sec,
         max_minutes=args.max_minutes,
         settle_grace_sec=args.settle_grace_sec,

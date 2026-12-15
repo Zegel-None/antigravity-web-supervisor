@@ -56,11 +56,13 @@
 ### 2.2 可选环境变量
 | 变量名 | 默认值 | 说明 |
 |---|---|---|
-| `SUPERVISOR_BRIDGE_BASE` | `http://127.0.0.1:17755` | 本地 HTTP/SSE 桥地址 |
-| `SUPERVISOR_TOKEN_FILE` | `~/mcp-superassistant/supervisor-bridge.token` | `X-Supervisor-Token` 文件路径 |
+| `WEB_SUPERVISOR_BRIDGE_URL` | `http://127.0.0.1:17755` | 本地 HTTP/SSE 桥地址 |
+| `MCP_SUPERASSISTANT_DIR` | `~/mcp-superassistant` | 共享状态目录（存放 `supervisor-bridge.token`、`supervisor-mode.json`、`tool-telemetry.jsonl`） |
+| `WEB_SUPERVISOR_MODE_FILE` | `<MCP_SUPERASSISTANT_DIR>/supervisor-mode.json` | 全局双模式状态文件路径（可选独立覆盖） |
+| `WEB_SUPERVISOR_CALLER` | `host` | 调用方身份：本地宿主保持默认 `host`；3006 浏览器代理必须设为 `browser` 以启用服务端最小权限锁 |
 | `WEB_SUPERVISOR_CONTEXT_LIMIT` | `200000` | 双端触发换窗告警的上下文 Token 上限 |
-| `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`） | *(空)* | 可选。配置后 Gemini 网页端优先调 Google 官方免费 `countTokens` API（3,000 RPM 免费，不扣推理额度）；未配置时自动使用本地 `tiktoken`（`o200k_base`）真实分词，绝不用字符÷4粗估 |
-| `WEB_SUPERVISOR_TELEMETRY` | `~/mcp-superassistant/tool-telemetry.jsonl` | WebCodex 工具调用遥测日志路径 |
+| `WEB_SUPERVISOR_RESET_HOUR_LOCAL` | *(自动按 00:00 PT)* | 可选覆盖每日重置小时；默认自动按 `America/Los_Angeles` 午夜（自动适配冬/夏令时） |
+| `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`） | *(空)* | 可选。配置后 Gemini 网页端优先调 Google 官方免费 `countTokens` API（3,000 RPM 免费，不扣推理额度）；未配置时自动使用本地 `tiktoken`（`o200k_base`）真实分词 |
 
 ### 2.3 暴露的 9 个 MCP 工具速查
 
@@ -70,7 +72,7 @@
 | `web_dispatch_task` | `tab_id`, `prompt`, `profile` (`aistudio_autonomous` / `gemini_iterative`), `wait_mode` (`async` / `sync`), `thinking_level` (`auto`/`max`/`default`/`plan`/`deep_think`/`pro`/`flash`/`neon`), `gemini_tool` (`none`/`deep_research`/`canvas`/`search`/`image`/`video`/`music`), `file_paths`, `image_paths` | 注入并提交任务；默认保护未发送草稿；在 AI Studio `/apps` 落地页自动校验 2.5s 跳转，若遇 `CreateApplet 429` 返回 `ok: false, error: "landing_submit_rejected_or_rate_limited"` |
 | `web_supervise_worker` | `tab_id`, `recent_turns`, `telemetry_minutes` | 获取最新回复、`sentinel`（`DONE`/`BLOCKED`）、精确 `contextTokens`（AI Studio 服务端 `uncached + cached`；Gemini `countTokens`/`tiktoken`）、`contextHighRisk`、`quotaExhausted`、`envVarRequired`、`hasImmersivePanel` |
 | `web_wait_until_settled` | `tab_id`, `timeout_sec` (≤140), `settle_grace_sec` | 适合 `<2` 分钟短任务等待；遇到异常/完成立即提前返回 |
-| `web_intervene` | `tab_id`, `action` (`nudge`/`rescue`/`stop`/`reload`/`new_session`/`new_app`/`start_research`/`select_model`/`dismiss_alert`/`focus`), `message`, `model` | **重要**：在 AI Studio 项目应用 (`/apps/<id>`) 内调用 `new_session` 会点击应用内右上角 **`+`（新对话）** 原地开 0 上下文空线程（保留 Max、不调 `CreateApplet`）；仅启动全新项目时才用 `new_app`。`select_model` 用 `model` 选 `neon`/`carbon`/`hydrogen`：Build 走 `设置 → Select the model for chat`，Gemini 走模式选择器 |
+| `web_intervene` | `tab_id`（`get_mode`/`set_mode`/`reload_extension` 可省略）, `action` (`set_mode`/`get_mode`/`select_model`/`nudge`/`rescue`/`stop`/`reload`/`reload_extension`/`new_session`/`new_app`/`start_research`/`dismiss_alert`/`focus`), `mode`, `director_tab_id`, `worker_tab_id`, `handoff_path`, `message`, `model` | **重要**：`set_mode` 可零重启热切 `direct`/`host` 并绑定白名单；在 AI Studio 项目应用 (`/apps/<id>`) 内调用 `new_session` 会点击应用内右上角 **`+`（新对话）** 原地开 0 上下文空线程（保留 Max、不调 `CreateApplet`）；仅启动全新项目时才用 `new_app`。`select_model` 用 `model` 选 `neon`/`carbon`/`hydrogen` |
 | `web_build_instructions` | `tab_id`, `action` (`get`/`set_project`/`clear_project`/`set_raw`/`reset`), `project_name`, `project_instructions`, `mode_preset` (`local_webcodex`/`cloud_publish_app`) | 读写 AI Studio Build **全局** Custom Instructions（必须在进入 `/apps/<id>` 后调用；切换或结束项目必须 `clear_project`） |
 | `web_download_media` | `tab_id`, `save_dir`, `include_canvas`, `max_items`, `filename_prefix` | 导出 Gemini / AI Studio 生成的图片、视频、音频、Canvas 或 Deep Research 沉浸式长报告（`immersive_report.md`） |
 | `web_open_worker` | `channel` (`aistudio_build`/`gemini`), `url`, `background` | 后台打开新工位标签页（已有副屏工位时优先复用，勿乱开新标签） |
@@ -98,10 +100,14 @@ X-Supervisor-Token: <token-from-file>
 
 对于 `>2` 分钟的长程开发任务（尤其是 AI Studio Build 0%→100% 施工），**切勿让 DeepSeek 每 2–3 分钟循环调用 `web_supervise_worker`**（会浪费大量主模型上下文与 Token）。
 
-请用后台进程 / 长命令调用：
+请用后台进程 / 长命令调用（`host` 模式盯单工位，`direct` 直连托管盯双工位）：
 
 ```bash
+# host 模式（单工位）
 python <PATH_TO_REPO>/mcp/watch_worker.py --tab-id <TAB_ID> --max-minutes 25
+
+# direct 模式（双工位彻底托管：同时盯 Gemini 主脑与 Build 程序员）
+python <PATH_TO_REPO>/mcp/watch_worker.py --mode direct --director-tab <G_TAB> --worker-tab <B_TAB> --max-minutes 25
 ```
 
 `watch_worker.py` 每 15 秒轮询本地 `127.0.0.1:17755` 与 `tool-telemetry.jsonl`（**0 LLM Token 消耗**），仅在发生关键事件时退出并向 `stdout` 输出 ~10 行精简 JSON：
@@ -150,8 +156,8 @@ Antigravity 通过 `hooks/orchestrator_guard.py` 防止长对话压缩后主模�
 ```markdown
 请完整阅读本仓库的外部 Agent 适配文档：
 `<PATH_TO_REPO>/docs/DEEPSEEK_ADAPTER_GUIDE.md`
-以及配套编排手册与锁实现参考：
-- `<PATH_TO_REPO>/skills/web-worker-supervisor/SKILL.md`
+以及统一双模式 Skill 与锁实现参考：
+- `<PATH_TO_REPO>/skills/web-supervisor/SKILL.md`
 - `<PATH_TO_REPO>/hooks/orchestrator_guard.py`
 
 请按你当前宿主环境（DeepSeek Harness / 本地 Agent）的官方插件/MCP/Skill 规范，为自己完成适配，让你也能稳定编排和监督浏览器里的 Google AI Studio Build 与 Google Gemini 网页端：

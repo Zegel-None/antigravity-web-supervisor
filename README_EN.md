@@ -24,7 +24,7 @@
   - **Gemini Native `+` Menu Tool Toggle**: automatically switches `deep_research`, `canvas`, `search`, `image`, `video`, and `music` via Gemini's native composer menu, plus `start_research` confirmation.
   - **HD Multimodal File Injection**: renders PDF pages / local images (`render_pdf_pages`, `read_media`) and injects real browser `File` attachments into AI Studio / Gemini with zero Base64 text pollution.
 - **Conversation-Scoped 0%-Coding Orchestrator Lock (`hooks/orchestrator_guard.py`)**: Inactive by default. Triggered per-conversation via `开启网页编排模式` (bypass one turn via `临时放行本地修改`, disable via `关闭网页编排模式`). Physically blocks source code edits while allowing plans/docs and read-only verification, and automatically re-anchors after `/compact`.
-- **Ready-to-Use Skills (`skills/`)**: Unified `web-supervisor` Skill (works on DSH, Antigravity, Codex; covers both `direct` and `host` modes without installing/removing Skills), plus Antigravity's `web-orch` (`/web-orch` slash command) and `web-worker-supervisor`.
+- **Ready-to-Use Skills (`skills/`)**: Unified `web-supervisor` Skill (works on DSH, Antigravity, Codex; covers both `direct` and `host` modes without installing/removing Skills), plus Antigravity's `web-orch` (`/web-orch` slash command).
 
 ---
 

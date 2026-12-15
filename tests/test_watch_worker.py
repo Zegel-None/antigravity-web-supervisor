@@ -206,7 +206,7 @@ def main() -> int:
     )
     assert ev16 == "director_blocked_sentinel" and code16 == 2, (ev16, code16)
 
-    # 17. Direct-pair: Build daily quota reset crossed local 16:00 -> exit 2 (build_quota_reset_ready)
+    # 17. Direct-pair: Build daily quota reset crossed local 16:00 while Build is idle -> exit 2 (build_quota_reset_ready)
     ev17, code17, _, _, _, _ = ww.evaluate_direct_pair(
         {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "generating", "busy": True},
         {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False},
@@ -223,7 +223,40 @@ def main() -> int:
     )
     assert ev17 == "build_quota_reset_ready" and code17 == 2, (ev17, code17)
 
-    print("ALL WATCH WORKER TESTS PASSED (17/17)!")
+    # 18. Direct-pair: Build already resumed working after reset -> NO infinite build_quota_reset_ready loop (P0-3)
+    ev18, code18, _, w18, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "idle", "busy": False},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "tool_running", "busy": True},
+        {"consecutiveTailErrors": 0, "lastToolCallAgeSec": 5.0},
+        now=1000.0,
+        both_idle_since=None,
+        both_idle_sec=180.0,
+        worker_last_progress_at=995.0,
+        director_last_progress_at=900.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+        build_quota_exhausted_at="2025-01-01T00:00:00Z",
+    )
+    assert ev18 is None and code18 is None and w18 == "working", (ev18, code18, w18)
+
+    # 19. Direct-pair: Build actively running with 4 recent telemetry errors (age 0.0s) -> Gemini waits calmly, NO director_error_loop (P0-4)
+    ev19, code19, d19, w19, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "idle", "busy": False},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "tool_running", "busy": True},
+        {"consecutiveTailErrors": 4, "lastToolCallAgeSec": 0.0},
+        now=1000.0,
+        both_idle_since=None,
+        both_idle_sec=180.0,
+        worker_last_progress_at=995.0,
+        director_last_progress_at=900.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+    )
+    assert ev19 is None and code19 is None and d19 == "waiting_for_peer" and w19 == "working", (ev19, code19, d19, w19)
+
+    print("ALL WATCH WORKER TESTS PASSED (19/19)!")
     return 0
 
 

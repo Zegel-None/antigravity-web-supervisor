@@ -18,6 +18,7 @@ if (!extDirArg) {
 }
 const EXT_DIR = path.resolve(extDirArg);
 const BACKUP_DIR = path.resolve(parseArg('--backup-dir') || process.env.MCP_EXT_BACKUP_DIR || path.join(EXT_DIR, '.supervisor-backups'));
+const BRIDGE_URL = (parseArg('--bridge-url') || process.env.WEB_SUPERVISOR_BRIDGE_URL || 'http://127.0.0.1:17755').replace(/\/+$/, '');
 fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
 const EXT_BUNDLE = path.join(EXT_DIR, 'content', 'index.iife.js');
@@ -723,13 +724,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     }catch{return!0}
   };
   const findStopBtn=(adapter)=>{
-    const isValidStop=(b)=>!!(b&&isVis(b)&&!b.closest('#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, mat-dialog-container, [role="dialog"], .cdk-overlay-container'));
-    try{
-      if(typeof pr==="function"&&pr()&&typeof _d==="function"){
-        const b=_d();
-        if(isValidStop(b))return b;
-      }
-    }catch{}
+    const isValidStop=(b)=>!!(b&&typeof b==="object"&&b.nodeType===1&&isVis(b)&&!b.closest('#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, mat-dialog-container, [role="dialog"], .cdk-overlay-container, header, .chat-header, [class*="chat-header"], [class*="toolbar"]'));
     try{
       if(adapter&&typeof adapter.findVisibleStopControl==="function"){
         const ctx=typeof adapter.resolveComposerContext==="function"?adapter.resolveComposerContext():null;
@@ -738,8 +733,8 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       }
     }catch{}
     try{
-      const STOP_RE=/\\bstop(?:\\s+(?:generating|response|answer|research))?\\b|停止(?:生成|回答|研究)?/i;
-      const cands=document.querySelectorAll('button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i], [data-test-id*="stop"]');
+      const STOP_RE=/\\bstop(?:\\s+(?:generating|response|answer|research))?\\b|\\bcancel\\s+(?:generating|response|answer|research)\\b|停止(?:生成|回答|研究)?|取消生成/i;
+      const cands=document.querySelectorAll('button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i], button[aria-label*="Cancel generating" i], button[aria-label*="取消生成" i], [data-test-id*="stop"]');
       for(const b of cands){
         if(!isValidStop(b))continue;
         const lbl=((b.getAttribute("aria-label")||"")+" "+(b.textContent||"")).trim();
@@ -917,12 +912,32 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     try{
       const ds=document.documentElement&&document.documentElement.dataset;
       if(!ds)return {uiSelectedModel:"",uiSelectedModelTs:0};
+      const m=String(location.pathname||"").match(/\\/(?:app\\/)?apps\\/([^/?#]+)/i);
+      const curApp=m?m[1]:"";
       const sel=String(ds.mcpSelectedModel||"").trim();
       const selTs=Number(ds.mcpSelectedModelTs||0);
-      const stm=String(ds.mcpStreamModel||"").trim();
-      const stmTs=Number(ds.mcpStreamModelTs||0);
-      if(stm&&stmTs>=selTs)return {uiSelectedModel:stm,uiSelectedModelTs:stmTs};
-      return {uiSelectedModel:sel,uiSelectedModelTs:selTs};
+      const selApp=String(ds.mcpSelectedModelApp||"").trim();
+      const selValid=!!(sel&&(!selApp||!curApp||selApp===curApp));
+      let stm="";
+      let stmTs=0;
+      const rawStm=String(ds.mcpStreamModel||"").trim();
+      if(rawStm){
+        if(rawStm.startsWith("{")){
+          try{
+            const parsed=JSON.parse(rawStm);
+            if(parsed&&parsed.model&&(!parsed.appletId||!curApp||parsed.appletId===curApp)){
+              stm=String(parsed.model||"").trim();
+              stmTs=Number(parsed.ts||0);
+            }
+          }catch{}
+        }else{
+          stm=rawStm;
+          stmTs=Number(ds.mcpStreamModelTs||0);
+        }
+      }
+      if(stm&&(!selValid||stmTs>=selTs))return {uiSelectedModel:stm,uiSelectedModelTs:stmTs};
+      if(selValid)return {uiSelectedModel:sel,uiSelectedModelTs:selTs};
+      return {uiSelectedModel:"",uiSelectedModelTs:0};
     }catch{return {uiSelectedModel:"",uiSelectedModelTs:0};}
   };
   const collectContextStats=(nodes,includeText)=>{
@@ -1096,7 +1111,8 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const effState=(mode==="gemini"&&turnCount===0&&!(wd&&wd.hasSessionActivity)&&state==="generating")?"idle":state;
     const out={
       ok:!0,
-      site:(adapter&&adapter.name)||mode,
+      site:mode==="gemini"?"Gemini":(mode.startsWith("aistudio")?"AI Studio":mode),
+      adapterName:(adapter&&adapter.name)||mode,
       channelMode:mode,
       url:location.href,
       title:document.title,
@@ -1626,42 +1642,54 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         if(!btn)return {ok:!1,error:"mode_selector_not_found",channelMode:"gemini"};
         const before=labelOf(btn);
         let root=menuRoot();
-        if(!root){
-          clickEl(btn);
-          root=await waitFor(()=>menuRoot(),6000,120);
+        try{
+          if(!root){
+            clickEl(btn);
+            root=await waitFor(()=>menuRoot(),6000,120);
+          }
+          const opt=optionIn(root||document);
+          if(!opt)return {ok:!1,error:"model_option_not_found",model:wanted,before,channelMode:"gemini"};
+          clickEl(opt);
+          await sleep(350);
+          const afterBtn=await waitFor(()=>{const b=modeBtn();return b&&isModelText(labelOf(b))?b:null;},2500,150)||modeBtn();
+          const after=labelOf(afterBtn);
+          if(isModelText(after)){
+            try{if(document.documentElement&&document.documentElement.dataset){document.documentElement.dataset.mcpSelectedModel="models/gemini-4-"+wanted;document.documentElement.dataset.mcpSelectedModelTs=String(Date.now());document.documentElement.dataset.mcpSelectedModelApp="";}}catch{}
+          }
+          return {ok:isModelText(after),model:wanted,before,after,channelMode:"gemini"};
+        }finally{
+          if(menuRoot()){
+            try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));}catch{}
+            await sleep(120);
+          }
         }
-        const opt=optionIn(root||document);
-        if(!opt)return {ok:!1,error:"model_option_not_found",model:wanted,before,channelMode:"gemini"};
-        clickEl(opt);
-        await sleep(350);
-        const afterBtn=await waitFor(()=>{const b=modeBtn();return b&&isModelText(labelOf(b))?b:null;},2500,150)||modeBtn();
-        const after=labelOf(afterBtn);
-        if(menuRoot()){
-          try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));}catch{}
-          await sleep(120);
-        }
-        if(isModelText(after)){
-          try{if(document.documentElement&&document.documentElement.dataset){document.documentElement.dataset.mcpSelectedModel="models/gemini-4-"+wanted;document.documentElement.dataset.mcpSelectedModelTs=String(Date.now());}}catch{}
-        }
-        return {ok:isModelText(after),model:wanted,before,after,channelMode:"gemini"};
       }
       if(site==="aistudio_build_app"||site==="aistudio_build_landing"){
         const panel=()=>Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane, [id^="mat-mdc-dialog"], aside')).filter(isVis).find(d=>{
-          if(!!d.querySelector("#mat-select-1"))return true;
           const s=String(d.textContent||"").toLowerCase();
-          return s.includes("select")&&s.includes("model")&&s.includes("chat");
+          if((s.includes("select")&&s.includes("model")&&s.includes("chat"))||s.includes("custom instructions")||s.includes("自定义指令")||s.includes("integrations"))return true;
+          return !!d.querySelector("#mat-select-1");
         })||null;
+        const findChatTab=(p)=>{
+          if(!p)return null;
+          return Array.from(p.querySelectorAll('button, [role="tab"], a, li')).filter(isActionable).find(el=>{
+            const t=labelOf(el);
+            return /^(?:chat|对话|聊天)$/i.test(t);
+          })||null;
+        };
         const selectIn=(p)=>{
           if(p){
-            const byId=p.querySelector("#mat-select-1");
-            if(byId&&isVis(byId))return byId;
             const sels=Array.from(p.querySelectorAll('mat-select, [role="combobox"]')).filter(isVis);
             const hit=sels.find(x=>{const s=labelOf(x).toLowerCase();return s.includes("select")&&s.includes("model")&&s.includes("chat");});
             if(hit)return hit;
+            const byId=p.querySelector("#mat-select-1");
+            if(byId&&isVis(byId))return byId;
           }
+          const globalHit=Array.from(document.querySelectorAll('mat-select, [role="combobox"]')).filter(isVis).find(x=>{const s=labelOf(x).toLowerCase();return s.includes("select")&&s.includes("model")&&s.includes("chat");});
+          if(globalHit)return globalHit;
           const byId=document.querySelector("#mat-select-1");
           if(byId&&isVis(byId))return byId;
-          return Array.from(document.querySelectorAll('mat-select, [role="combobox"]')).filter(isVis).find(x=>{const s=labelOf(x).toLowerCase();return s.includes("select")&&s.includes("model")&&s.includes("chat");})||null;
+          return null;
         };
         const findSettingsBtn=()=>Array.from(document.querySelectorAll("button, [role=button]")).filter(isActionable).find(b=>{
           const s=labelOf(b).toLowerCase();
@@ -1672,42 +1700,73 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
           const v=el.querySelector(".mat-mdc-select-value-text, .mat-mdc-select-value");
           return norm((v&&v.textContent)||el.textContent||"");
         };
+        const closeSettings=(selEl)=>{
+          let closed=!1;
+          try{
+            let panelEl=panel();
+            if(!panelEl&&selEl&&selEl.closest)panelEl=selEl.closest('mat-dialog-container, [role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane, [id^="mat-mdc-dialog"], aside');
+            if(panelEl){
+              const closeBtn=Array.from(panelEl.querySelectorAll("button")).filter(b=>isVis(b)&&/关闭|close/i.test(labelOf(b)))[0]||null;
+              if(closeBtn){clickEl(closeBtn);closed=true;}
+            }
+            if(!closed){try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));closed=true;}catch{}}
+          }catch{}
+          return closed;
+        };
         let p=panel();
         let sel=selectIn(p);
+        let openedByUs=!1;
         if(!sel){
           const sb=findSettingsBtn();
           if(!sb)return {ok:!1,error:"build_settings_button_not_found",channelMode:site};
           clickEl(sb);
-          sel=await waitFor(()=>{const pp=panel();return selectIn(pp);},8000,120);
+          openedByUs=!0;
+          await waitFor(()=>panel()||selectIn(null),4000,120);
+          p=panel();
+          sel=selectIn(p);
+          if(!sel&&p){
+            const chatTab=findChatTab(p);
+            if(chatTab){
+              clickEl(chatTab);
+              sel=await waitFor(()=>selectIn(panel()),4000,120);
+            }
+          }
+          if(!sel)sel=await waitFor(()=>selectIn(panel()),3000,120);
         }
-        if(!sel)return {ok:!1,error:"build_model_selector_not_found",channelMode:site};
-        const before=readSelect(sel);
-        const trigger=sel.querySelector(".mat-mdc-select-trigger")||sel;
-        clickEl(trigger);
-        let opt=await waitFor(()=>Array.from(document.querySelectorAll('mat-option, .mat-mdc-option, [role="option"]')).filter(isVis).find(o=>isModelText(labelOf(o)))||null,2500,100);
-        if(!opt){
-          clickEl(sel);
-          opt=await waitFor(()=>Array.from(document.querySelectorAll('mat-option, .mat-mdc-option, [role="option"]')).filter(isVis).find(o=>isModelText(labelOf(o)))||null,4000,120);
-        }
-        if(!opt)return {ok:!1,error:"model_option_not_found",model:wanted,before,channelMode:site};
-        clickEl(opt);
-        await sleep(400);
-        const after=await waitFor(()=>{const v=readSelect(sel);return isModelText(v)?v:null;},2000,150)||readSelect(sel);
         let closed=!1;
         try{
-          let panelEl=panel();
-          if(!panelEl&&sel&&sel.closest)panelEl=sel.closest('mat-dialog-container, [role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane, [id^="mat-mdc-dialog"], aside');
-          if(panelEl){
-            const closeBtn=Array.from(panelEl.querySelectorAll("button")).filter(b=>isVis(b)&&/关闭|close/i.test(labelOf(b)))[0]||null;
-            if(closeBtn){clickEl(closeBtn);closed=true;}
+          if(!sel)return {ok:!1,error:"build_model_selector_not_found",channelMode:site};
+          const before=readSelect(sel);
+          const trigger=sel.querySelector(".mat-mdc-select-trigger")||sel;
+          clickEl(trigger);
+          let opt=await waitFor(()=>Array.from(document.querySelectorAll('mat-option, .mat-mdc-option, [role="option"]')).filter(isVis).find(o=>isModelText(labelOf(o)))||null,2500,100);
+          if(!opt){
+            clickEl(sel);
+            opt=await waitFor(()=>Array.from(document.querySelectorAll('mat-option, .mat-mdc-option, [role="option"]')).filter(isVis).find(o=>isModelText(labelOf(o)))||null,4000,120);
           }
-          if(!closed){try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));closed=true;}catch{}}
+          if(!opt)return {ok:!1,error:"model_option_not_found",model:wanted,before,channelMode:site};
+          clickEl(opt);
+          await sleep(400);
+          const after=await waitFor(()=>{const v=readSelect(sel);return isModelText(v)?v:null;},2000,150)||readSelect(sel);
+          if(isModelText(after)){
+            try{
+              if(document.documentElement&&document.documentElement.dataset){
+                const m=String(location.pathname||"").match(/\\/(?:app\\/)?apps\\/([^/?#]+)/i);
+                document.documentElement.dataset.mcpSelectedModel="models/gemini-4-"+wanted;
+                document.documentElement.dataset.mcpSelectedModelTs=String(Date.now());
+                document.documentElement.dataset.mcpSelectedModelApp=m?m[1]:"";
+              }
+            }catch{}
+          }
+          closed=closeSettings(sel);
           await sleep(250);
-        }catch{}
-        if(isModelText(after)){
-          try{if(document.documentElement&&document.documentElement.dataset){document.documentElement.dataset.mcpSelectedModel="models/gemini-4-"+wanted;document.documentElement.dataset.mcpSelectedModelTs=String(Date.now());}}catch{}
+          return {ok:isModelText(after),model:wanted,before,after,channelMode:site,settingsClosed:closed};
+        }finally{
+          if((openedByUs||panel())&&!closed){
+            closeSettings(sel);
+            await sleep(150);
+          }
         }
-        return {ok:isModelText(after),model:wanted,before,after,channelMode:site,settingsClosed:closed};
       }
       return {ok:!1,error:"select_model_unsupported_page",channelMode:site};
     }
@@ -1761,6 +1820,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       if(!plusBtn){
         return {ok:!1,error:"in_app_new_chat_button_not_found",channelMode:getChannelMode(),url:location.href};
       }
+      const turnCountBefore=collectTurns(getChatRoot(),getChannelMode(),1).totalTurnNodes;
       const btnLabel=getBtnLabel(plusBtn)||getBtnText(plusBtn)||"+";
       plusBtn.click();
       let clickedMenuItem=!1;
@@ -1784,6 +1844,18 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         await new Promise(r=>setTimeout(r,250));
         turnCountAfter=collectTurns(getChatRoot(),getChannelMode(),1).totalTurnNodes;
       }
+      if(turnCountBefore>0&&turnCountAfter>=turnCountBefore){
+        return {
+          ok:!1,
+          error:"in_app_new_chat_did_not_reset",
+          label:btnLabel,
+          clickedMenuItem,
+          turnCountBefore,
+          turnCountAfter,
+          channelMode:getChannelMode(),
+          url:location.href
+        };
+      }
       if(window.__mcpWatchdog){
         try{if(typeof window.__mcpWatchdog.dismissAlert==="function")window.__mcpWatchdog.dismissAlert();}catch{}
         try{if(typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("new-chat");}catch{}
@@ -1796,6 +1868,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         mode:"in_app_new_chat",
         label:btnLabel,
         clickedMenuItem,
+        turnCountBefore,
         turnCountAfter,
         channelMode:getChannelMode(),
         url:location.href
@@ -2093,7 +2166,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     };
     const mode=getChannelMode();
     if(includeCanvas&&items.length<maxItems){
-      const imm=extractImmersivePanel(mode==="gemini"?"gemini":"gemini");
+      const imm=extractImmersivePanel(mode);
       if(imm.hasImmersivePanel&&imm.immersiveText.length>=20){
         const txt=imm.immersiveText;
         const isHtml=/<!doctype\\s+html|<html[\\s>]/i.test(txt);
@@ -2167,7 +2240,7 @@ if (fs.existsSync(BG_BACKUP)) {
   const ATP_BG_BRIDGE = `
 /* === ATP Native Injection Bridge (127.0.0.1:17755) === */
 (function __initAtpBridge() {
-  const ATP_BASE = "http://127.0.0.1:17755";
+  const ATP_BASE = ${JSON.stringify(BRIDGE_URL)};
   const AI_HOST_RE = /(?:^|\\.)(?:gemini\\.google\\.com|aistudio\\.google\\.com|chatgpt\\.com|chat\\.openai\\.com|claude\\.ai|chat\\.deepseek\\.com|kimi\\.com|kimi\\.ai|chat\\.qwen\\.ai|grok\\.com|perplexity\\.ai|chat\\.mistral\\.ai|chat\\.z\\.ai|openrouter\\.ai|t3\\.chat)$/i;
   let sseRunning = false;
   let tabSyncTimer = null;
@@ -2320,6 +2393,10 @@ if (fs.existsSync(BG_BACKUP)) {
     try { return await chrome.tabs.get(tabId); } catch { return null; }
   }
 
+  function isSupervisorTargetTab(t) {
+    return !!(t && (t.site === "Gemini" || t.site === "AI Studio"));
+  }
+
   async function handleSupervisorCmd(cmd) {
     const reqId = String(cmd && cmd.requestId || "");
     const action = String(cmd && cmd.action || "");
@@ -2327,7 +2404,7 @@ if (fs.existsSync(BG_BACKUP)) {
     try {
       if (action === "list_workers") {
         const allTabs = await collectAiTabs();
-        const targets = allTabs.filter(t => t.site === "Gemini" || t.site === "AI Studio");
+        const targets = allTabs.filter(isSupervisorTargetTab);
         const workers = await Promise.all(targets.map(async (t) => {
           const snap = await sendTabMsgTimeout(t.tabId, {
             type: "supervisor:cmd",
@@ -2336,7 +2413,7 @@ if (fs.existsSync(BG_BACKUP)) {
             payload: { summaryOnly: true },
           }, 4000);
           if (snap && snap.ok) {
-            return { ...t, responsive: true, ...snap };
+            return { ...t, responsive: true, ...snap, site: t.site };
           }
           return {
             ...t,
@@ -2361,9 +2438,9 @@ if (fs.existsSync(BG_BACKUP)) {
           return;
         }
         const bg = payload.background !== false;
-        let targetWindowId = Number.isFinite(Number(payload.windowId)) ? Number(payload.windowId) : undefined;
+        let targetWindowId = (typeof payload.windowId === "number" && Number.isFinite(payload.windowId) && payload.windowId > 0) ? payload.windowId : undefined;
         if (targetWindowId === undefined) {
-          const existing = await collectAiTabs();
+          const existing = (await collectAiTabs()).filter(isSupervisorTargetTab);
           const wantSite = ch === "gemini" ? "Gemini" : "AI Studio";
           const match = existing.find(t => t.site === wantSite && t.active) || existing.find(t => t.site === wantSite);
           if (match && typeof match.windowId === "number") targetWindowId = match.windowId;
@@ -2386,11 +2463,11 @@ if (fs.existsSync(BG_BACKUP)) {
 
       if (action === "reload_worker" || action === "close_worker" || action === "focus_worker" || action === "new_session" || action === "new_app") {
         const tabId = Number(cmd.tabId);
-        if (!Number.isFinite(tabId)) {
+        if (!Number.isFinite(tabId) || tabId <= 0) {
           await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
           return;
         }
-        const allowedTabs = await collectAiTabs();
+        const allowedTabs = (await collectAiTabs()).filter(isSupervisorTargetTab);
         const tabInfo = allowedTabs.find(t => t.tabId === tabId);
         if (!tabInfo) {
           await postSupAck({ requestId: reqId, ok: false, error: "tab_not_allowed_ai_worker", tabId });
@@ -2506,8 +2583,13 @@ if (fs.existsSync(BG_BACKUP)) {
 
       if (action === "inspect" || action === "dispatch" || action === "intervene" || action === "custom_instructions" || action === "extract_media") {
         const tabId = Number(cmd.tabId);
-        if (!Number.isFinite(tabId)) {
+        if (!Number.isFinite(tabId) || tabId <= 0) {
           await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
+          return;
+        }
+        const allowedTabs = (await collectAiTabs()).filter(isSupervisorTargetTab);
+        if (!allowedTabs.some(t => t.tabId === tabId)) {
+          await postSupAck({ requestId: reqId, ok: false, error: "tab_not_allowed_ai_worker", tabId });
           return;
         }
         const timeoutMs = action === "extract_media" ? 42000 : (action === "dispatch" ? 26000 : (action === "intervene" ? ((payload && payload.interveneAction === "select_model") ? 40000 : 22000) : 14000));
@@ -2628,7 +2710,6 @@ if (fs.existsSync(BG_BACKUP)) {
 // and StreamRunAgentTask without making extra API calls or consuming quota.
 // =========================================================================
 {
-  const path = await import('node:path');
   const extRootDir = path.dirname(path.dirname(EXT_BUNDLE));
   const tapPath = path.join(extRootDir, 'content', 'token_tap_main.js');
   const manifestPath = path.join(extRootDir, 'manifest.json');
@@ -2669,17 +2750,19 @@ if (fs.existsSync(BG_BACKUP)) {
     } catch {}
   };
 
-  const publishStreamModel = (text) => {
-    if (!text || !document.documentElement) return;
+  const publishStreamModelFromRequest = (reqBody) => {
+    if (!reqBody || typeof reqBody !== 'string' || !document.documentElement) return;
     try {
-      const scan = text.length > 160000 ? text.slice(-160000) : text;
+      // Only inspect the leading RPC metadata header (first 2KB), never assistant reply prose.
+      const head = reqBody.length > 2048 ? reqBody.slice(0, 2048) : reqBody;
       MODEL_NAME_RE.lastIndex = 0;
-      let m;
-      let lastModel = '';
-      while ((m = MODEL_NAME_RE.exec(scan)) !== null) lastModel = m[1];
-      if (lastModel) {
-        document.documentElement.dataset.mcpStreamModel = lastModel;
-        document.documentElement.dataset.mcpStreamModelTs = String(Date.now());
+      const m = MODEL_NAME_RE.exec(head);
+      if (m && m[1]) {
+        document.documentElement.dataset.mcpStreamModel = JSON.stringify({
+          model: m[1],
+          appletId: currentAppletId(),
+          ts: Date.now(),
+        });
       }
     } catch {}
   };
@@ -2701,7 +2784,12 @@ if (fs.existsSync(BG_BACKUP)) {
   window.addEventListener('mcp-token-tap-reset', () => {
     lastHistoryReq = null;
     lastRefreshAt = 0;
-    try { if (document.documentElement) document.documentElement.removeAttribute('data-mcp-token-usage'); } catch {}
+    try {
+      if (document.documentElement) {
+        document.documentElement.removeAttribute('data-mcp-token-usage');
+        document.documentElement.removeAttribute('data-mcp-stream-model');
+      }
+    } catch {}
   });
 
   const currentAppletId = () => {
@@ -2840,7 +2928,7 @@ if (fs.existsSync(BG_BACKUP)) {
         const isHistory = HISTORY_RE.test(tapUrl);
         const isStream = STREAM_RE.test(tapUrl);
         absorbFreshHeaders(this.__mcpTapHeaders);
-        if (isStream && typeof body === 'string') publishStreamModel(body);
+        if (isStream && typeof body === 'string') publishStreamModelFromRequest(body);
         if (isHistory && typeof body === 'string' && body.length > 0 && body.length < 4096) {
           lastHistoryReq = {
             method: this.__mcpTapMethod || 'POST',
@@ -2857,7 +2945,6 @@ if (fs.existsSync(BG_BACKUP)) {
             if (this.readyState !== 4) return;
             const txt = typeof this.responseText === 'string' ? this.responseText : '';
             if (txt) {
-              if (isStream) publishStreamModel(txt);
               const usage = parseUsageFromText(txt, tapUrl);
               if (usage) {
                 capturedInResp = true;
@@ -2883,12 +2970,11 @@ if (fs.existsSync(BG_BACKUP)) {
       const p = origFetch.apply(this, arguments);
       if (reqUrl && RPC_RE.test(reqUrl)) {
         if (init && init.headers) absorbFreshHeaders(init.headers);
-        if (STREAM_RE.test(reqUrl) && init && typeof init.body === 'string') publishStreamModel(init.body);
+        if (STREAM_RE.test(reqUrl) && init && typeof init.body === 'string') publishStreamModelFromRequest(init.body);
         p.then((res) => {
           try {
             if (!res || !res.ok || typeof res.clone !== 'function') return;
             res.clone().text().then((txt) => {
-              if (STREAM_RE.test(reqUrl)) publishStreamModel(txt);
               const usage = parseUsageFromText(txt, reqUrl);
               if (usage) {
                 usage.stale = false;

@@ -45,7 +45,7 @@ def default_proxy_config() -> Path:
     return Path.home() / ".mcp-superassistant-webcodex.json"
 
 
-def build_entry(python: str, supervisor_script: Path) -> dict[str, Any]:
+def build_entry(python: str, supervisor_script: Path, context_limit: str = "200000") -> dict[str, Any]:
     """Build the stdio MCP server entry consumed by the proxy."""
     return {
         "type": "stdio",
@@ -55,7 +55,7 @@ def build_entry(python: str, supervisor_script: Path) -> dict[str, Any]:
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
             "WEB_SUPERVISOR_CALLER": "browser",
-            "WEB_SUPERVISOR_CONTEXT_LIMIT": "200000",
+            "WEB_SUPERVISOR_CONTEXT_LIMIT": str(context_limit),
             "NO_PROXY": "localhost,127.0.0.1,::1",
             "no_proxy": "localhost,127.0.0.1,::1",
         },
@@ -136,6 +136,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server-name", default=DEFAULT_SERVER_NAME)
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--supervisor-script", type=Path, default=DEFAULT_SUPERVISOR)
+    parser.add_argument(
+        "--context-limit",
+        default=(os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT") or "200000").strip() or "200000",
+        help="Context token cap passed to WEB_SUPERVISOR_CONTEXT_LIMIT (default: %(default)s)",
+    )
     parser.add_argument("--remove", action="store_true", help="remove the web-supervisor entry")
     parser.add_argument("--check", action="store_true", help="only verify the entry; exit 1 when missing")
     parser.add_argument("--dry-run", action="store_true", help="print the result without writing")
@@ -199,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"removed web-supervisor from {config_path} (backup: {backup})")
         return 0
 
-    entry = build_entry(args.python, supervisor_script)
+    entry = build_entry(args.python, supervisor_script, context_limit=args.context_limit)
     previous = servers.get(args.server_name)
     changed = previous != entry
     servers[args.server_name] = entry

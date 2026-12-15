@@ -38,7 +38,8 @@ except ImportError:
     Image = None  # type: ignore[assignment]
     ImageOps = None  # type: ignore[assignment]
 
-LOG_DIR = Path(os.environ.get("MCP_SUPERASSISTANT_DIR", "") or (Path.home() / "mcp-superassistant"))
+_CUSTOM_BASE_DIR = (os.environ.get("MCP_SUPERASSISTANT_DIR") or "").strip()
+LOG_DIR = Path(_CUSTOM_BASE_DIR).expanduser() if _CUSTOM_BASE_DIR else (Path.home() / "mcp-superassistant")
 LOG_FILE = LOG_DIR / "webcodex-media-facade.log"
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
 TELEMETRY_MAX_BYTES = 20 * 1024 * 1024
@@ -893,6 +894,8 @@ class UpstreamClient:
     """Thread-safe Streamable HTTP client for upstream WebCodex MCP."""
 
     def __init__(self) -> None:
+        if httpx is None:
+            raise RuntimeError("Missing dependency 'httpx' for WebCodex facade mode. Install requirements.txt or run with --bridge-only.")
         self._lock = threading.Lock()
         self._http = httpx.Client(timeout=httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0))
         self._session_id: str | None = None

@@ -1,24 +1,24 @@
 # Handoff: Antigravity Web Supervisor
 
 ## Session Metadata
-- Created: 2026-12-16 03:00 (+08:00)
+- Created: 2026-12-16 03:15 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: **v1.3.0** Unified Dual-Mode architecture shipped and verified; all **8/8 Mode State & Guard tests + 16/16 Hook tests + 17/17 Watch Worker tests + Direct MCP tests + Model Selection tests + 18/18 Extension VM tests** green (`agnix` 0 errors, `LEAK_COUNT=0`). Key v1.3.0 upgrades: zero-restart `direct`/`host` hot switching (`mcp/mode_state.py`), server-side least-privilege browser caller guard & bound-tab whitelist (`WEB_SUPERVISOR_CALLER=browser`), dual-tab 0-Token watcher (`watch_worker.py --mode direct`) with `waiting_for_peer` suppression and proactive 200K / 16:00 auto-wake, unified cross-host `skills/web-supervisor/SKILL.md`, `select_model` (`neon`/`carbon`/`hydrogen`), and fresh-auth `token_tap_main.js` + stale-RPC `tiktoken` fallback.
+- Status: **v1.3.1** Unified Dual-Mode hardened & audited; all test suites green (`test_mode_state.py`, `test_orchestrator_guard.py`, `test_watch_worker.py`, `test_direct_mcp.py`, `test_model_selection.py`, `test_supervisor_bridge.mjs`, `agnix` 0 errors, `LEAK_COUNT=0`). Includes v1.3.1 debug-audit fixes: fail-closed `load_mode_state` + lockfile/retry writes + fail-closed unbound browser guard, removing `web_wait_until_settled` from browser allowlist, fixing 16:00/PT daily reset loop & `director_error_loop` false alarms & `0.0 or 9999` bug, thread-safe token cache, fixing `findStopBtn` / `extract_media` / `publishStreamModel` / `select_model` Chat tab / `new_chat` reset validation / `background.js` site whitelist, and unifying docs/skills (`web-supervisor` + `web-orch`).
 
 ## Current State Summary
 
-`antigravity-web-supervisor` is a complete, standalone open-source package that lets **Google Antigravity** orchestrate, dispatch, and supervise logged-in **Google AI Studio Build** and **Google Gemini Web** tabs through an idempotently patched `MCP-SuperAssistant-G` (`v0.3.0`) browser extension and a loopback HTTP/SSE bridge (`127.0.0.1:17755`). All core capabilities — dual-channel orchestration (`8` MCP tools), Plan B v3 autonomous watchdog, AI Studio Build Global Custom Instructions read/write, Gemini native `+` menu tool switching (`Canvas`, `Deep Research`, `Google Search`, etc.), HD PDF/image multimodal file injection (zero Base64 text pollution), and the conversation-scoped 0%-coding Orchestrator Lock hook — are implemented, sanitized for portability (zero hardcoded user paths or secrets), and passing all automated unit/VM tests.
+`antigravity-web-supervisor` is a complete, standalone open-source package that lets any local MCP host (**Google Antigravity**, **DeepSeek Harness / DSH**, **Codex**) orchestrate, supervise, or hands-free host logged-in **Google AI Studio Build** and **Google Gemini Web** tabs through an idempotently patched `MCP-SuperAssistant-G` (`v0.3.0`) browser extension and a loopback HTTP/SSE bridge (`127.0.0.1:17755`). It exposes **9** MCP tools with zero-restart dual-mode switching (`direct` vs `host`) and fail-closed server-side least-privilege browser guards.
 
 ## Codebase Understanding
 
 ### Architecture Overview
 
 ```text
-Antigravity (Orchestrator + hooks/orchestrator_guard.py)
-   │  stdio JSON-RPC (8 web_* tools)
+Antigravity / DSH / Codex (Host + optional hooks/orchestrator_guard.py)
+   │  stdio JSON-RPC (9 web_* tools)
    ▼
-mcp/supervisor_mcp.py (stateless, stdlib-only, 140s max slice)
+mcp/supervisor_mcp.py (+ mcp/mode_state.py zero-restart guard + mcp/watch_worker.py)
    │  HTTP + X-Supervisor-Token (127.0.0.1:17755)
    ▼
 bridge/server.py (HTTP/SSE shared bridge + optional WebCodex HD PDF/Media facade)
@@ -39,8 +39,8 @@ MCP-SuperAssistant-G v0.3.0 patched by extension/patch_extension.mjs
 | `mcp/supervisor_mcp.py` | Stateless Antigravity stdio MCP server exposing 9 `web_*` tools (including `web_download_media`) | Pure stdlib (`ThreadPoolExecutor(max_workers=4)` + `_stdout_lock`). Caps `web_wait_until_settled` at `140s` (default `120s`) so calls never hit Antigravity's `180s` hard MCP timeout. Early-exits on `env_var_required`, `needs_rescue`, `quota_exhausted`, `circuit_breaker_tripped`, `stalled`. |
 | `extension/patch_extension.mjs` | Idempotent v0.3.0 patcher for upstream `MCP-SuperAssistant-G` (content script bundle + background service worker) | Accepts `--ext-dir` / `MCP_EXT_DIR`; creates pristine `.supervisor-backups/*.v0.3.0.bak` on first run; applies 18 exact-anchor patches and runs `node --check` on both outputs. |
 | `hooks/orchestrator_guard.py` | Conversation-scoped 0%-coding Orchestrator Lock for Antigravity (`hooks.json`) | Stores per-conversation state in `<artifactDirectoryPath>/scratch/orchestrator_mode.json`. **Critical invariant**: `PreToolUse` and `Stop` MUST always return `{"decision": "allow"}` (never `{}`) when permitting. |
-| `skills/web-worker-supervisor/SKILL.md` | Antigravity Skill governing dual-channel dispatch, secondary-monitor layout, heartbeat wakeups, quota failover, and native web features | Must remain domain-agnostic and pass `agnix --target antigravity` with 0 errors. |
-| `skills/web-orch/SKILL.md` | Dual-mode `/web-orch` slash command skill (old-chat handoff + minimal launch prompt; new-chat lock + orchestrator launch) | Keeps launch prompts concise (5 mandatory items only) and passes `agnix --target antigravity` with 0 errors. |
+| `skills/web-supervisor/SKILL.md` | Unified cross-host dual-mode Skill (`direct` two-stage hands-free hosting + `host` mode + `HANDOFF.md` baton) | Domain-agnostic; passes `agnix --target antigravity` with 0 errors. |
+| `skills/web-orch/SKILL.md` | Dual-mode `/web-orch` slash command skill (old-chat handoff + minimal launch prompt; new-chat lock + `host` orchestrator launch) | Keeps launch prompts concise (5 mandatory items only) and passes `agnix --target antigravity` with 0 errors. |
 | `scripts/install.ps1` | Windows setup helper (pip deps, skills install, extension patch, tests, config snippet output) | Never silently overwrites user's existing `mcp_config.json` or `hooks.json`; prints merged snippets with resolved paths. |
 | `scripts/check_toolchain_updates.ps1` | Zero-rate-limit upstream version checker (GitHub `/releases/latest` HEAD redirect + npm registry) | Never auto-overwrites patched `MCP-SuperAssistant-G` even with `-AutoUpgrade`. |
 | `tests/test_supervisor_bridge.mjs` | 11 VM-isolated behavioral tests directly extracting `__mcpSupervisorHandleCmd` from patched extension bundle | Covers inspect/dispatch/draft guard, Plan B rescue, `.bubble` turn splitting, sentinel backtick stripping, Gemini UI chrome stripping, AI Studio `custom_instructions`, Gemini `.gem-menu` + decoy `主菜单` guard, `envVarRequired` Secrets prompt detection, Build `Max` & Gemini `Deep Think` switching, and `extract_media`. |
@@ -156,17 +156,20 @@ Run these from the repository root before and after any code changes:
 
 ```powershell
 # 1. Syntax checks
-python -m py_compile bridge/server.py mcp/supervisor_mcp.py hooks/orchestrator_guard.py scripts/analyze_telemetry.py tests/test_orchestrator_guard.py
+python -m py_compile bridge/server.py mcp/mode_state.py mcp/supervisor_mcp.py mcp/watch_worker.py hooks/orchestrator_guard.py scripts/enable_direct_mcp.py scripts/analyze_telemetry.py
 node --check extension/patch_extension.mjs
 node --check tests/test_supervisor_bridge.mjs
 
-# 2. Hook behavioral test suite (expected: 14/14 PASS)
+# 2. All Python unit test suites
+python tests/test_mode_state.py
 python tests/test_orchestrator_guard.py
+python tests/test_watch_worker.py
+python tests/test_direct_mcp.py
+python tests/test_model_selection.py
 
-# 3. Extension VM test suite (expected: 8/8 PASS; pass path to patched MCP-SuperAssistant-G)
+# 3. Extension VM test suite (pass path to patched MCP-SuperAssistant-G)
 node tests/test_supervisor_bridge.mjs --ext-dir "<path-to-patched-mcp-superassistant-g>"
 
 # 4. Skills lint check (expected: 0 errors, 0 warnings)
-agnix --target antigravity skills/web-worker-supervisor/SKILL.md
-agnix --target antigravity skills/web-orch/SKILL.md
+agnix --target antigravity skills
 ```

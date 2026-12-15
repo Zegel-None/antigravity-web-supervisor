@@ -41,6 +41,7 @@ const fnSource = cs.slice(sIdx, eIdx) + '\n;globalThis.__testHandle = __mcpSuper
 // Minimal DOM mock supporting querySelector/querySelectorAll/cloneNode/compareDocumentPosition
 class MockEl {
   constructor(tag, attrs = {}, text = '', children = []) {
+    this.nodeType = 1;
     this.tagName = tag.toUpperCase();
     this.attrs = { ...attrs };
     this.className = attrs.class || '';
@@ -197,7 +198,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
     Ir: () => siteMode !== 'gemini',
     Qn: () => siteMode === 'aistudio_build',
     od: () => { calls.od++; },
-    _d: () => stopBtn,
+    _d: () => Boolean(stopBtn),
     setTimeout,
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     File: class MockFile { constructor(parts, name, opts) { this.name = name; this.type = opts?.type; } },
@@ -651,7 +652,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
 {
   const tapPath = CS_PATH.replace(/index\.iife\.js$/, 'token_tap_main.js');
   const tapSrc = fs.readFileSync(tapPath, 'utf8');
-  const docEl = { dataset: {}, removeAttribute(k) { if (k === 'data-mcp-token-usage') delete this.dataset.mcpTokenUsage; } };
+  const docEl = { dataset: {}, removeAttribute(k) { if (k === 'data-mcp-token-usage') delete this.dataset.mcpTokenUsage; if (k === 'data-mcp-stream-model') delete this.dataset.mcpStreamModel; } };
   const sentReqs = [];
   function FakeXHR() { this._h = {}; this._hdrs = {}; }
   FakeXHR.prototype.open = function(m, u) { this._m = m; this._u = u; };
@@ -688,15 +689,15 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(parsed.model, 'models/gemini-4-hydrogen');
   assert.equal(parsed.appletId, '96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c');
 
-  // 2) Live StreamRunAgentTask finishes with fresh Authorization header -> refresh uses fresh header & fetches Turn 55 (>200K!)
+  // 2) Live StreamRunAgentTask finishes with fresh Authorization header -> refresh uses fresh header & prose model mention does NOT pollute mcpStreamModel (P0-6c)
   const xhr2 = new FakeXHR();
   xhr2.open('POST', 'https://alkalimakersuiteapplets.pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.applets.AppletGenerationService/StreamRunAgentTask');
   xhr2.setRequestHeader('Authorization', 'SAPISIDHASH FRESH_TOKEN');
   xhr2.send('["models/gemini-4-carbon"]');
   xhr2.readyState = 4;
-  xhr2.responseText = '["stream_without_usage_metadata"]';
+  xhr2.responseText = '["prose mentioning \\"models/gemini-2.5-flash\\" in code snippet"]';
   xhr2._h.loadend.call(xhr2);
-  assert.equal(docEl.dataset.mcpStreamModel, 'models/gemini-4-carbon');
+  assert.equal(JSON.parse(docEl.dataset.mcpStreamModel).model, 'models/gemini-4-carbon');
   assert.equal(sentReqs.length, 3, 'Expected auto read-only LoadCodeAssistantInteractionHistory refresh');
   const refreshXhr = sentReqs[2].req;
   assert.equal(refreshXhr._hdrs.Authorization, 'SAPISIDHASH FRESH_TOKEN', 'Refresh must use freshest Authorization header');
@@ -708,12 +709,14 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(parsed.promptTokens, 205500);
   assert.equal(parsed.stale, false);
 
-  // 2b) On mcp-token-tap-reset (in-app '+' new_chat), stale lastHistoryReq is dropped and dataset cleared
+  // 2b) On mcp-token-tap-reset (in-app '+' new_chat), stale lastHistoryReq & stream model are cleared
   assert.equal(typeof tapListeners['mcp-token-tap-reset'], 'function');
   tapListeners['mcp-token-tap-reset']();
   assert.equal(docEl.dataset.mcpTokenUsage, undefined);
-  // Re-seed usage for step 3 inspect check
+  assert.equal(docEl.dataset.mcpStreamModel, undefined);
+  // Re-seed usage + stream model for step 3 inspect check
   docEl.dataset.mcpTokenUsage = JSON.stringify(parsed);
+  docEl.dataset.mcpStreamModel = JSON.stringify({ model: 'models/gemini-4-carbon', appletId: '96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c', ts: Date.now() });
 
   // 3) Verify inspectNow reads exact server tokens (uncached+cached=205500) and flags contextHighRisk >= 200K
   const t1 = new MockEl('div', { class: 'chat-turn-container model' }, 'Done');
@@ -818,4 +821,56 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(modeBtn.clicked, 1);
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (18/18, with fresh-auth token tap & reset)!');
+// ---------- Test 19: P0-6b extract_media on Build ignores editor; P1-3 select_model switches Chat tab; P1-4 new_chat rejects non-reset ----------
+{
+  // 19a. Build extract_media with includeCanvas=true ignores immersive-panel/code-editor
+  const fakeEditor = new MockEl('immersive-panel', {}, 'export function App() { return <div>Editor Code</div>; }');
+  const { handle: handleBuild, root: bRoot } = makeSandbox({ siteMode: 'aistudio_build' });
+  bRoot.appendChild(fakeEditor);
+  const emRes = await handleBuild('extract_media', { includeCanvas: true, maxItems: 4 });
+  assert.equal(emRes.ok, true);
+  assert.equal(emRes.count, 0, 'Build extract_media must not mis-export editor panel as Gemini Canvas');
+
+  // 19b. Build select_model auto-clicks 'Chat' tab when Settings opens on Integrations tab
+  const { handle: handleTab, root: tabRoot } = makeSandbox({ siteMode: 'aistudio_build' });
+  let selText = 'Gemini 4 Hydrogen';
+  const sBtn = new MockEl('button', { 'aria-label': '设置' }, '');
+  const dlg = new MockEl('div', { role: 'dialog' }, 'Integrations');
+  const chatTabBtn = new MockEl('button', { role: 'tab' }, 'Chat');
+  const selEl = new MockEl('mat-select', { 'aria-label': 'Select the model for chat' });
+  const valSpan = new MockEl('span', { class: 'mat-mdc-select-value-text' }, 'Gemini 4 Hydrogen');
+  Object.defineProperty(valSpan, 'textContent', { get: () => selText, configurable: true });
+  selEl.appendChild(new MockEl('div', { class: 'mat-mdc-select-trigger' }, ''));
+  selEl.appendChild(valSpan);
+  const optCarbon = new MockEl('mat-option', { role: 'option' }, 'Gemini 4 Carbon');
+  optCarbon.click = () => { optCarbon.clicked++; selText = 'Gemini 4 Carbon'; };
+  dlg.appendChild(chatTabBtn);
+  tabRoot.appendChild(sBtn);
+  sBtn.click = () => { sBtn.clicked++; tabRoot.appendChild(dlg); };
+  chatTabBtn.click = () => { chatTabBtn.clicked++; dlg.appendChild(selEl); tabRoot.appendChild(optCarbon); };
+  const smRes = await handleTab('intervene', { interveneAction: 'select_model', model: 'carbon' });
+  assert.equal(smRes.ok, true, JSON.stringify(smRes));
+  assert.equal(chatTabBtn.clicked, 1);
+  assert.equal(optCarbon.clicked, 1);
+
+  // 19c. new_chat returns ok=false when turnCountAfter >= turnCountBefore (did not actually reset)
+  const stuckTurn = new MockEl('div', { class: 'chat-turn-container model' }, 'Still here');
+  const stuckPlus = new MockEl('button', { 'aria-label': '新对话' }, '+');
+  const stuckChat = new MockEl('ms-code-assistant-chat', {}, '', [stuckPlus, stuckTurn]);
+  const stuckRoot = new MockEl('div', { id: 'root' }, '', [stuckChat]);
+  const stuckSb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://aistudio.google.com/apps/abc', pathname: '/apps/abc' },
+    document: { title: 'App', querySelector: (s) => stuckRoot.querySelector(s), querySelectorAll: (s) => stuckRoot.querySelectorAll(s), getElementsByTagName: () => new Array(50) },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    $e: () => false, pr: () => true, Ir: () => true,
+    setTimeout: (fn) => { fn(); return 0; },
+  };
+  vm.createContext(stuckSb);
+  vm.runInContext(fnSource, stuckSb);
+  const ncRes = await stuckSb.__testHandle('intervene', { interveneAction: 'new_chat' });
+  assert.equal(ncRes.ok, false);
+  assert.equal(ncRes.error, 'in_app_new_chat_did_not_reset');
+}
+
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (19/19, including P0/P1 regressions)!');

@@ -31,7 +31,7 @@ def main() -> int:
             "mcpServers": {
                 "webcodex": {
                     "type": "stdio",
-                    "command": "C:/Python315/python.exe",
+                    "command": "python",
                     "args": ["-u", "bridge/server.py"],
                 }
             },
@@ -45,7 +45,7 @@ def main() -> int:
         assert json.loads(cfg.read_text(encoding="utf-8")) == original
 
         # add the supervisor entry, preserving the webcodex entry and backup
-        res = _run(["--config", str(cfg), "--python", "C:/Python315/python.exe"])
+        res = _run(["--config", str(cfg), "--python", "python"])
         assert res.returncode == 0, res.stderr
         data = json.loads(cfg.read_text(encoding="utf-8"))
         servers = data["mcpServers"]
@@ -62,7 +62,7 @@ def main() -> int:
 
         # idempotent re-run does not create another entry or change the file
         before = cfg.read_text(encoding="utf-8")
-        res = _run(["--config", str(cfg), "--python", "C:/Python315/python.exe"])
+        res = _run(["--config", str(cfg), "--python", "python"])
         assert res.returncode == 0, res.stderr
         assert cfg.read_text(encoding="utf-8") == before
 
@@ -72,7 +72,7 @@ def main() -> int:
         cfg.write_text(json.dumps(stale, indent=2), encoding="utf-8")
         res = _run(["--config", str(cfg), "--check"])
         assert res.returncode == 1, res.stdout + res.stderr
-        res = _run(["--config", str(cfg), "--python", "C:/Python315/python.exe"])
+        res = _run(["--config", str(cfg), "--python", "python"])
         assert res.returncode == 0, res.stderr
         res = _run(["--config", str(cfg), "--check"])
         assert res.returncode == 0, res.stdout + res.stderr

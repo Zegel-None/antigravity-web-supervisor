@@ -205,7 +205,54 @@ def main() -> int:
         assert enriched["contextModel"] == "models/gemini-4-carbon", enriched
         assert enriched["contextModelSource"] == "ui_selected_model", enriched
 
-    print("ALL MODE STATE & GUARD TESTS PASSED (8/8)!")
+        # 9. Fail-closed on corrupted state file & fail-closed on unbound browser tabs (P0-1)
+        bad_file = Path(tmp) / "corrupted-mode.json"
+        bad_file.write_text("{not valid json", encoding="utf-8")
+        corrupted = mode_state.load_mode_state(bad_file)
+        assert corrupted["mode"] == "host" and corrupted.get("corrupted") is True, corrupted
+        assert mode_state.check_caller_permission("web_list_workers", {}, caller="browser", state=corrupted)["allowed"] is False
+
+        unbound_file = Path(tmp) / "unbound-mode.json"
+        mode_state.update_mode_state(mode="direct", clear_bound_tabs=True, path=unbound_file)
+        with mock.patch.dict(os.environ, {"WEB_SUPERVISOR_MODE_FILE": str(unbound_file), "WEB_SUPERVISOR_CALLER": "browser"}):
+            unb_disp = sup._handle_tool_call("web_dispatch_task", {"tab_id": 101, "prompt": "hi"})
+            assert unb_disp["ok"] is False and unb_disp["error"] == "bound_tabs_not_configured", unb_disp
+            unb_list = sup._handle_tool_call("web_list_workers", {})
+            assert unb_list["ok"] is True and unb_list["workerCount"] == 0 and unb_list.get("boundTabsMissing") is True, unb_list
+
+        # 10. Browser caller forbidden from calling blocking web_wait_until_settled (P0-2)
+        wait_perm = mode_state.check_caller_permission("web_wait_until_settled", {"tab_id": 202}, caller="browser", state=st)
+        assert wait_perm["allowed"] is False and wait_perm["error"] == "tool_forbidden_for_browser_caller", wait_perm
+
+        # 11. error_loop suppression for waiting director + 0.0s age handling (P0-4)
+        telem_0s = {"consecutiveTailErrors": 4, "lastToolCallAgeSec": 0.0}
+        diag_dir, _ = sup._classify_health(
+            {"ok": True, "mcpConnected": True, "state": "idle", "channelMode": "gemini"},
+            telem_0s,
+            peer_active_in_direct=True,
+        )
+        assert diag_dir == "waiting_for_peer", diag_dir
+        diag_err, _ = sup._classify_health(
+            {"ok": True, "mcpConnected": True, "state": "idle", "channelMode": "aistudio_build_app"},
+            telem_0s,
+            peer_active_in_direct=False,
+        )
+        assert diag_err == "error_loop", diag_err
+
+        # 12. Schema & contract consistency: supervise orchestrationMode dict, clear_project ok=False, invalid tab_id (P1-2/6/7)
+        with mock.patch.dict(os.environ, {"WEB_SUPERVISOR_MODE_FILE": str(state_file), "WEB_SUPERVISOR_CALLER": "host"}):
+            bad_tid = sup._handle_tool_call("web_close_worker", {"tab_id": 0})
+            assert bad_tid["ok"] is False and bad_tid["error"] == "invalid_tab_id", bad_tid
+            bool_tid = sup._handle_tool_call("web_close_worker", {"tab_id": True})
+            assert bool_tid["ok"] is False and bool_tid["error"] == "invalid_tab_id", bool_tid
+            with mock.patch.object(sup, "_rpc", return_value={"ok": False, "error": "dialog_not_found"}):
+                clr = sup._handle_tool_call("web_build_instructions", {"tab_id": 202, "action": "clear_project"})
+                assert clr["ok"] is False and clr["activeProjectCleared"] is False, clr
+            with mock.patch.object(sup, "_rpc", return_value={"ok": True, "channelMode": "aistudio_build_app", "state": "idle", "mcpConnected": True}):
+                sup_res = sup._handle_tool_call("web_supervise_worker", {"tab_id": 202})
+                assert isinstance(sup_res["orchestrationMode"], dict) and sup_res["orchestrationMode"]["mode"] == "direct", sup_res
+
+    print("ALL MODE STATE & GUARD TESTS PASSED (12/12)!")
     return 0
 
 

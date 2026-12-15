@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Automated behavioral tests for orchestrator_guard.py (9 scenarios)."""
+"""Automated behavioral tests for orchestrator_guard.py."""
 
 from __future__ import annotations
 
@@ -169,7 +169,14 @@ def main() -> None:
         assert "已为当前对话开启" in r_slash_on["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert invoke({"hookEventName": "PreToolUse", "conversationId": "c", "artifactDirectoryPath": art_c, "toolCall": {"name": "edit_file", "args": {"Path": "D:/proj/src/app.py"}}}).get("decision") == "deny"
 
-    print("ALL ORCHESTRATOR GUARD TESTS PASSED (16/16)!")
+        # 17. PowerShell $() subexpression inside Set-Content PLAN.md MUST be denied (P1-9)
+        r_subexpr = invoke({
+            "hookEventName": "PreToolUse", "conversationId": "c", "artifactDirectoryPath": art_c,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": 'Set-Content PLAN.md "$(Set-Content src/a.py x)"'}},
+        })
+        assert r_subexpr.get("decision") == "deny", f"Subexpression bypass must be denied, got {r_subexpr}"
+
+    print("ALL ORCHESTRATOR GUARD TESTS PASSED (17/17)!")
 
 
 if __name__ == "__main__":

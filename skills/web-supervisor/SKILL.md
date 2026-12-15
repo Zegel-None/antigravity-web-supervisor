@@ -44,7 +44,7 @@ web_intervene(
 
 When the browser proxy runs with `WEB_SUPERVISOR_CALLER=browser`:
 - In **`host` mode**: ALL browser-side `web-supervisor.*` calls are immediately hard-blocked (`direct_channel_disabled_in_host_mode`).
-- In **`direct` mode**: Browser callers are restricted to the bound `(directorTabId, workerTabId)` pair with least privilege (`list`, `dispatch` forced `async`, `supervise`, `wait`, and safe `intervene` actions). High-risk actions (`new_app`, `open/close` tabs, `reload_extension`, `set_mode`, local file attachments, and touching unbound/protected tabs) are hard-blocked server-side and reserved exclusively for the local host.
+- In **`direct` mode**: Browser callers are restricted to the bound `(directorTabId, workerTabId)` pair with least privilege (`list`, `dispatch` forced `async`, `supervise`, and safe `intervene` actions). Unbound state fails closed (browser cannot operate any tab until bound); high-risk/blocking actions (`web_wait_until_settled`, `new_app`, `open/close` tabs, `reload_extension`, `set_mode`, local file attachments, and touching unbound/protected tabs) are hard-blocked server-side and reserved exclusively for the local host.
 
 ---
 

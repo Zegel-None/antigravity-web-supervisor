@@ -67,9 +67,8 @@ flowchart LR
 - **随时解锁**：`临时放行本地修改`（单轮临时放行，下一轮自动重新上锁）；`关闭网页编排模式`（永久关闭本对话锁定）。
 
 ### 4. 配套 Skills（`skills/`）
-- **`web-supervisor`（推荐统一主 Skill，全宿主通用）**：同时适用于 DSH / Codex / Antigravity，用同一份 Skill 管理 `direct`（两段式彻底托管）与 `host`（宿主主导）双模式、零重启切换、`HANDOFF.md` 换主脑接力、模型路由、200K 主动轮换与 16:00 切回 Build；不再需要删装多套冲突 Skill。
-- `web-orch`（Antigravity 斜杠命令 `/web-orch`）：双态启动器——在旧对话里自动按 `session-handoff` 写 `HANDOFF.md` + 生成极简新对话启动词；在新对话里直接触发物理编排锁并开工。
-- `web-worker-supervisor`：Antigravity 原有双通道详细调度手册（与 `web-supervisor` 互补兼容）。
+- **`web-supervisor`（唯一统一主 Skill，全宿主通用）**：同时适用于 DSH / Codex / Antigravity，用同一份 Skill 管理 `direct`（两段式彻底托管）与 `host`（宿主主导）双模式、零重启切换、`HANDOFF.md` 换主脑接力、模型路由、200K 主动轮换与 16:00 切回 Build；不再需要删装多套冲突 Skill。
+- `web-orch`（Antigravity 斜杠命令 `/web-orch`）：双态启动器——在旧对话里自动按 `session-handoff` 写 `HANDOFF.md` + 生成极简新对话启动词；在新对话里直接触发物理编排锁并按 `web-supervisor`（`host` 模式）开工。
 
 ### 5. 统一双模式热切与最小权限护栏（`mcp/mode_state.py` + 3006 代理）
 - **一套底座，零重启切换**：3006 代理永久挂载 `web-supervisor` 并设置 `WEB_SUPERVISOR_CALLER=browser`（通过 `scripts/enable_direct_mcp.py` 写入）；全局状态落在 `~/mcp-superassistant/supervisor-mode.json`（默认 `direct`）。
@@ -107,10 +106,10 @@ cd antigravity-web-supervisor
 .\scripts\install.ps1 -ExtensionDir "C:\Tools\mcp-superassistant-g"
 ```
 脚本会自动完成：
-1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
-2. 将 `web-worker-supervisor`、`web-orch`（`/web-orch` 斜杠命令）与 `web-channel-supervisor` 三个 Skill 安装到 `~/.gemini/config/skills/`；
+1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`、`tiktoken`）；
+2. 将统一的 `web-supervisor` 与 `web-orch`（`/web-orch` 斜杠命令）Skill 安装到 `~/.gemini/config/skills/`（传 `-Target dsh` 或 `-Target all` 时同步安装 `web-supervisor` 到 `~/.dsh/skills/`）；
 3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
-4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 18 项扩展 VM 单元测试 + 直连配置工具测试 + 模型选择测试；
+4. 运行模式与权限锁测试 + Hook 单元测试 + 哨兵单元测试 + 扩展 VM 单元测试 + 直连配置工具测试 + 模型选择测试；
 5. 输出带本机绝对路径的配置片段。
 
 完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
@@ -166,16 +165,17 @@ python scripts/enable_direct_mcp.py --config "$env:LOCALAPPDATA\mcp-superassista
 
 ```text
 ├── bridge/server.py                      # 127.0.0.1:17755 HTTP/SSE 桥 + WebCodex 高清 PDF/图片 MCP 门面
+├── mcp/mode_state.py                     # 零重启双模式状态机、fail-closed 权限锁与绑定白名单
 ├── mcp/supervisor_mcp.py                 # 无状态标准 stdio MCP Server (9 个 web_* 工具 + 200K 上下文守护)
-├── mcp/watch_worker.py                   # 0-Token 确定性后台哨兵 CLI（完成/异常/200K/心跳唤醒）
+├── mcp/watch_worker.py                   # 0-Token 确定性后台哨兵 CLI（单工位 & 直连双工位 --mode direct）
 ├── hooks/orchestrator_guard.py           # Antigravity 会话级防越权编排锁
 ├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁脚本 (Patch 1~9 + MAIN-world token tap)
 ├── docs/DEEPSEEK_ADAPTER_GUIDE.md        # 外部 Agent / 本地 DeepSeek 自主适配与自检指南
-├── docs/DIRECT_MCP_CHANNEL.md            # 网页直连 MCP 通道的配置、规则与验收
-├── skills/                               # Antigravity Skills (web-orch / web-worker-supervisor / web-channel-supervisor)
+├── docs/DIRECT_MCP_CHANNEL.md            # 网页直连 MCP 通道与零重启双模式的配置、权限与验收
+├── skills/                               # 统一 Skills (web-supervisor / web-orch)
 ├── config/                               # mcp_config / hooks / proxy 配置示例
 ├── scripts/                              # install.ps1 / enable_direct_mcp.py / check_toolchain_updates.ps1 / analyze_telemetry.py
-└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 18 项扩展 VM 测试 + 直连配置测试 + 模型选择测试
+└── tests/                                # 模式与权限锁 + Hook + 哨兵 + 扩展 VM + 直连配置 + 模型选择全量测试
 ```
 
 ---

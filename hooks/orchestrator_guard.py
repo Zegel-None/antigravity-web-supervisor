@@ -263,7 +263,7 @@ def _build_anchor_message(state: dict[str, Any], just_toggled: str = "") -> str:
         "AI Studio Build 遵循「一项目一 App」且两端（Build/Gemini）上下文上限均为 200K tokens：当 contextTokens>=200K 或 oomRisk=='high' 需轮换清上下文时，必须先写好最新 HANDOFF.md，再调用 web_intervene(action='new_session')（Build 内自动点应用内 '+' 开同应用空线程，严禁反复回 /apps 建新应用触发 CreateApplet 429；仅启动全新项目时用 action='new_app'）。"
         "若两者独立额度池均耗尽，必须立即停机落盘总账本并向人类汇报，绝不允许自己代写源码。"
         "严禁静默跳过任何工具报错/告警（包括 web_build_instructions 写入失败、Max 档位切换失败、扩展断连、密钥弹窗等）：遇到故障或被迫绕行必须明确报给人类。"
-        "长程等网页端干活时优先在后台挂 0-Token 哨兵（python watch_worker.py --tab-id <id> --max-minutes 25）等待完成/异常唤醒，避免主对话每几分钟自巡浪费上下文与 Token。"
+        "长程等网页端干活时优先在后台挂 0-Token 哨兵（单工位 `python mcp/watch_worker.py --tab-id <id> --max-minutes 25` 或直连双工位 `python mcp/watch_worker.py --mode direct --max-minutes 25`）等待完成/异常唤醒，避免主对话每几分钟自巡浪费上下文与 Token。"
         "如项目内存在 ORCHESTRATOR_MISSION.md，压缩后请优先读取它恢复进度与红线。"
         f"{worker_str}{goal_str}"
     )
@@ -409,7 +409,7 @@ def _handle_pre_tool_use(payload: dict[str, Any], spath: Path | None) -> dict[st
                 cmd,
                 re.IGNORECASE,
             )
-            if m_md and not re.search(r"[;&|]", cmd) and _is_allowed_doc_path(m_md.group(1), payload):
+            if m_md and not has_chain and _is_allowed_doc_path(m_md.group(1), payload):
                 return {"decision": "allow"}
             state["deniedThisTurn"] = True
             state["lastDeniedFile"] = "shell-write"

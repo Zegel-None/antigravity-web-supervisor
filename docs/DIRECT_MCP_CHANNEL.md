@@ -53,7 +53,7 @@ python scripts/enable_direct_mcp.py --config "C:\Users\<you>\AppData\Local\mcp-s
 python scripts/enable_direct_mcp.py --config "C:\Users\<you>\AppData\Local\mcp-superassistant-webcodex.json"
 ```
 
-脚本默认使用当前 Python 解释器。代理运行在另一个进程里，找不到 Python 时，用 `--python "C:\Python315\python.exe"` 指定绝对路径。
+脚本默认使用当前 Python 解释器。代理运行在另一个进程里，找不到 Python 时，用 `--python "<path-to-python>"` 指定绝对路径。
 
 写入后检查配置：
 
@@ -61,7 +61,7 @@ python scripts/enable_direct_mcp.py --config "C:\Users\<you>\AppData\Local\mcp-s
 python scripts/enable_direct_mcp.py --config "C:\Users\<you>\AppData\Local\mcp-superassistant-webcodex.json" --check
 ```
 
-`--check` 只有在条目名为 `web-supervisor` 且启动参数确实指向当前仓库的 `mcp/supervisor_mcp.py` 时才返回 0。条目存在但指向旧副本时返回 1 并打印 `STALE`。
+`--check` 只有在条目名为 `web-supervisor`、启动参数指向当前仓库的 `mcp/supervisor_mcp.py` 且 `env.WEB_SUPERVISOR_CALLER == "browser"` 时才返回 0。指向旧副本时返回 1 并打印 `STALE`，缺少 `caller=browser` 标记时返回 1 并打印 `STALE_CALLER`。
 
 需要回退时：
 
@@ -93,33 +93,30 @@ Server web-supervisor has 9 tools
 
 浏览器中的工具名带代理前缀。当前仓库提供 9 个：
 
-| 浏览器工具名 | 用途 |
-|---|---|
-| `web-supervisor.web_list_workers` | 列出标签页、状态、工具连接、上下文用量和近期遥测 |
-| `web-supervisor.web_dispatch_task` | 向指定标签页发送任务或消息；支持附本地文件、切换档位和运行模式 |
-| `web-supervisor.web_supervise_worker` | 读取指定标签页的最新回复、诊断、工具结果和待处理状态 |
-| `web-supervisor.web_wait_until_settled` | 分片等待指定标签页停止，单次最多 140 秒 |
-| `web-supervisor.web_intervene` | 干预标签页；`nudge`、`rescue`、`stop`、`reload`、`new_session`、`new_app`、`select_model` 等 |
-| `web-supervisor.web_open_worker` | 打开受控的 Gemini 或 AI Studio 标签页 |
-| `web-supervisor.web_close_worker` | 关闭标签页 |
-| `web-supervisor.web_build_instructions` | 读写 AI Studio Build 的全局自定义指令 |
-| `web-supervisor.web_download_media` | 下载页面生成的图片、视频、音频或 Canvas 内容到本地 |
+| 浏览器工具名 | 网页端权限（`WEB_SUPERVISOR_CALLER=browser`） | 用途 |
+|---|---|---|
+| `web-supervisor.web_list_workers` | `direct` 允许（仅返回已绑定工位对） | 列出已绑定标签页状态、工具连接、上下文用量和近期遥测 |
+| `web-supervisor.web_dispatch_task` | `direct` 允许（强制 `async`、禁本地附件、限已绑定标签页） | 向对方已绑定标签页异步发送任务或消息 |
+| `web-supervisor.web_supervise_worker` | `direct` 允许（限已绑定标签页） | 非阻塞读取对方标签页最新回复、诊断与工具结果 |
+| `web-supervisor.web_intervene` | `direct` 允许安全动作（限已绑定标签页；硬禁 `new_app` / `reload_extension` / `focus` / `set_mode`） | `nudge`、`rescue`、`stop`、`reload`、`new_session`、`select_model`、`start_research`、`dismiss_alert`、`get_mode` |
+| `web-supervisor.web_wait_until_settled` | **网页端硬禁止**（仅宿主可用） | 防止两个网页互相阻塞 140 秒造成死锁 |
+| `web-supervisor.web_open_worker` / `web_close_worker` | **网页端硬禁止**（仅宿主可用） | 打开/关闭受控标签页 |
+| `web-supervisor.web_build_instructions` | **网页端硬禁止**（仅宿主可用） | 读写 AI Studio Build 全局自定义指令 |
+| `web-supervisor.web_download_media` | **网页端硬禁止**（仅宿主可用） | 下载页面生成媒体到本地磁盘 |
 
-完整参数、默认值和返回字段见 `docs/DEEPSEEK_ADAPTER_GUIDE.md` 的“9 工具速查”。`web_dispatch_task` 的 `wait_mode` 默认值按页面类型解析：AI Studio Build 通常得到 `async`，Gemini 通常是 `sync`。网页之间互调时，两个方向都显式写 `wait_mode="async"`。
+完整参数、默认值和返回字段见 `docs/DEEPSEEK_ADAPTER_GUIDE.md` 的“9 工具速查”。切到 `host` 模式时，以上所有工具对网页端均立即硬拒绝（无需重启 3006）。
 
 ### 两个网页直接互调
 
-1. 双方先各自调用 `web-supervisor.web_list_workers`，找到对方标签页的 `tabId`。不要凭标题猜测。
-2. 一方调用 `web-supervisor.web_dispatch_task`，把 `tab_id` 设为对方标签页，`prompt` 写任务或消息，并显式传 `wait_mode="async"`。
-3. 发送方结束本轮，不等待结果。
-4. 接收方处理完后，用同样的方法把结果发回发送方的 `tabId`，同样使用 `async`。
-5. 需要了解对方状态时，使用 `web-supervisor.web_supervise_worker` 或 `web-supervisor.web_list_workers`，不要通过宿主转发消息。
+1. 宿主先通过 `web_intervene(action="set_mode", mode="direct", director_tab_id=..., worker_tab_id=...)` 绑定工位白名单。
+2. 双方调用 `web-supervisor.web_list_workers`，获取已绑定的对方 `tabId`。
+3. 一方调用 `web-supervisor.web_dispatch_task`，把 `tab_id` 设为对方标签页并传 `wait_mode="async"`（服务端也会对网页端自动强制 `async`），然后结束本轮。
+4. 接收方处理完后，用同样方式把结果异步发回发送方的 `tabId`。
+5. 需要了解对方状态时，使用非阻塞的 `web-supervisor.web_supervise_worker` 或 `web-supervisor.web_list_workers`，不要通过宿主转发消息。
 
-同步调用会让页面的模型在工具调用中等待，另一方如果也在同步等待，双方都无法推进。互调场景只使用异步派发。
+## 网页端规则与服务端硬护栏
 
-## 网页端规则
-
-这些规则依赖调用方遵守，代码不会强制拦截。
+以下边界由 `mcp/mode_state.py` 在服务端强制拦截（同时提示词仍应写明以减少无效试错）：
 
 - 一个项目只使用一个 AI Studio App。`web_intervene` 的 `new_app` 会回到 `/apps` 创建新 App，只在明确启动全新项目时使用；已有项目严禁使用。需要新会话时，用 `new_session` 在同一个 App 内点 `+` 新对话。
 - 当前上下文达到 200K Token 或页面显示高 OOM 风险时，先写或更新 `HANDOFF.md`，再在同一个 App 内用 `new_session` 换新会话，然后把新会话指向交接文件。不要把新任务继续塞进旧会话。
@@ -193,11 +190,10 @@ web_intervene(action="select_model", model="neon"|"carbon"|"hydrogen")；日常�
 
 `scripts/enable_direct_mcp.py` 会在 3006 代理的 `web-supervisor` 配置中自动注入环境变量 `WEB_SUPERVISOR_CALLER=browser`，而宿主端默认为 `host`。运行模式保存在 `~/mcp-superassistant/supervisor-mode.json`（默认 `direct`），宿主可通过 `web_intervene(action="set_mode", mode="direct"|"host", director_tab_id=..., worker_tab_id=..., handoff_path=...)` 毫秒级切换，无需重启代理或扩展：
 
-- **`host` 模式**：服务端立即硬拦截所有浏览器端 `web-supervisor.*` 调用（返回 `direct_channel_disabled_in_host_mode`）。
-- **`direct` 模式**：服务端硬实施最小权限与绑定白名单：
-  - 仅放行 `web_list_workers`、`web_dispatch_task`（强制 `wait_mode="async"` 防死锁、禁止 `file_paths`/`image_paths` 读本地盘）、`web_supervise_worker`、`web_wait_until_settled`、`web_intervene`（仅限 `nudge`/`rescue`/`stop`/`reload`/`new_session`/`select_model`/`start_research`/`dismiss_alert`/`get_mode`）。
-  - 硬拦截 `web_open_worker`、`web_close_worker`、`web_download_media`、`web_build_instructions`，以及 `new_app`、`reload_extension`、`focus`、`set_mode`。
-  - 绑定 `(directorTabId, workerTabId)` 后，浏览器端列表与操作严格隔离在已绑定的一对工作标签页内，无法看到或触碰受保护私人标签页。
+- **安全边界（`WEB_SUPERVISOR_CALLER=browser`）**：
+  - `host` 模式：服务端立即硬拦截所有浏览器端 `web-supervisor.*` 调用（返回 `direct_channel_disabled_in_host_mode`）；状态文件异常/损坏时采用 **fail-closed** 策略默认回落至 `host` 模式。
+  - `direct` 模式：仅放行 `web_list_workers`、`web_dispatch_task`（强制 `async`、禁本地附件）、`web_supervise_worker`、`web_intervene`（安全子动作）；硬拦截 `web_wait_until_settled`、`web_open_worker`、`web_close_worker`、`web_download_media`、`web_build_instructions` 及 `new_app`/`reload_extension`/`focus`/`set_mode`。
+  - 未绑定白名单时，网页端无法操作任何标签页（`bound_tabs_not_configured`）且 `web_list_workers` 返回空列表；绑定 `(directorTabId, workerTabId)` 后，浏览器端严格隔离在该工作对内。
 
 请仍保持 3006 与 17755 仅绑定本机回环（`127.0.0.1`），不暴露至局域网或公网。
 

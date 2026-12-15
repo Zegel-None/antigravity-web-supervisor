@@ -132,9 +132,9 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "thinking_level": {
                     "type": "string",
-                    "enum": ["auto", "default", "plan", "max", "deep_think", "thinking", "pro", "flash", "neon"],
+                    "enum": ["auto", "default", "plan", "max", "deep_think", "thinking", "pro", "flash", "fast", "neon"],
                     "default": "auto",
-                    "description": "Optional generation/reasoning mode to switch before sending. On a brand-new AI Studio Build landing page (/apps), 'auto' automatically enables 'max' mode so new apps start at full power (pass 'default' or 'plan' explicitly to override). On Gemini Web supports 'deep_think'/'thinking'/'pro'/'flash'/'neon'.",
+                    "description": "Optional generation/reasoning mode to switch before sending. On a brand-new AI Studio Build landing page (/apps), 'auto' automatically enables 'max' mode so new apps start at full power (pass 'default' or 'plan' explicitly to override). On Gemini Web supports 'deep_think'/'thinking'/'pro'/'flash'/'fast'/'neon'.",
                 },
                 "append_sentinel": {
                     "type": "boolean",
@@ -241,6 +241,7 @@ TOOLS: list[dict[str, Any]] = [
             "'rescue' (immediately execute stalled tool cards / submit stuck composer / batch-insert un-inserted results), "
             "'stop' (click native Stop generating button), "
             "'reload' (reload an unresponsive/frozen tab), "
+            "'reload_extension' (host-only: reload the browser extension service worker; confirm tabs are idle first), "
             "'new_session' (RECOMMENDED for same-project context reset/OOM rotation: on an AI Studio Build project app /apps/<id>, clicks the in-app '+' New chat button to start a clean 0-context chat thread INSIDE the same project app without calling CreateApplet 429; on Gemini Web, navigates in-place to /app. ALWAYS write/update HANDOFF.md BEFORE calling!), "
             "'new_app' (navigate AI Studio Build tab in-place to /apps to create ONE brand-new dedicated App; use ONLY when starting a brand-new project, NOT for context rotation inside an existing project), "
             "'start_research' (on Gemini Deep Research: click the '开始研究 / Start research' button after reviewing the proposed research plan), "
@@ -264,7 +265,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "enum": ["neon", "carbon", "hydrogen"],
+                    "enum": list(mode_state.VALID_MODELS),
                     "description": "Required when action='select_model': underlying Gemini model to select. Use neon for normal work, hydrogen only for repetitive mechanical work, and carbon for complex code, complex logic, or long-horizon reasoning.",
                 },
                 "mode": {
@@ -524,10 +525,7 @@ def _parse_iso_ts(raw_ts: Any) -> float | None:
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     try:
-        dt = datetime.datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            return dt.timestamp()
-        return dt.timestamp()
+        return datetime.datetime.fromisoformat(s).timestamp()
     except Exception:
         return None
 
@@ -647,10 +645,39 @@ def _looks_like_quota_exhausted(inspect_data: dict[str, Any]) -> bool:
     return any(p in low for p in QUOTA_LIMIT_PHRASES)
 
 
-CONTEXT_TOKEN_LIMIT = int(os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT", "200000"))
+CONTEXT_TOKEN_LIMIT = int((os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT") or "200000").strip() or "200000")
+_token_lock = threading.Lock()
 _CONTEXT_TOKEN_CACHE: dict[tuple[int, str, str], tuple[int, str]] = {}
 _TIKTOKEN_ENC: Any = None
 _TIKTOKEN_CHECKED = False
+
+
+def _telemetry_age_lt(telemetry: dict[str, Any], max_age_sec: float) -> bool:
+    """Safely check lastToolCallAgeSec < max_age_sec without treating 0.0 as falsy."""
+    age = telemetry.get("lastToolCallAgeSec")
+    if age is None or isinstance(age, bool):
+        return False
+    try:
+        return float(age) < max_age_sec
+    except (TypeError, ValueError):
+        return False
+
+
+def _require_positive_tab_id(args: dict[str, Any]) -> int | None:
+    return mode_state.parse_opt_tab_id(args.get("tab_id"))
+
+
+def _build_orchestration_summary(mstate: dict[str, Any], caller: str) -> dict[str, Any]:
+    return {
+        "mode": mstate["mode"],
+        "caller": caller,
+        "boundTabs": mstate["boundTabs"],
+        "halfBound": mode_state.is_half_bound(mstate),
+        "handoffPath": mstate["handoffPath"],
+        "buildQuotaExhaustedAt": mstate["buildQuotaExhaustedAt"],
+        "buildDailyResetReady": mode_state.has_passed_next_daily_reset(mstate["buildQuotaExhaustedAt"]),
+        "corrupted": bool(mstate.get("corrupted", False)),
+    }
 
 
 def _count_tokens_text(text: str) -> tuple[int | None, str]:
@@ -685,18 +712,21 @@ def _count_tokens_text(text: str) -> tuple[int | None, str]:
         except Exception:
             pass
 
-    if not _TIKTOKEN_CHECKED:
-        _TIKTOKEN_CHECKED = True
-        try:
-            import tiktoken  # type: ignore
+    with _token_lock:
+        if not _TIKTOKEN_CHECKED:
+            try:
+                import tiktoken  # type: ignore
 
-            _TIKTOKEN_ENC = tiktoken.get_encoding("o200k_base")
-        except Exception:
-            _TIKTOKEN_ENC = None
+                _TIKTOKEN_ENC = tiktoken.get_encoding("o200k_base")
+            except Exception:
+                _TIKTOKEN_ENC = None
+            finally:
+                _TIKTOKEN_CHECKED = True
+        enc = _TIKTOKEN_ENC
 
-    if _TIKTOKEN_ENC is not None:
+    if enc is not None:
         try:
-            return (len(_TIKTOKEN_ENC.encode(text, disallowed_special=())), "local_tiktoken_o200k")
+            return (len(enc.encode(text, disallowed_special=())), "local_tiktoken_o200k")
         except Exception:
             pass
 
@@ -717,6 +747,29 @@ def _reconcile_selected_model(inspect_data: dict[str, Any]) -> None:
         inspect_data["contextModelSource"] = "ui_selected_model"
     elif rpc_model:
         inspect_data.setdefault("contextModelSource", "aistudio_server_rpc")
+
+
+def _apply_counted_tokens(
+    inspect_data: dict[str, Any],
+    tok: int,
+    src: str,
+    rpc_val: int | None,
+    rpc_stale: bool,
+) -> None:
+    """Single source of truth for merging local/API token counts with (possibly stale) RPC counts."""
+    if rpc_val is not None:
+        if rpc_stale or (tok > int(rpc_val * 1.35) and (tok - rpc_val) >= 12000):
+            inspect_data["contextRpcStale"] = True
+            inspect_data["contextRpcRawTokens"] = rpc_val
+            inspect_data["contextTokens"] = max(tok, rpc_val)
+            inspect_data["contextTokenSource"] = f"{src}_rpc_stale_fallback"
+        else:
+            inspect_data["contextTokens"] = rpc_val
+            inspect_data["contextTokenSource"] = "aistudio_server_rpc"
+    else:
+        inspect_data["contextTokens"] = tok
+        inspect_data["contextTokenSource"] = src
+    inspect_data["contextHighRisk"] = int(inspect_data["contextTokens"]) >= CONTEXT_TOKEN_LIMIT
 
 
 def _enrich_context_tokens(
@@ -764,20 +817,11 @@ def _enrich_context_tokens(
         return inspect_data
 
     cache_key = (int(tab_id), url, text_hash)
-    if cache_key in _CONTEXT_TOKEN_CACHE:
-        tok, src = _CONTEXT_TOKEN_CACHE[cache_key]
-        if rpc_val is not None:
-            if rpc_stale and (tok >= rpc_val or (tok - rpc_val) >= 12000):
-                inspect_data["contextRpcRawTokens"] = rpc_val
-                inspect_data["contextTokens"] = tok
-                inspect_data["contextTokenSource"] = f"{src}_rpc_stale_fallback"
-            else:
-                inspect_data["contextTokens"] = max(tok, rpc_val) if rpc_stale else rpc_val
-                inspect_data["contextTokenSource"] = f"{src}_rpc_stale_fallback" if (rpc_stale and tok > rpc_val) else "aistudio_server_rpc"
-        else:
-            inspect_data["contextTokens"] = tok
-            inspect_data["contextTokenSource"] = src
-        inspect_data["contextHighRisk"] = int(inspect_data["contextTokens"]) >= CONTEXT_TOKEN_LIMIT
+    with _token_lock:
+        cached = _CONTEXT_TOKEN_CACHE.get(cache_key)
+    if cached is not None:
+        tok, src = cached
+        _apply_counted_tokens(inspect_data, tok, src, rpc_val, rpc_stale)
         _reconcile_selected_model(inspect_data)
         inspect_data.pop("contextText", None)
         return inspect_data
@@ -801,21 +845,11 @@ def _enrich_context_tokens(
     if raw_text:
         tok, src = _count_tokens_text(raw_text)
         if tok is not None:
-            if len(_CONTEXT_TOKEN_CACHE) >= 64:
-                _CONTEXT_TOKEN_CACHE.pop(next(iter(_CONTEXT_TOKEN_CACHE)))
-            _CONTEXT_TOKEN_CACHE[cache_key] = (tok, src)
-            if rpc_val is not None:
-                if rpc_stale or (tok > int(rpc_val * 1.35) and (tok - rpc_val) >= 12000):
-                    inspect_data["contextRpcStale"] = True
-                    inspect_data["contextRpcRawTokens"] = rpc_val
-                    inspect_data["contextTokens"] = max(tok, rpc_val)
-                    inspect_data["contextTokenSource"] = f"{src}_rpc_stale_fallback"
-                else:
-                    inspect_data["contextTokens"] = rpc_val
-            else:
-                inspect_data["contextTokens"] = tok
-                inspect_data["contextTokenSource"] = src
-            inspect_data["contextHighRisk"] = int(inspect_data["contextTokens"]) >= CONTEXT_TOKEN_LIMIT
+            with _token_lock:
+                if len(_CONTEXT_TOKEN_CACHE) >= 64 and cache_key not in _CONTEXT_TOKEN_CACHE:
+                    _CONTEXT_TOKEN_CACHE.pop(next(iter(_CONTEXT_TOKEN_CACHE)), None)
+                _CONTEXT_TOKEN_CACHE[cache_key] = (tok, src)
+            _apply_counted_tokens(inspect_data, tok, src, rpc_val, rpc_stale)
         else:
             if rpc_val is not None:
                 inspect_data["contextTokens"] = rpc_val
@@ -912,7 +946,7 @@ def _classify_health(
             f"(lastEvent={last_event or 'unknown'}); page likely dropped generation silently. "
             "Call web_intervene(action='nudge', message='上一个工具结果已提交，请继续推进。') to resume.",
         )
-    if consec_err >= 3 and (telemetry.get("lastToolCallAgeSec") or 9999) < 300:
+    if not peer_active_in_direct and consec_err >= 3 and _telemetry_age_lt(telemetry, 300.0):
         return ("error_loop", f"{consec_err} consecutive WebCodex tool errors in recent telemetry; inspect errors and send a Debug nudge.")
     if sentinel == "BLOCKED":
         reason = inspect_data.get("sentinelReason") or "unspecified"
@@ -1081,7 +1115,7 @@ def _wait_loop(
         cur_results = int(snap.get("toolResultCount") or 0)
         cur_reply_len = int(snap.get("lastReplyLen") or 0)
 
-        active_now = state in ("generating", "tool_running", "waiting_insert", "plan_b_recovering")
+        active_now = state in ACTIVE_WORKER_STATES
         changed_from_base = (
             (base_turns >= 0 and cur_turns > base_turns)
             or (base_results >= 0 and cur_results > base_results)
@@ -1118,6 +1152,7 @@ def _wait_loop(
             sentinel = snap.get("sentinel")
             min_grace = min(settle_grace_sec, 4.0) if (saw_activity and sentinel in ("DONE", "BLOCKED")) else settle_grace_sec
             if (saw_activity or elapsed >= 15.0) and idle_dur >= min_grace:
+                snap = _enrich_context_tokens(tab_id, snap, fetch_if_missing=True)
                 telem = _read_telemetry_summary(15)
                 diag, rec = _classify_health(snap, telem)
                 return {
@@ -1135,12 +1170,15 @@ def _wait_loop(
                     "lastAssistantReply": snap.get("lastAssistantReply") or "",
                     "turnCount": cur_turns,
                     "oomRisk": snap.get("oomRisk"),
+                    "contextTokens": snap.get("contextTokens"),
+                    "contextTokenSource": snap.get("contextTokenSource"),
+                    "contextHighRisk": bool(snap.get("contextHighRisk")),
                     "watchdog": wd,
                     "telemetry": telem,
                 }
 
         if polls % 3 == 0 and elapsed >= 25.0:
-            if int(telem_live.get("consecutiveTailErrors") or 0) >= 4 and (telem_live.get("lastToolCallAgeSec") or 9999) < 120:
+            if int(telem_live.get("consecutiveTailErrors") or 0) >= 4 and _telemetry_age_lt(telem_live, 120.0):
                 return {
                     "ok": True,
                     "settled": False,
@@ -1156,6 +1194,7 @@ def _wait_loop(
                 }
 
         if elapsed >= timeout_sec:
+            snap = _enrich_context_tokens(tab_id, snap, fetch_if_missing=True)
             telem = _read_telemetry_summary(15)
             diag, rec = _classify_health(snap, telem)
             return {
@@ -1216,23 +1255,25 @@ def _is_director_waiting_for_active_peer(
     return False
 
 
-def _sync_build_quota_marker(item: dict[str, Any], diag: str, mstate: dict[str, Any]) -> None:
-    """Automatically track Build quota exhaustion timestamp so 16:00 daily reset failback works hands-free."""
+def _sync_build_quota_marker(item: dict[str, Any], diag: str, mstate: dict[str, Any]) -> dict[str, Any]:
+    """Automatically track Build quota exhaustion timestamp so daily reset failback works hands-free.
+    Returns the (possibly updated) mode state dictionary."""
     ch = str(item.get("channelMode") or "")
     if not ch.startswith("aistudio"):
-        return
+        return mstate
     try:
         cur_mark = str(mstate.get("buildQuotaExhaustedAt") or "").strip()
         if diag == "quota_exhausted" and not cur_mark:
-            mode_state.update_mode_state(
+            return mode_state.update_mode_state(
                 build_quota_exhausted_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                 updated_by="auto_quota_detector",
             )
-        elif diag in ("working", "done_sentinel", "done_oom_warning", "done_context_200k_warning") and cur_mark:
+        if diag in ("working", "done_sentinel", "done_oom_warning", "done_context_200k_warning") and cur_mark:
             if mode_state.has_passed_next_daily_reset(cur_mark):
-                mode_state.update_mode_state(build_quota_exhausted_at="", updated_by="auto_quota_reset")
+                return mode_state.update_mode_state(build_quota_exhausted_at="", updated_by="auto_quota_reset")
     except Exception:
         pass
+    return mstate
 
 
 def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1243,15 +1284,25 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, **perm}
 
     if name == "web_list_workers":
+        bound_ids = mode_state.get_bound_tab_ids(mstate)
+        if caller == "browser" and not bound_ids:
+            return {
+                "ok": True,
+                "boundTabsMissing": True,
+                "hint": "尚未绑定直连工作标签页白名单，网页端暂不可查看标签页列表；请让本地宿主先执行 set_mode 绑定工位。",
+                "orchestrationMode": _build_orchestration_summary(mstate, caller),
+                "workerCount": 0,
+                "workers": [],
+                "recentTelemetry": _read_telemetry_summary(10),
+            }
         res = _rpc("list_workers", timeout_sec=15.0)
         if not res.get("ok"):
             return res
         telem = _read_telemetry_summary(10)
         workers = res.get("workers") if isinstance(res.get("workers"), list) else []
-        bound_ids = mode_state.get_bound_tab_ids(mstate)
         visible_workers = [
             w for w in workers
-            if isinstance(w, dict) and (caller != "browser" or not bound_ids or w.get("tabId") in bound_ids)
+            if isinstance(w, dict) and (caller != "browser" or w.get("tabId") in bound_ids)
         ]
         enriched = []
         for w in visible_workers:
@@ -1268,7 +1319,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 if item.get("responsive")
                 else ("offline_or_crashed", "Tab unresponsive; reload or open fresh tab.")
             )
-            _sync_build_quota_marker(item, diag, mstate)
+            mstate = _sync_build_quota_marker(item, diag, mstate)
             ch_hint = str(item.get("channelMode") or ("gemini" if str(item.get("site") or "").lower() == "gemini" else ""))
             item["recommendedProfile"] = _resolve_profile("auto", ch_hint)
             item["diagnosis"] = diag
@@ -1276,14 +1327,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             enriched.append(item)
         return {
             "ok": True,
-            "orchestrationMode": {
-                "mode": mstate["mode"],
-                "caller": caller,
-                "boundTabs": mstate["boundTabs"],
-                "handoffPath": mstate["handoffPath"],
-                "buildQuotaExhaustedAt": mstate["buildQuotaExhaustedAt"],
-                "buildDailyResetReady": mode_state.has_passed_next_daily_reset(mstate["buildQuotaExhaustedAt"]),
-            },
+            "orchestrationMode": _build_orchestration_summary(mstate, caller),
             "workerCount": len(enriched),
             "workers": enriched,
             "recentTelemetry": telem,
@@ -1299,11 +1343,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _rpc("open_worker", payload=payload, timeout_sec=20.0)
 
     if name == "web_close_worker":
-        tab_id = int(args["tab_id"])
+        tab_id = _require_positive_tab_id(args)
+        if tab_id is None:
+            return {"ok": False, "error": "invalid_tab_id"}
         return _rpc("close_worker", tab_id=tab_id, timeout_sec=10.0)
 
     if name == "web_build_instructions":
-        tab_id = int(args["tab_id"])
+        tab_id = _require_positive_tab_id(args)
+        if tab_id is None:
+            return {"ok": False, "error": "invalid_tab_id"}
         act = str(args.get("action") or "get").strip().lower()
         mode_preset = str(args.get("mode_preset") or "local_webcodex").strip().lower()
         default_univ = CLOUD_PUBLISH_APP_RULES if mode_preset == "cloud_publish_app" else DEFAULT_UNIVERSAL_BUILD_RULES
@@ -1314,7 +1362,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if act == "clear_project":
             univ = str(args.get("universal_rules") or default_univ).strip()
             res = _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": univ}, timeout_sec=18.0)
-            res["activeProjectCleared"] = True
+            res["activeProjectCleared"] = bool(res.get("ok"))
             res["modePreset"] = mode_preset
             return res
         if act == "set_project":
@@ -1334,7 +1382,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"unsupported_build_instructions_action:{act}"}
 
     if name == "web_supervise_worker":
-        tab_id = int(args["tab_id"])
+        tab_id = _require_positive_tab_id(args)
+        if tab_id is None:
+            return {"ok": False, "error": "invalid_tab_id"}
         recent_turns = int(args.get("recent_turns") or 3)
         telemetry_minutes = int(args.get("telemetry_minutes") or 10)
         inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
@@ -1344,22 +1394,18 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if mstate.get("mode") == "direct" and inspect_res.get("ok") and not inspect_res.get("busy"):
             bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
             wrk_tid = bt.get("workerTabId")
-            dir_tid = bt.get("directorTabId")
-            is_dir = (dir_tid is not None and tab_id == int(dir_tid)) or (
-                dir_tid is None and str(inspect_res.get("channelMode") or "") == "gemini"
-            )
-            if is_dir and wrk_tid is not None and int(wrk_tid) != tab_id:
+            if wrk_tid is not None and int(wrk_tid) != tab_id:
                 peer_snap = _rpc("inspect", tab_id=int(wrk_tid), payload={"summaryOnly": True}, timeout_sec=8.0)
                 if isinstance(peer_snap, dict) and peer_snap.get("ok"):
                     peer_snap["tabId"] = int(wrk_tid)
                     peer_snap["responsive"] = True
                     peer_active = _is_director_waiting_for_active_peer(tab_id, inspect_res, [peer_snap], mstate)
         diag, rec = _classify_health(inspect_res, telem, peer_active_in_direct=peer_active)
-        _sync_build_quota_marker(inspect_res, diag, mstate)
+        mstate = _sync_build_quota_marker(inspect_res, diag, mstate)
         return {
             "ok": bool(inspect_res.get("ok")),
             "tabId": tab_id,
-            "orchestrationMode": mstate["mode"],
+            "orchestrationMode": _build_orchestration_summary(mstate, caller),
             "diagnosis": diag,
             "recommendedAction": rec,
             "recommendedProfile": _resolve_profile("auto", str(inspect_res.get("channelMode") or "")),
@@ -1377,7 +1423,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         }
 
     if name == "web_dispatch_task":
-        tab_id = int(args["tab_id"])
+        tab_id = _require_positive_tab_id(args)
+        if tab_id is None:
+            return {"ok": False, "error": "invalid_tab_id"}
         raw_prompt = str(args.get("prompt") or "").strip()
         if not raw_prompt:
             return {"ok": False, "error": "empty_prompt"}
@@ -1420,7 +1468,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         }
         disp = _rpc("dispatch", tab_id=tab_id, payload=dispatch_payload, timeout_sec=28.0)
         if not disp.get("ok"):
-            return {"ok": False, "profile": profile, "dispatch": disp, "attachmentWarnings": file_errors}
+            return {"ok": False, "profile": profile, "dispatch": disp}
 
         req_wait = str(args.get("wait_mode") or "auto")
         wait_coerced = False
@@ -1440,13 +1488,16 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "profile": profile,
                 "tabId": tab_id,
                 "dispatch": disp,
-                "attachmentWarnings": file_errors,
                 "orchestratorHint": (
                     "直连消息已异步送达对方标签页，请结束本轮等待对方完成后自动回报。"
                     if caller == "browser"
                     else "任务已异步派发。保持编排者职责：用 watch_worker.py 或 web_supervise_worker 监督进度，勿在本地重复动手改代码。"
                 ),
-                "nextHint": "Use web_supervise_worker(tab_id) for status snapshots or web_wait_until_settled(tab_id) to monitor until completion.",
+                "nextHint": (
+                    "End your turn and wait for the peer callback, or use web_supervise_worker(tab_id) for non-blocking checks."
+                    if caller == "browser"
+                    else "Use web_supervise_worker(tab_id) for status snapshots or watch_worker.py to monitor at 0 token cost."
+                ),
             }
             if wait_coerced:
                 out_async["waitModeCoercedToAsync"] = True
@@ -1466,12 +1517,12 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
         wait_res["mode"] = "sync"
         wait_res["dispatch"] = disp
-        if file_errors:
-            wait_res["attachmentWarnings"] = file_errors
         return wait_res
 
     if name == "web_wait_until_settled":
-        tab_id = int(args["tab_id"])
+        tab_id = _require_positive_tab_id(args)
+        if tab_id is None:
+            return {"ok": False, "error": "invalid_tab_id"}
         req_profile = str(args.get("profile") or "auto")
         channel_mode = ""
         if req_profile == "auto":
@@ -1502,6 +1553,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "caller": caller,
                 "stateFile": str(mode_state.get_mode_state_path()),
                 **cur,
+                "halfBound": mode_state.is_half_bound(cur),
                 "buildDailyResetReady": mode_state.has_passed_next_daily_reset(cur.get("buildQuotaExhaustedAt", "")),
             }
         if action == "set_mode":
@@ -1527,6 +1579,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "caller": caller,
                 "stateFile": str(mode_state.get_mode_state_path()),
                 **updated,
+                "halfBound": mode_state.is_half_bound(updated),
                 "note": (
                     "已即时切换为直连模式（零重启生效）：网页端仅可操作已绑定工位对且高危动作受程序硬拦截。"
                     if updated["mode"] == "direct"
@@ -1535,9 +1588,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
         if action == "reload_extension":
             return _rpc("reload_extension", timeout_sec=10.0)
-        if args.get("tab_id") is None:
-            return {"ok": False, "error": "missing_tab_id", "action": action}
-        tab_id = int(args["tab_id"])
+        tab_id = _require_positive_tab_id(args)
+        if tab_id is None:
+            return {"ok": False, "error": "missing_or_invalid_tab_id", "action": action}
         if action == "reload":
             return _rpc("reload_worker", tab_id=tab_id, timeout_sec=20.0)
         if action == "new_session":
@@ -1548,8 +1601,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return _rpc("focus_worker", tab_id=tab_id, timeout_sec=10.0)
         if action == "select_model":
             model = str(args.get("model") or "").strip().lower()
-            if model not in ("neon", "carbon", "hydrogen"):
-                return {"ok": False, "error": "invalid_model", "allowed": ["neon", "carbon", "hydrogen"]}
+            if model not in mode_state.VALID_MODELS:
+                return {"ok": False, "error": "invalid_model", "allowed": list(mode_state.VALID_MODELS)}
             return _rpc(
                 "intervene",
                 tab_id=tab_id,
@@ -1576,7 +1629,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"unsupported_action:{action}"}
 
     if name == "web_download_media":
-        tab_id = int(args["tab_id"])
+        tab_id = _require_positive_tab_id(args)
+        if tab_id is None:
+            return {"ok": False, "error": "invalid_tab_id"}
         raw_dir = str(args.get("save_dir") or "").strip()
         if not raw_dir:
             return {"ok": False, "error": "missing_save_dir"}
@@ -1664,7 +1719,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
                 "result": {
                     "protocolVersion": client_proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "web-supervisor", "version": "1.3.0"},
+                    "serverInfo": {"name": "web-supervisor", "version": "1.3.1"},
                 },
             }
         )
@@ -1729,7 +1784,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
 
 def main() -> None:
     _log(
-        "supervisor_mcp.py v1.3.0 started (bridge="
+        "supervisor_mcp.py v1.3.1 started (bridge="
         + BRIDGE_BASE
         + ", caller="
         + mode_state.get_caller_role()

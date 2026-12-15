@@ -15,9 +15,17 @@ $OutputEncoding = $utf8NoBom
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $RepoSlash = $RepoRoot.Replace('\', '/')
-$GeminiConfigDir = Join-Path $env:USERPROFILE '.gemini\config'
+$HomeDir = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { $HOME }
+$GeminiConfigDir = Join-Path $HomeDir '.gemini\config'
 $AntigravitySkillsRoot = Join-Path $GeminiConfigDir 'skills'
-$DshSkillsRoot = Join-Path $env:USERPROFILE '.dsh\skills'
+$DshSkillsRoot = Join-Path $HomeDir '.dsh\skills'
+
+function Invoke-Checked([string]$Exe, [string[]]$ArgList) {
+  & $Exe @ArgList
+  if ($LASTEXITCODE -ne 0) {
+    throw "Command failed with exit code ${LASTEXITCODE}: $Exe $($ArgList -join ' ')"
+  }
+}
 
 if (-not ($InstallDeps -or $InstallSkills -or $PatchExtension -or $RunTests)) {
   $InstallDeps = $true
@@ -32,7 +40,7 @@ Write-Host "Target: $Target"
 
 if ($InstallDeps) {
   Write-Host "`n[1/4] Installing Python dependencies (requirements.txt)..." -ForegroundColor Yellow
-  python -m pip install -r (Join-Path $RepoRoot 'requirements.txt')
+  Invoke-Checked 'python' @('-m', 'pip', 'install', '-r', (Join-Path $RepoRoot 'requirements.txt'))
 }
 
 function Install-SkillFile([string]$skillName, [string]$destRoot) {
@@ -63,18 +71,18 @@ if ($PatchExtension) {
     throw 'Pass -ExtensionDir "<path-to-unpacked-MCP-SuperAssistant-G-v0.3.0>" when using -PatchExtension.'
   }
   Write-Host "`n[3/4] Patching MCP-SuperAssistant-G at $ExtensionDir..." -ForegroundColor Yellow
-  node (Join-Path $RepoRoot 'extension\patch_extension.mjs') --ext-dir $ExtensionDir
+  Invoke-Checked 'node' @((Join-Path $RepoRoot 'extension\patch_extension.mjs'), '--ext-dir', $ExtensionDir)
 }
 
 if ($RunTests) {
   Write-Host "`n[4/4] Running automated tests..." -ForegroundColor Yellow
-  python (Join-Path $RepoRoot 'tests\test_mode_state.py')
-  python (Join-Path $RepoRoot 'tests\test_orchestrator_guard.py')
-  python (Join-Path $RepoRoot 'tests\test_watch_worker.py')
-  python (Join-Path $RepoRoot 'tests\test_direct_mcp.py')
-  python (Join-Path $RepoRoot 'tests\test_model_selection.py')
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_mode_state.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_orchestrator_guard.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_watch_worker.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_direct_mcp.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_model_selection.py'))
   if (-not [string]::IsNullOrWhiteSpace($ExtensionDir)) {
-    node (Join-Path $RepoRoot 'tests\test_supervisor_bridge.mjs') --ext-dir $ExtensionDir
+    Invoke-Checked 'node' @((Join-Path $RepoRoot 'tests\test_supervisor_bridge.mjs'), '--ext-dir', $ExtensionDir)
   } else {
     Write-Host "  Skipped extension VM tests (pass -ExtensionDir to run test_supervisor_bridge.mjs)." -ForegroundColor DarkGray
   }
