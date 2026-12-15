@@ -16,7 +16,7 @@ You are the host-side channel supervisor. Keep the browser pages connected to `m
 
 ## Build model policy
 
-The AI Studio Build model is chosen in the page's `Select the model for chat` control. The `profile` and `thinking_level` arguments of `web_dispatch_task` do not change the underlying model. Check `contextModel` in `web_list_workers` before dispatching work, and switch the model in the AI Studio selector or rotate to a new chat when it does not match the task. New Build chats default to Gemini 4 Neon.
+The AI Studio Build model is chosen in the page's `设置` dialog under `Select the model for chat`. The `profile` and `thinking_level` arguments of `web_dispatch_task` do not change the underlying model. Check `contextModel` in `web_list_workers` before dispatching work, and select the target model in `设置 → Select the model for chat` when it does not match the task. Do not assume a new chat uses Gemini 4 Neon; this app's setting currently shows Gemini 4 Hydrogen. Verify `contextModel` after any rotation.
 
 - Use Gemini 4 Neon for daily work.
 - Use Gemini 4 Hydrogen only for repetitive, mechanical, low-judgment tasks.

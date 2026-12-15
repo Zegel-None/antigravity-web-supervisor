@@ -129,7 +129,7 @@ Server web-supervisor has 9 tools
 
 ### Build 模型选择
 
-AI Studio Build 的底层模型由页面上的 `Select the model for chat` 选择器设置。`web_dispatch_task` 的 `profile` 与 `thinking_level` 不改变这个模型。派发前用 `web_list_workers` 返回的 `contextModel` 核对当前会话的模型；模型和任务不匹配时，先在 AI Studio 页面切换，或者换到同 App 内的新会话。新建会话的默认项是 `Gemini 4 Neon`。
+AI Studio Build 的底层模型由 AI Studio Build 页面的 `设置` 对话框里的 `Select the model for chat` 下拉设置。`web_dispatch_task` 的 `profile` 与 `thinking_level` 不改变这个模型。派发前用 `web_list_workers` 返回的 `contextModel` 核对当前模型；模型和任务不匹配时，在 `设置 → Select the model for chat` 里实际选中目标模型。不要把新会话的模型自动当成 `Gemini 4 Neon`；本机当前这个 App 的设置显示为 `Gemini 4 Hydrogen`，切换后以 `contextModel` 为准。
 
 - 日常默认使用 `Gemini 4 Neon`。
 - 只用 `Gemini 4 Hydrogen` 执行重复、机械、判断量很小的任务。
