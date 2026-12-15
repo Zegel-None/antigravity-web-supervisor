@@ -897,8 +897,9 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       if(obj.appletId&&curApp&&obj.appletId!==curApp)return null;
       return {
         contextTokens:Math.round(obj.promptTokens),
+        contextUncachedTokens:typeof obj.uncachedInputTokens==="number"?Math.round(obj.uncachedInputTokens):null,
+        contextCachedTokens:typeof obj.cachedInputTokens==="number"?Math.round(obj.cachedInputTokens):null,
         contextOutputTokens:typeof obj.outputTokens==="number"?Math.round(obj.outputTokens):null,
-        contextThoughtTokens:typeof obj.thoughtTokens==="number"?Math.round(obj.thoughtTokens):null,
         contextModel:String(obj.model||""),
         contextTokenSource:"aistudio_server_rpc",
         contextTokenRpc:String(obj.rpc||""),
@@ -913,7 +914,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const maxChars=1500000;
     for(const n of (nodes||[])){
       let t="";
-      try{t=String(n.innerText||n.textContent||"");}catch{}
+      try{t=String(n.textContent||n.innerText||"");}catch{}
       if(!t)continue;
       totalChars+=t.length;
       const step=t.length>4000?Math.ceil(t.length/4000):1;
@@ -1098,8 +1099,9 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       domNodes,
       oomRisk,
       contextTokens,
+      contextUncachedTokens:serverTok?serverTok.contextUncachedTokens:null,
+      contextCachedTokens:serverTok?serverTok.contextCachedTokens:null,
       contextOutputTokens:serverTok?serverTok.contextOutputTokens:null,
-      contextThoughtTokens:serverTok?serverTok.contextThoughtTokens:null,
       contextModel:serverTok?serverTok.contextModel:"",
       contextTokenSource:serverTok?serverTok.contextTokenSource:null,
       contextTokenRpc:serverTok?serverTok.contextTokenRpc:"",
@@ -2473,11 +2475,20 @@ if (fs.existsSync(BG_BACKUP)) {
   if (window.__mcpTokenTapInstalled) return;
   window.__mcpTokenTapInstalled = true;
 
+  const HISTORY_RE = /alkalimakersuite.*LoadCodeAssistantInteractionHistory/i;
+  const STREAM_RE = /alkalimakersuite.*(?:StreamRunAgentTask|GenerateContent)/i;
   const RPC_RE = /alkalimakersuite.*(?:LoadCodeAssistantInteractionHistory|StreamRunAgentTask|GenerateContent)/i;
+  // Verified live against MakerSuiteService/LoadCodeAssistantInteractionHistory:
+  //   Turn 1: "models/gemini-4-hydrogen",null,["16141","133"]           -> uncached=16141, out=133, cached=0   (total=16141)
+  //   Turn 2: "models/gemini-4-hydrogen",null,["13871","23","2597"]     -> uncached=13871, out=23,  cached=2597 (total=16468)
+  //   Turn 47:"models/gemini-4-hydrogen",null,["21617","5459","129411"] -> uncached=21617, out=5459,cached=129411(total=151028)
   const PROTO_USAGE_RE = /"(models\\/[a-z0-9._-]+)"\\s*,\\s*(?:null|"[^"]*"|\\d+)\\s*,\\s*\\[\\s*"?(\\d{2,9})"?(?:\\s*,\\s*"?(\\d{1,9})"?(?:\\s*,\\s*"?(\\d{1,9})"?)?)?\\s*\\]/gi;
   const JSON_PROMPT_RE = /"promptTokenCount"\\s*:\\s*"?(\\d{2,9})"?/gi;
   const JSON_CAND_RE = /"candidatesTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
-  const JSON_THOUGHT_RE = /"thoughtsTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
+  const JSON_CACHED_RE = /"cachedContentTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
+
+  let lastHistoryReq = null;
+  let lastRefreshAt = 0;
 
   const currentAppletId = () => {
     try {
@@ -2488,16 +2499,23 @@ if (fs.existsSync(BG_BACKUP)) {
 
   const parseUsageFromText = (text, url) => {
     if (!text || text.length < 24) return null;
-    const scan = text.length > 120000 ? text.slice(-120000) : text;
+    const scan = text.length > 200000 ? text.slice(-200000) : text;
     let lastProto = null;
     PROTO_USAGE_RE.lastIndex = 0;
     let m;
     while ((m = PROTO_USAGE_RE.exec(scan)) !== null) {
-      const p = Number(m[2]);
-      const o = m[3] !== undefined ? Number(m[3]) : null;
-      const t = m[4] !== undefined ? Number(m[4]) : null;
-      if (Number.isFinite(p) && p >= 10 && p <= 5000000) {
-        lastProto = { model: m[1], promptTokens: p, outputTokens: o, thoughtTokens: t };
+      const uncached = Number(m[2]);
+      const outTok = m[3] !== undefined ? Number(m[3]) : null;
+      const cached = m[4] !== undefined ? Number(m[4]) : 0;
+      const totalPrompt = uncached + (Number.isFinite(cached) ? cached : 0);
+      if (Number.isFinite(totalPrompt) && totalPrompt >= 10 && totalPrompt <= 5000000) {
+        lastProto = {
+          model: m[1],
+          promptTokens: totalPrompt,
+          uncachedInputTokens: uncached,
+          cachedInputTokens: Number.isFinite(cached) ? cached : 0,
+          outputTokens: outTok,
+        };
       }
     }
     if (lastProto) {
@@ -2517,17 +2535,18 @@ if (fs.existsSync(BG_BACKUP)) {
     }
     if (lastPrompt !== null) {
       let lastCand = null;
-      let lastThought = null;
+      let lastCached = 0;
       JSON_CAND_RE.lastIndex = 0;
       while ((m = JSON_CAND_RE.exec(scan)) !== null) lastCand = Number(m[1]);
-      JSON_THOUGHT_RE.lastIndex = 0;
-      while ((m = JSON_THOUGHT_RE.exec(scan)) !== null) lastThought = Number(m[1]);
+      JSON_CACHED_RE.lastIndex = 0;
+      while ((m = JSON_CACHED_RE.exec(scan)) !== null) lastCached = Number(m[1]);
       const rpcMatch = String(url || '').match(/\\/([A-Za-z0-9_]+)(?:\\?|$)/);
       return {
         model: '',
         promptTokens: lastPrompt,
+        uncachedInputTokens: Math.max(0, lastPrompt - lastCached),
+        cachedInputTokens: lastCached,
         outputTokens: lastCand,
-        thoughtTokens: lastThought,
         appletId: currentAppletId(),
         rpc: rpcMatch ? rpcMatch[1] : 'MakerSuiteService',
         ts: Date.now(),
@@ -2543,26 +2562,83 @@ if (fs.existsSync(BG_BACKUP)) {
     } catch {}
   };
 
+  const refreshHistoryReadOnly = () => {
+    try {
+      if (!lastHistoryReq || !lastHistoryReq.url || !lastHistoryReq.body) return;
+      const curApp = currentAppletId();
+      if (lastHistoryReq.appletId && curApp && lastHistoryReq.appletId !== curApp) return;
+      const now = Date.now();
+      if (now - lastRefreshAt < 2500) return;
+      lastRefreshAt = now;
+      const req = new XMLHttpRequest();
+      req.__mcpInternalRefresh = true;
+      origOpen.call(req, lastHistoryReq.method || 'POST', lastHistoryReq.url, true);
+      if (lastHistoryReq.withCredentials) req.withCredentials = true;
+      for (const [k, v] of Object.entries(lastHistoryReq.headers || {})) {
+        try { origSetHeader.call(req, k, v); } catch {}
+      }
+      req.addEventListener('load', () => {
+        try {
+          if (req.status >= 200 && req.status < 300 && typeof req.responseText === 'string') {
+            const usage = parseUsageFromText(req.responseText, lastHistoryReq.url);
+            if (usage) publishUsage(usage);
+          }
+        } catch {}
+      });
+      origSend.call(req, lastHistoryReq.body);
+    } catch {}
+  };
+
   const origOpen = XMLHttpRequest.prototype.open;
+  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
   const origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function(method, url) {
-    try { this.__mcpTapUrl = String(url || ''); } catch {}
+    try {
+      this.__mcpTapMethod = String(method || 'POST');
+      this.__mcpTapUrl = String(url || '');
+      this.__mcpTapHeaders = {};
+    } catch {}
     return origOpen.apply(this, arguments);
   };
-  XMLHttpRequest.prototype.send = function() {
+  XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
     try {
-      if (this.__mcpTapUrl && RPC_RE.test(this.__mcpTapUrl)) {
+      if (this.__mcpTapHeaders && k) this.__mcpTapHeaders[String(k)] = String(v);
+    } catch {}
+    return origSetHeader.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function(body) {
+    try {
+      if (!this.__mcpInternalRefresh && this.__mcpTapUrl && RPC_RE.test(this.__mcpTapUrl)) {
         const tapUrl = this.__mcpTapUrl;
+        const isHistory = HISTORY_RE.test(tapUrl);
+        const isStream = STREAM_RE.test(tapUrl);
+        if (isHistory && typeof body === 'string' && body.length > 0 && body.length < 4096) {
+          lastHistoryReq = {
+            method: this.__mcpTapMethod || 'POST',
+            url: tapUrl,
+            headers: { ...(this.__mcpTapHeaders || {}) },
+            body,
+            withCredentials: !!this.withCredentials,
+            appletId: currentAppletId(),
+          };
+        }
+        let capturedInResp = false;
         const onDone = () => {
           try {
-            if (this.readyState !== 4 && this.readyState !== 3) return;
+            if (this.readyState !== 4) return;
             const txt = typeof this.responseText === 'string' ? this.responseText : '';
-            if (!txt) return;
-            const usage = parseUsageFromText(txt, tapUrl);
-            if (usage) publishUsage(usage);
+            if (txt) {
+              const usage = parseUsageFromText(txt, tapUrl);
+              if (usage) {
+                capturedInResp = true;
+                publishUsage(usage);
+              }
+            }
+            if (isStream && !capturedInResp) {
+              setTimeout(refreshHistoryReadOnly, 800);
+            }
           } catch {}
         };
-        this.addEventListener('load', onDone);
         this.addEventListener('loadend', onDone);
       }
     } catch {}
@@ -2581,6 +2657,7 @@ if (fs.existsSync(BG_BACKUP)) {
             res.clone().text().then((txt) => {
               const usage = parseUsageFromText(txt, reqUrl);
               if (usage) publishUsage(usage);
+              else if (STREAM_RE.test(reqUrl)) setTimeout(refreshHistoryReadOnly, 800);
             }).catch(() => {});
           } catch {}
         }).catch(() => {});

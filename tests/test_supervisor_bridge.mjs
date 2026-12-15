@@ -645,39 +645,61 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(dismissed, true);
 }
 
-// ---------- Test 15: Patch 9 token_tap_main.js parses real AI Studio RPC & inspect exposes 200K contextHighRisk ----------
+// ---------- Test 15: Patch 9 token_tap_main.js sums uncached+cached tokens, auto-refreshes after stream, & flags 200K ----------
 {
   const tapPath = CS_PATH.replace(/index\.iife\.js$/, 'token_tap_main.js');
   const tapSrc = fs.readFileSync(tapPath, 'utf8');
   const docEl = { dataset: {}, removeAttribute(k) { if (k === 'data-mcp-token-usage') delete this.dataset.mcpTokenUsage; } };
-  const handlers = {};
-  function FakeXHR() {}
-  FakeXHR.prototype.open = function() {};
-  FakeXHR.prototype.send = function() {};
-  FakeXHR.prototype.addEventListener = function(ev, fn) { handlers[ev] = fn; };
+  const sentReqs = [];
+  function FakeXHR() { this._h = {}; this._hdrs = {}; }
+  FakeXHR.prototype.open = function(m, u) { this._m = m; this._u = u; };
+  FakeXHR.prototype.setRequestHeader = function(k, v) { this._hdrs[k] = v; };
+  FakeXHR.prototype.addEventListener = function(ev, fn) { this._h[ev] = fn; };
+  FakeXHR.prototype.send = function(body) { sentReqs.push({ req: this, body }); };
   const tapSb = {
     window: {},
     document: { documentElement: docEl },
     location: { pathname: '/apps/96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c' },
     XMLHttpRequest: FakeXHR,
+    setTimeout: (fn) => { fn(); return 0; },
   };
   tapSb.window = tapSb;
   vm.createContext(tapSb);
   vm.runInContext(tapSrc, tapSb);
-  const xhr = new FakeXHR();
-  xhr.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/LoadCodeAssistantInteractionHistory');
-  xhr.send();
-  xhr.readyState = 4;
-  xhr.responseText = '[null,[[[[[null,"hi"]],"model"],null,1,1,"models/gemini-4-hydrogen",null,["16141","133"],"CA175"],[[[[[null,"OK"]],"model"],null,5,1,"models/gemini-4-hydrogen",null,["205432","23","2597"],"CA175"]]]';
-  handlers.load.call(xhr);
-  const parsed = JSON.parse(docEl.dataset.mcpTokenUsage);
-  assert.equal(parsed.promptTokens, 205432);
-  assert.equal(parsed.outputTokens, 23);
-  assert.equal(parsed.thoughtTokens, 2597);
+
+  // 1) Initial LoadCodeAssistantInteractionHistory (real Turn 47 triple: uncached=21617, out=5459, cached=129411 => 151028)
+  const xhr1 = new FakeXHR();
+  xhr1.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/LoadCodeAssistantInteractionHistory');
+  xhr1.setRequestHeader('x-goog-api-key', 'TEST');
+  xhr1.send('["96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c",100,null,null,null,"CA175"]');
+  xhr1.readyState = 4;
+  xhr1.responseText = '[null,[[[[[null,"hi"]],"model"],null,1,1,"models/gemini-4-hydrogen",null,["16141","133"],"CA175"],[[[[[null,"t47"]],"model"],null,47,1,"models/gemini-4-hydrogen",null,["21617","5459","129411"],"CA175"]]]';
+  xhr1._h.loadend.call(xhr1);
+  let parsed = JSON.parse(docEl.dataset.mcpTokenUsage);
+  assert.equal(parsed.uncachedInputTokens, 21617);
+  assert.equal(parsed.outputTokens, 5459);
+  assert.equal(parsed.cachedInputTokens, 129411);
+  assert.equal(parsed.promptTokens, 151028);
   assert.equal(parsed.model, 'models/gemini-4-hydrogen');
   assert.equal(parsed.appletId, '96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c');
 
-  // Verify inspectNow reads exact server tokens and flags contextHighRisk >= 200K
+  // 2) Live StreamRunAgentTask finishes without inline tokens -> auto read-only refresh fetches Turn 55 (>200K!)
+  const xhr2 = new FakeXHR();
+  xhr2.open('POST', 'https://alkalimakersuiteapplets.pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.applets.AppletGenerationService/StreamRunAgentTask');
+  xhr2.send('[...]');
+  xhr2.readyState = 4;
+  xhr2.responseText = '["stream_without_usage_metadata"]';
+  xhr2._h.loadend.call(xhr2);
+  assert.equal(sentReqs.length, 3, 'Expected auto read-only LoadCodeAssistantInteractionHistory refresh');
+  const refreshXhr = sentReqs[2].req;
+  refreshXhr.status = 200;
+  refreshXhr.readyState = 4;
+  refreshXhr.responseText = '[null,[[[[[null,"t55"]],"model"],null,55,1,"models/gemini-4-hydrogen",null,["25000","3200","180500"],"CA175"]]]';
+  refreshXhr._h.load.call(refreshXhr);
+  parsed = JSON.parse(docEl.dataset.mcpTokenUsage);
+  assert.equal(parsed.promptTokens, 205500);
+
+  // 3) Verify inspectNow reads exact server tokens (uncached+cached=205500) and flags contextHighRisk >= 200K
   const t1 = new MockEl('div', { class: 'chat-turn-container model' }, 'Done');
   const root = new MockEl('div', { id: 'root' }, '', [t1]);
   const sb = {
@@ -691,7 +713,9 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   vm.createContext(sb);
   vm.runInContext(fnSource, sb);
   const snap = await sb.__testHandle('inspect', { includeContextText: true });
-  assert.equal(snap.contextTokens, 205432);
+  assert.equal(snap.contextTokens, 205500);
+  assert.equal(snap.contextUncachedTokens, 25000);
+  assert.equal(snap.contextCachedTokens, 180500);
   assert.equal(snap.contextTokenSource, 'aistudio_server_rpc');
   assert.equal(snap.contextHighRisk, true);
   assert.equal(snap.contextLimitTokens, 200000);
