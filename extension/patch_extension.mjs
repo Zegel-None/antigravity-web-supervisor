@@ -965,9 +965,27 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         }
       }catch{}
     }
+    let quotaExhausted=!1;
+    let quotaMessage="";
+    try{
+      const QUOTA_CARD_RE=/reached\\s+your\\s+daily|daily\\s+(?:google\\s+ai\\s+ultra\\s+)?limit|link\\s+(?:an?\\s+)?api\\s+key\\s+to\\s+continue|quota\\s+exceeded|rate\\s+limit\\s+exceeded|每日限额|已达到.{0,24}(?:每日)?限额|关联\\s*API\\s*密钥即可继续|配额已用完|额度已用完|达到使用上限/i;
+      const qScope=root||document;
+      const qCands=Array.from(qScope.querySelectorAll('[class*="quota"], [class*="limit"], [class*="api-key"], [class*="upsell"], [class*="error"], [class*="banner"], [role="alert"], mat-card, section, div')).filter(el=>isVis(el)&&!el.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, .function-block, .function-results-panel"));
+      for(let i=qCands.length-1;i>=0;i--){
+        const el=qCands[i];
+        const ct=String(el.textContent||"").replace(/\\s+/g," ").trim();
+        if(ct.length>=12&&ct.length<=420&&QUOTA_CARD_RE.test(ct)){
+          if(lastBoundary&&!isAfter(el,lastBoundary)&&!el.closest('[role="alert"], [class*="banner"], [class*="quota"]'))continue;
+          quotaExhausted=!0;
+          quotaMessage=ct.slice(0,220);
+          break;
+        }
+      }
+    }catch{}
     let state="idle";
     if(runningExecCards>0||loadingPanels>0||(window.__mcpExecPending||0)>0)state="tool_running";
     else if(busy)state="generating";
+    else if(quotaExhausted)state="quota_exhausted";
     else if(envVarRequired)state="env_var_required";
     else if(pendingInsertButtons>0||composerHasResult)state="waiting_insert";
     else if(pendingExecCards>0)state="plan_b_recovering";
@@ -1023,12 +1041,14 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       sentinelReason,
       envVarRequired,
       envVarNames,
+      quotaExhausted,
+      quotaMessage,
       lastTurnRole,
       hasImmersivePanel:imm.hasImmersivePanel,
       immersiveTitle:imm.immersiveTitle,
       immersiveLen:imm.immersiveText.length,
-      lastReplyLen:lastAssistantReply.length,
-      lastReplyTail:lastAssistantReply.slice(-300)
+      lastReplyLen:quotaExhausted?(quotaMessage.length+14):lastAssistantReply.length,
+      lastReplyTail:quotaExhausted?(quotaMessage+" [daily limit]"):lastAssistantReply.slice(-300)
     };
     if(!(opts&&opts.summaryOnly)){
       out.recentTurns=recentTurns;

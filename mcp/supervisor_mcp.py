@@ -577,6 +577,8 @@ QUOTA_LIMIT_PHRASES = (
     "daily limit",
     "too many requests",
     "resource exhausted",
+    "每日限额",
+    "关联 api 密钥",
     "配额已用完",
     "额度已用完",
     "额度不足",
@@ -623,6 +625,19 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
         if isinstance(turns, list) and turns and isinstance(turns[-1], dict):
             last_turn_role = str(turns[-1].get("role") or "")
 
+    if inspect_data.get("quotaExhausted") or state == "quota_exhausted":
+        mode = str(inspect_data.get("channelMode") or "")
+        qmsg = str(inspect_data.get("quotaMessage") or "").strip()
+        suffix = f" ({qmsg})" if qmsg else ""
+        if mode == "gemini":
+            return (
+                "quota_exhausted",
+                f"Gemini Web quota/rate-limit detected{suffix}. If AI Studio Build is also exhausted, HARD STOP, save ORCHESTRATOR_MISSION.md, and report to human (NEVER code locally).",
+            )
+        return (
+            "quota_exhausted",
+            f"AI Studio Build daily quota exhausted{suffix}. Fail over remaining work to Gemini Web; if BOTH pools are exhausted, HARD STOP, save ORCHESTRATOR_MISSION.md, and report to human (NEVER code locally).",
+        )
     if inspect_data.get("envVarRequired") or state == "env_var_required":
         env_vars = inspect_data.get("envVarNames") if isinstance(inspect_data.get("envVarNames"), list) else []
         var_desc = ", ".join(str(v) for v in env_vars) if env_vars else "unspecified variable"
