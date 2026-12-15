@@ -33,7 +33,7 @@ if ($InstallDeps) {
 
 if ($InstallSkills) {
   Write-Host "`n[2/4] Installing Antigravity Skills to $SkillsDestRoot..." -ForegroundColor Yellow
-  foreach ($skillName in @('web-worker-supervisor', 'web-orch')) {
+  foreach ($skillName in @('web-worker-supervisor', 'web-orch', 'web-channel-supervisor')) {
     $src = Join-Path $RepoRoot "skills\$skillName\SKILL.md"
     $dstDir = Join-Path $SkillsDestRoot $skillName
     New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
@@ -56,6 +56,7 @@ if ($RunTests) {
   Write-Host "`n[4/4] Running automated tests..." -ForegroundColor Yellow
   python (Join-Path $RepoRoot 'tests\test_orchestrator_guard.py')
   python (Join-Path $RepoRoot 'tests\test_watch_worker.py')
+  python (Join-Path $RepoRoot 'tests\test_direct_mcp.py')
   if (-not [string]::IsNullOrWhiteSpace($ExtensionDir)) {
     node (Join-Path $RepoRoot 'tests\test_supervisor_bridge.mjs') --ext-dir $ExtensionDir
   } else {
@@ -79,4 +80,8 @@ Write-Host $hooksExample
 Write-Host "`n3) Start the loopback bridge (127.0.0.1:17755):" -ForegroundColor White
 Write-Host "   - With WebCodex proxy: point proxy config to $RepoSlash/bridge/server.py"
 Write-Host "   - Standalone bridge only: python `"$RepoRoot\bridge\server.py`" --bridge-only"
+
+Write-Host "`n4) Optional direct browser MCP channel (Gemini <-> AI Studio Build):" -ForegroundColor White
+Write-Host "   python `"$RepoRoot\scripts\enable_direct_mcp.py`" --config <MCP-SuperAssistant-proxy-config>"
+Write-Host "   Restart the proxy once, then see docs\DIRECT_MCP_CHANNEL.md." -ForegroundColor DarkGray
 Write-Host "`nDone." -ForegroundColor Green

@@ -2,7 +2,9 @@
 
 > 让 **Google Antigravity** 直接编排、派单并监督你浏览器里已登录的 **Google AI Studio Build** 与 **Google Gemini 网页端** —— 复用网页端订阅额度 + `MCP-SuperAssistant-G` 原生本地文件/终端能力，实现「Antigravity 纯编排 + 双网页干重活 + 异常自动兜底」。
 
-[English Documentation](./README_EN.md) | [外部 Agent / 本地 DeepSeek 自主适配指南](./docs/DEEPSEEK_ADAPTER_GUIDE.md)
+也可以把 `mcp/supervisor_mcp.py` 注册进浏览器 MCP 代理，让 **Gemini Web** 与 **Google AI Studio Build** 直接调用 `web-supervisor.*` 工具互相派活，宿主只监督通道。见 [直连 MCP 通道指南](./docs/DIRECT_MCP_CHANNEL.md)。
+
+[English Documentation](./README_EN.md) | [外部 Agent / 本地 DeepSeek 自主适配指南](./docs/DEEPSEEK_ADAPTER_GUIDE.md) | [直连 MCP 通道指南](./docs/DIRECT_MCP_CHANNEL.md)
 
 ---
 
@@ -69,6 +71,11 @@ flowchart LR
 ### 4. 配套 Antigravity Skills（`skills/`）
 - `web-orch`（斜杠命令 `/web-orch`）：双态启动器——在旧对话里自动按 `session-handoff` 写 `HANDOFF.md` + 生成极简新对话启动词；在新对话里直接触发物理编排锁、核验 `HANDOFF.md` 并开工。
 - `web-worker-supervisor`：双通道调度手册、副屏固定布局规范、定时唤醒巡检、双池额度切换与耗尽硬停机制、AI 间多模态沟通策略。
+- `web-channel-supervisor`：直连模式下的宿主侧通道监督，负责检查代理、桥和工位连接，做一次性规则引导与双向握手验收，不转发消息。
+
+### 5. 网页直连 MCP 通道（Gemini ↔ AI Studio Build）
+- 浏览器 MCP SuperAssistant 代理（SSE 3006）已支持聚合多个 MCP server。把 `mcp/supervisor_mcp.py` 注册为 `web-supervisor` 后，两个网页可以直接调用 `web-supervisor.web_*` 工具互相派活，不再由宿主转发消息。
+- `scripts/enable_direct_mcp.py` 负责把 server 安全合并进代理配置（保留 `webcodex`、自动备份、支持 `--check` / `--remove` / `--dry-run`）。按 [直连 MCP 通道指南](./docs/DIRECT_MCP_CHANNEL.md) 完成后，宿主只做通道健康巡检和一次性规则引导。
 
 ---
 
@@ -79,10 +86,11 @@ flowchart LR
 - **Node.js**：18+（用于运行扩展补丁与单元测试）
 - **浏览器扩展**：上游 [MCP-SuperAssistant-G](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G) **v0.3.0** 解压版（开发模式加载到 Edge 或 Chrome）
 - **Antigravity**：支持 `mcp_config.json`、`hooks.json` 与 `skills/` 的版本
+- **MCP SuperAssistant Proxy**（仅直连通道需要）：`@srbhptl39/mcp-superassistant-proxy@0.1.9`，SSE 端口 3006，并已配置至少一个本地 MCP server。
 
 ---
 
-## 快速开始（5 步上手）
+## 快速开始（6 步上手）
 
 ### 第 1 步：克隆仓库
 ```powershell
@@ -100,9 +108,9 @@ cd antigravity-web-supervisor
 ```
 脚本会自动完成：
 1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
-2. 将 `web-worker-supervisor` 与 `web-orch`（`/web-orch` 斜杠命令）两个 Skill 安装到 `~/.gemini/config/skills/`；
+2. 将 `web-worker-supervisor`、`web-orch`（`/web-orch` 斜杠命令）与 `web-channel-supervisor` 三个 Skill 安装到 `~/.gemini/config/skills/`；
 3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
-4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 16 项扩展 VM 单元测试；
+4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 16 项扩展 VM 单元测试 + 直连配置工具测试；
 5. 输出带本机绝对路径的配置片段。
 
 完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
@@ -115,7 +123,15 @@ cd antigravity-web-supervisor
   python bridge/server.py --bridge-only
   ```
 
-### 第 5 步：接入 Antigravity
+### 第 5 步：可选，开启网页直连 MCP 通道
+如果你希望 Gemini Web 与 AI Studio Build 两个页面直接调用 `web-supervisor` 工具互相派活：
+```powershell
+python scripts/enable_direct_mcp.py --config "$env:LOCALAPPDATA\mcp-superassistant-webcodex.json"
+# 重启一次 3006 代理，再查看代理日志和 17755 /supervisor/health
+```
+脚本会保留 `webcodex` 等已有 server 并生成配置备份。完整规则、工具全名和双向握手验收见 [直连 MCP 通道指南](./docs/DIRECT_MCP_CHANNEL.md)。宿主只监督通道健康，不转发消息。
+
+### 第 6 步：接入 Antigravity
 1. 将 [config/mcp_config.example.json](./config/mcp_config.example.json) 中的 `web-supervisor` 段合并到 `~/.gemini/config/mcp_config.json`（替换 `<PATH_TO_REPO>` 为本机路径）。
 2. *（推荐）* 将 [config/hooks.example.json](./config/hooks.example.json) 合并到 `~/.gemini/config/hooks.json`，启用会话级防越权编排锁。
 3. 重载 Antigravity MCP，在浏览器打开一个 AI Studio Build 标签页和/或一个 Gemini 标签页（建议双屏用户将两个网页左右并排放在副屏），然后在 Antigravity 里直接问：
@@ -155,10 +171,11 @@ cd antigravity-web-supervisor
 ├── hooks/orchestrator_guard.py           # Antigravity 会话级防越权编排锁
 ├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁脚本 (Patch 1~9 + MAIN-world token tap)
 ├── docs/DEEPSEEK_ADAPTER_GUIDE.md        # 外部 Agent / 本地 DeepSeek 自主适配与自检指南
-├── skills/                               # Antigravity Skills (web-orch / web-worker-supervisor)
+├── docs/DIRECT_MCP_CHANNEL.md            # 网页直连 MCP 通道的配置、规则与验收
+├── skills/                               # Antigravity Skills (web-orch / web-worker-supervisor / web-channel-supervisor)
 ├── config/                               # mcp_config / hooks / proxy 配置示例
-├── scripts/                              # install.ps1 / check_toolchain_updates.ps1 / analyze_telemetry.py
-└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 16 项扩展 VM 测试
+├── scripts/                              # install.ps1 / enable_direct_mcp.py / check_toolchain_updates.ps1 / analyze_telemetry.py
+└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 16 项扩展 VM 测试 + 直连配置测试
 ```
 
 ---
