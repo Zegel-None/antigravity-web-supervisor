@@ -161,12 +161,17 @@ const SKIP_DELIVERY_TARGET = `const H=typeof window<"u"?window.location.href:"",
 const SKIP_DELIVERY_REPLACEMENT = `const H=typeof window<"u"?window.location.href:"",Q=un(),ie=_e(),fe=_wd?!1:$e()&&!lh(A)||Qn()&&!If(A),`;
 replaceExact('Patch 6b-2 (Plan B-1 allow auto-delivery for watchdog executions)', SKIP_DELIVERY_TARGET, SKIP_DELIVERY_REPLACEMENT);
 
+// Patch 6b-3: Fix upstream _d() so AI Studio Build's in-app '+' new-chat header "Cancel" button never blocks submitForm/cP/uP or falsifies isPageBusy
+const STOP_DETECT_TARGET = `_d=o=>{const r=o??document.querySelector(Mc)??document;for(const e of r.querySelectorAll("button")){if(!e.isConnected||e.hidden||e.closest("[hidden]"))continue;const n=window.getComputedStyle(e);if(n.display==="none"||n.visibility==="hidden"||n.visibility==="collapse")continue;const a=(e.getAttribute("aria-label")||"").trim(),s=(e.textContent||"").trim();if(Ic.test(a)||Ic.test(s)||e.classList.contains("stop-button")||e.classList.contains("stop-generating"))return!0}return!1}`;
+const STOP_DETECT_REPLACEMENT = `_d=o=>{const r=o??document.querySelector(Mc)??document;const sc=(r&&r.querySelector&&r.querySelector(".input-container, .prompt-box-container, ms-prompt-box, footer"))||r;for(const e of sc.querySelectorAll("button")){if(!e.isConnected||e.hidden||e.closest("[hidden]"))continue;if(e.closest('mat-dialog-container, [role="dialog"], .cdk-overlay-pane, header, .chat-header, #mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, .function-block'))continue;const n=window.getComputedStyle(e);if(n.display==="none"||n.visibility==="hidden"||n.visibility==="collapse")continue;const a=(e.getAttribute("aria-label")||"").trim(),s=(e.textContent||"").trim();if(e.classList.contains("stop-button")||e.classList.contains("stop-generating")||/^(?:stop|停止|中止)/i.test(a)||/^(?:stop|停止|中止)/i.test(s)||/stop\\s*generat|cancel\\s*generat|停止生成|中止生成/i.test(a+" "+s))return!0}return!1}`;
+replaceExact('Patch 6b-3 (Fix _d stop detector to ignore in-app new-chat header Cancel button)', STOP_DETECT_TARGET, STOP_DETECT_REPLACEMENT);
+
 // Patch 6c: Plan B-1 + B-3 + B-4 - Global Autonomous Watchdog (orphaned cards, stuck results, 5-min idle alert)
 const FM_INIT_TARGET = `const Fm=()=>{if(typeof window>"u"||typeof document>"u"){Bt.debug("Function Call Renderer: Not running in a browser environment.");return}xR(),kM(),oM(),b2(),T2(),HO(),X.useCodeMirrorExtraction&&SR(),Hs(),X.function_result_selector&&X.function_result_selector.length>0&&Um(),dR(),ug(),X.function_result_selector&&X.function_result_selector.length>0&&yR(),gC(),Bt.debug("Function call renderer initialized with improved parameter extraction and streaming support.")}`;
 
 const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
   if(typeof window<"u"&&window.__mcpWatchdog)return;
-  const STOP_RE=/\\b(?:stop|cancel)\\b|停止|取消/i;
+  const STOP_RE=/\\bstop\\b|cancel\\s*generat|停止|中止/i;
   const TOOL_NAME_RE=/^(?:webcodex\\.[a-z0-9_]+|browser_[a-z0-9_]+|get_tool_schema|tool_lookup)$/;
   const SEND_SEL='button.send-button, ms-run-button button, button[aria-label*="Send" i], button[aria-label*="Run" i], button[aria-label*="Build" i], button[aria-label*="Submit" i], button[aria-label*="发送" i], button[aria-label*="提交" i], button[aria-label*="运行" i], button[type="submit"]';
   const TITLE_PREFIX="[⚠ MCP已停] ";
@@ -1628,6 +1633,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         try{if(typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("new-chat");}catch{}
       }
       try{if(document.documentElement)document.documentElement.removeAttribute("data-mcp-token-usage");}catch{}
+      try{if(typeof ve<"u"&&ve){if(typeof ve.clear==="function")ve.clear();else if(Array.isArray(ve.chips))ve.chips.length=0;}}catch{}
       return {
         ok:!0,
         mode:"in_app_new_chat",
@@ -2234,7 +2240,7 @@ if (fs.existsSync(BG_BACKUP)) {
           return;
         }
         if (action === "new_session") {
-          const isBuildApp = tabInfo.site === "AIStudio" && /\\/(?:app\\/)?apps\\/[^/?#]+/i.test(String(tabInfo.url || ""));
+          const isBuildApp = /^AI\\s*Studio$/i.test(String(tabInfo.site || "")) && /\\/(?:app\\/)?apps\\/[^/?#]+/i.test(String(tabInfo.url || ""));
           if (isBuildApp && !payload.forceNewApp && !payload.url) {
             const resp = await sendTabMsgTimeout(tabId, {
               type: "supervisor:cmd",

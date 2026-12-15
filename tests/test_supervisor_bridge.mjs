@@ -724,4 +724,33 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(snap.contextText, 'Done');
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (15/15)!');
+// ---------- Test 16: Patched _d() ignores in-app '+' header Cancel button & background new_session matches 'AI Studio' ----------
+{
+  const dStart = cs.indexOf('_d=o=>{');
+  assert.ok(dStart > 0, 'Patched _d=o=>{ not found in content bundle');
+  const dEnd = cs.indexOf(',hS=o=>', dStart);
+  assert.ok(dEnd > dStart, 'End of _d not found');
+  const dSrc = 'const ' + cs.slice(dStart, dEnd) + '; globalThis.__testD = _d;';
+  const headerCancel = new MockEl('button', { 'aria-label': 'Cancel' }, 'Cancel');
+  const header = new MockEl('div', { class: 'chat-header' }, '', [headerCancel]);
+  const sendBtn = new MockEl('button', { 'aria-label': 'Send', class: 'send-button' }, '');
+  const inputBox = new MockEl('div', { class: 'input-container' }, '', [sendBtn]);
+  const chat = new MockEl('ms-code-assistant-chat', {}, '', [header, inputBox]);
+  const sb = {
+    Mc: 'ms-code-assistant-chat, ms-applet-generator-form',
+    document: { querySelector: (s) => chat.querySelector(s) || (s.includes('ms-code-assistant-chat') ? chat : null) },
+    window: { getComputedStyle: () => ({ display: 'inline-flex', visibility: 'visible' }) },
+  };
+  vm.createContext(sb);
+  vm.runInContext(dSrc, sb);
+  // Header "Cancel" button MUST NOT trigger _d() === true
+  assert.equal(sb.__testD(chat), false);
+  // Genuine stop-generating button inside .input-container MUST trigger _d() === true
+  const stopBtn = new MockEl('button', { 'aria-label': 'Stop generating', class: 'stop-button' }, 'Stop');
+  inputBox.children.push(stopBtn);
+  assert.equal(sb.__testD(chat), true);
+  // Background new_session MUST match 'AI Studio' (with space, as emitted by collectAiTabs)
+  assert.ok(bg.includes('/^AI\\s*Studio$/i.test(String(tabInfo.site'), 'background.js must match "AI Studio" with space');
+}
+
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (16/16)!');
