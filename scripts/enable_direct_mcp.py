@@ -54,6 +54,7 @@ def build_entry(python: str, supervisor_script: Path) -> dict[str, Any]:
         "env": {
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
+            "WEB_SUPERVISOR_CALLER": "browser",
             "WEB_SUPERVISOR_CONTEXT_LIMIT": "200000",
             "NO_PROXY": "localhost,127.0.0.1,::1",
             "no_proxy": "localhost,127.0.0.1,::1",
@@ -156,7 +157,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         present = args.server_name in find_by_script(servers, supervisor_script)
         if present:
-            print(f"OK: {config_path} has mcpServers.{args.server_name} running {supervisor_script}")
+            env_map = servers.get(args.server_name, {}).get("env")
+            caller_val = str(env_map.get("WEB_SUPERVISOR_CALLER", "")).strip().lower() if isinstance(env_map, dict) else ""
+            if caller_val != "browser":
+                print(
+                    f"STALE_CALLER: {config_path} has mcpServers.{args.server_name}, "
+                    f"but env.WEB_SUPERVISOR_CALLER is {caller_val!r} instead of 'browser'",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"OK: {config_path} has mcpServers.{args.server_name} running {supervisor_script} (caller=browser)")
             return 0
         if args.server_name in servers:
             print(

@@ -189,18 +189,25 @@ web_intervene(action="select_model", model="neon"|"carbon"|"hydrogen")；日常�
 - **`HTTP 401` 或标签页列表为空**：`supervisor_mcp.py` 与 17755 桥必须读取同一个 token 文件。默认位置是 `~/mcp-superassistant/supervisor-bridge.token`。不要给桥设置一个与 MCP server 不同的 `MCP_SUPERASSISTANT_DIR`。
 - **同步等待卡住**：网页之间使用 `wait_mode="async"`。同步模式最长阻塞 140 秒，双向同步会互相等待。
 
-## 安全边界
+## 安全边界与零重启模式护栏
 
-浏览器代理把整个 `web-supervisor` 工具集暴露给能调用它的页面。调用者可以操作标签页、向页面发送任意提示，也可以通过 `web_dispatch_task` 的 `file_paths`、`image_paths` 读取本地文件，通过 `web_download_media` 写入本地目录。宿主不再是消息关卡的执行者，网页工具调用也不带独立的调用者身份。
+`scripts/enable_direct_mcp.py` 会在 3006 代理的 `web-supervisor` 配置中自动注入环境变量 `WEB_SUPERVISOR_CALLER=browser`，而宿主端默认为 `host`。运行模式保存在 `~/mcp-superassistant/supervisor-mode.json`（默认 `direct`），宿主可通过 `web_intervene(action="set_mode", mode="direct"|"host", director_tab_id=..., worker_tab_id=..., handoff_path=...)` 毫秒级切换，无需重启代理或扩展：
 
-因此只让受信任的浏览器配置文件和扩展连接本机代理，不要把 3006 或 17755 暴露到局域网或公网。需要缩小网页权限时，可以在扩展的工具面板停用某些 `web-supervisor.*` 工具；宿主自己的 MCP 连接不受影响。
+- **`host` 模式**：服务端立即硬拦截所有浏览器端 `web-supervisor.*` 调用（返回 `direct_channel_disabled_in_host_mode`）。
+- **`direct` 模式**：服务端硬实施最小权限与绑定白名单：
+  - 仅放行 `web_list_workers`、`web_dispatch_task`（强制 `wait_mode="async"` 防死锁、禁止 `file_paths`/`image_paths` 读本地盘）、`web_supervise_worker`、`web_wait_until_settled`、`web_intervene`（仅限 `nudge`/`rescue`/`stop`/`reload`/`new_session`/`select_model`/`start_research`/`dismiss_alert`/`get_mode`）。
+  - 硬拦截 `web_open_worker`、`web_close_worker`、`web_download_media`、`web_build_instructions`，以及 `new_app`、`reload_extension`、`focus`、`set_mode`。
+  - 绑定 `(directorTabId, workerTabId)` 后，浏览器端列表与操作严格隔离在已绑定的一对工作标签页内，无法看到或触碰受保护私人标签页。
+
+请仍保持 3006 与 17755 仅绑定本机回环（`127.0.0.1`），不暴露至局域网或公网。
 
 ## 相关文件
 
-- `mcp/supervisor_mcp.py`：9 个工具和 stdio MCP 入口。
+- `mcp/mode_state.py`：零重启热态模式状态机、绑定白名单、最小权限拦截器与 16:00 每日重置判断。
+- `mcp/supervisor_mcp.py`：9 个工具和 stdio MCP 入口（含 `set_mode`/`get_mode`/`select_model`、stale-RPC 兜底与 `waiting_for_peer` 诊断）。
 - `bridge/server.py`：17755 HTTP/SSE 桥，以及可选的 WebCodex stdio 门面。
-- `mcp/watch_worker.py`：供宿主后台运行的 0-Token 工位哨兵。
-- `scripts/enable_direct_mcp.py`：写入、移除和检查代理配置。
+- `mcp/watch_worker.py`：供宿主后台运行的 0-Token 工位哨兵（支持单工位 `--tab-id` 与直连双工位 `--mode direct`）。
+- `scripts/enable_direct_mcp.py`：写入、移除和检查代理配置（自动注入 `WEB_SUPERVISOR_CALLER=browser`）。
 - `config/superassistant-proxy.example.json`：同时包含 `webcodex` 与 `web-supervisor` 的配置示例。
-- `skills/web-channel-supervisor/SKILL.md`：宿主侧的通道监督流程。
+- `skills/web-supervisor/SKILL.md`：全宿主统一双模式 Skill（替代旧版拆分 Skill）。
 - `docs/DEEPSEEK_ADAPTER_GUIDE.md`：宿主挂载、9 工具参数和自检步骤。

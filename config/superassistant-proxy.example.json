@@ -20,6 +20,7 @@
       "env": {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
+        "WEB_SUPERVISOR_CALLER": "browser",
         "WEB_SUPERVISOR_CONTEXT_LIMIT": "200000",
         "NO_PROXY": "localhost,127.0.0.1,::1",
         "no_proxy": "localhost,127.0.0.1,::1"

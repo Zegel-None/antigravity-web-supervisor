@@ -908,9 +908,22 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         contextModel:String(obj.model||""),
         contextTokenSource:"aistudio_server_rpc",
         contextTokenRpc:String(obj.rpc||""),
-        contextTokenTs:Number(obj.ts||0)
+        contextTokenTs:Number(obj.ts||0),
+        contextRpcStale:!!obj.stale
       };
     }catch{return null;}
+  };
+  const readUiSelectedModel=()=>{
+    try{
+      const ds=document.documentElement&&document.documentElement.dataset;
+      if(!ds)return {uiSelectedModel:"",uiSelectedModelTs:0};
+      const sel=String(ds.mcpSelectedModel||"").trim();
+      const selTs=Number(ds.mcpSelectedModelTs||0);
+      const stm=String(ds.mcpStreamModel||"").trim();
+      const stmTs=Number(ds.mcpStreamModelTs||0);
+      if(stm&&stmTs>=selTs)return {uiSelectedModel:stm,uiSelectedModelTs:stmTs};
+      return {uiSelectedModel:sel,uiSelectedModelTs:selTs};
+    }catch{return {uiSelectedModel:"",uiSelectedModelTs:0};}
   };
   const collectContextStats=(nodes,includeText)=>{
     let totalChars=0;
@@ -1065,6 +1078,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const {totalTurnNodes,recentTurns,allTurnNodes}=collectTurns(root,mode,maxTurns);
     const turnCount=Math.max(totalTurnNodes,resultCount);
     const serverTok=readServerTokenUsage(mode,turnCount);
+    const uiModelInfo=readUiSelectedModel();
     const ctxStats=collectContextStats(allTurnNodes,!!(opts&&opts.includeContextText));
     const CONTEXT_LIMIT_TOKENS=200000;
     const contextTokens=serverTok?serverTok.contextTokens:null;
@@ -1107,9 +1121,13 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       contextUncachedTokens:serverTok?serverTok.contextUncachedTokens:null,
       contextCachedTokens:serverTok?serverTok.contextCachedTokens:null,
       contextOutputTokens:serverTok?serverTok.contextOutputTokens:null,
-      contextModel:serverTok?serverTok.contextModel:"",
+      contextModel:serverTok?serverTok.contextModel:(uiModelInfo.uiSelectedModel||""),
       contextTokenSource:serverTok?serverTok.contextTokenSource:null,
       contextTokenRpc:serverTok?serverTok.contextTokenRpc:"",
+      contextTokenTs:serverTok?serverTok.contextTokenTs:0,
+      contextRpcStale:serverTok?!!serverTok.contextRpcStale:!1,
+      uiSelectedModel:uiModelInfo.uiSelectedModel,
+      uiSelectedModelTs:uiModelInfo.uiSelectedModelTs,
       contextLimitTokens:CONTEXT_LIMIT_TOKENS,
       contextHighRisk,
       contextTextChars:ctxStats.contextTextChars,
@@ -1622,6 +1640,9 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
           try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));}catch{}
           await sleep(120);
         }
+        if(isModelText(after)){
+          try{if(document.documentElement&&document.documentElement.dataset){document.documentElement.dataset.mcpSelectedModel="models/gemini-4-"+wanted;document.documentElement.dataset.mcpSelectedModelTs=String(Date.now());}}catch{}
+        }
         return {ok:isModelText(after),model:wanted,before,after,channelMode:"gemini"};
       }
       if(site==="aistudio_build_app"||site==="aistudio_build_landing"){
@@ -1683,6 +1704,9 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
           if(!closed){try{document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));closed=true;}catch{}}
           await sleep(250);
         }catch{}
+        if(isModelText(after)){
+          try{if(document.documentElement&&document.documentElement.dataset){document.documentElement.dataset.mcpSelectedModel="models/gemini-4-"+wanted;document.documentElement.dataset.mcpSelectedModelTs=String(Date.now());}}catch{}
+        }
         return {ok:isModelText(after),model:wanted,before,after,channelMode:site,settingsClosed:closed};
       }
       return {ok:!1,error:"select_model_unsupported_page",channelMode:site};
@@ -1765,6 +1789,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         try{if(typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("new-chat");}catch{}
       }
       try{if(document.documentElement)document.documentElement.removeAttribute("data-mcp-token-usage");}catch{}
+      try{window.dispatchEvent(new CustomEvent("mcp-token-tap-reset"));}catch{}
       try{if(typeof ve<"u"&&ve){if(typeof ve.clear==="function")ve.clear();else if(Array.isArray(ve.chips))ve.chips.length=0;}}catch{}
       return {
         ok:!0,
@@ -2627,6 +2652,57 @@ if (fs.existsSync(BG_BACKUP)) {
 
   let lastHistoryReq = null;
   let lastRefreshAt = 0;
+  let latestAuthHeaders = {};
+  const MODEL_NAME_RE = /"(models\\/gemini-[a-z0-9._-]+)"/gi;
+
+  const isFreshAuthHeader = (k) => /^(?:authorization|x-goog-|x-browser-|x-client-|x-origin|x-referer)/i.test(String(k || ''));
+
+  const absorbFreshHeaders = (hdrs) => {
+    if (!hdrs) return;
+    try {
+      const entries = (typeof Headers !== 'undefined' && hdrs instanceof Headers)
+        ? Array.from(hdrs.entries())
+        : (Array.isArray(hdrs) ? hdrs : Object.entries(hdrs));
+      for (const [k, v] of entries) {
+        if (isFreshAuthHeader(k) && v) latestAuthHeaders[String(k).toLowerCase()] = [String(k), String(v)];
+      }
+    } catch {}
+  };
+
+  const publishStreamModel = (text) => {
+    if (!text || !document.documentElement) return;
+    try {
+      const scan = text.length > 160000 ? text.slice(-160000) : text;
+      MODEL_NAME_RE.lastIndex = 0;
+      let m;
+      let lastModel = '';
+      while ((m = MODEL_NAME_RE.exec(scan)) !== null) lastModel = m[1];
+      if (lastModel) {
+        document.documentElement.dataset.mcpStreamModel = lastModel;
+        document.documentElement.dataset.mcpStreamModelTs = String(Date.now());
+      }
+    } catch {}
+  };
+
+  const markExistingUsageStale = (statusCode) => {
+    if (!document.documentElement || !document.documentElement.dataset) return;
+    try {
+      const raw = document.documentElement.dataset.mcpTokenUsage;
+      if (!raw) return;
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object') {
+        obj.stale = true;
+        obj.lastRefreshStatus = statusCode;
+        document.documentElement.dataset.mcpTokenUsage = JSON.stringify(obj);
+      }
+    } catch {}
+  };
+
+  window.addEventListener('mcp-token-tap-reset', () => {
+    lastHistoryReq = null;
+    lastRefreshAt = 0;
+    try { if (document.documentElement) document.documentElement.removeAttribute('data-mcp-token-usage'); } catch {}
+  });
 
   const currentAppletId = () => {
     try {
@@ -2712,17 +2788,30 @@ if (fs.existsSync(BG_BACKUP)) {
       req.__mcpInternalRefresh = true;
       origOpen.call(req, lastHistoryReq.method || 'POST', lastHistoryReq.url, true);
       if (lastHistoryReq.withCredentials) req.withCredentials = true;
+      const merged = {};
       for (const [k, v] of Object.entries(lastHistoryReq.headers || {})) {
+        merged[String(k).toLowerCase()] = [k, v];
+      }
+      for (const [lk, pair] of Object.entries(latestAuthHeaders || {})) {
+        merged[lk] = pair;
+      }
+      for (const [, [k, v]] of Object.entries(merged)) {
         try { origSetHeader.call(req, k, v); } catch {}
       }
       req.addEventListener('load', () => {
         try {
           if (req.status >= 200 && req.status < 300 && typeof req.responseText === 'string') {
             const usage = parseUsageFromText(req.responseText, lastHistoryReq.url);
-            if (usage) publishUsage(usage);
+            if (usage) {
+              usage.stale = false;
+              publishUsage(usage);
+            }
+          } else {
+            markExistingUsageStale(req.status || -1);
           }
         } catch {}
       });
+      req.addEventListener('error', () => { markExistingUsageStale(-2); });
       origSend.call(req, lastHistoryReq.body);
     } catch {}
   };
@@ -2750,6 +2839,8 @@ if (fs.existsSync(BG_BACKUP)) {
         const tapUrl = this.__mcpTapUrl;
         const isHistory = HISTORY_RE.test(tapUrl);
         const isStream = STREAM_RE.test(tapUrl);
+        absorbFreshHeaders(this.__mcpTapHeaders);
+        if (isStream && typeof body === 'string') publishStreamModel(body);
         if (isHistory && typeof body === 'string' && body.length > 0 && body.length < 4096) {
           lastHistoryReq = {
             method: this.__mcpTapMethod || 'POST',
@@ -2766,9 +2857,11 @@ if (fs.existsSync(BG_BACKUP)) {
             if (this.readyState !== 4) return;
             const txt = typeof this.responseText === 'string' ? this.responseText : '';
             if (txt) {
+              if (isStream) publishStreamModel(txt);
               const usage = parseUsageFromText(txt, tapUrl);
               if (usage) {
                 capturedInResp = true;
+                usage.stale = false;
                 publishUsage(usage);
               }
             }
@@ -2789,13 +2882,20 @@ if (fs.existsSync(BG_BACKUP)) {
       const reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
       const p = origFetch.apply(this, arguments);
       if (reqUrl && RPC_RE.test(reqUrl)) {
+        if (init && init.headers) absorbFreshHeaders(init.headers);
+        if (STREAM_RE.test(reqUrl) && init && typeof init.body === 'string') publishStreamModel(init.body);
         p.then((res) => {
           try {
             if (!res || !res.ok || typeof res.clone !== 'function') return;
             res.clone().text().then((txt) => {
+              if (STREAM_RE.test(reqUrl)) publishStreamModel(txt);
               const usage = parseUsageFromText(txt, reqUrl);
-              if (usage) publishUsage(usage);
-              else if (STREAM_RE.test(reqUrl)) setTimeout(refreshHistoryReadOnly, 800);
+              if (usage) {
+                usage.stale = false;
+                publishUsage(usage);
+              } else if (STREAM_RE.test(reqUrl)) {
+                setTimeout(refreshHistoryReadOnly, 800);
+              }
             }).catch(() => {});
           } catch {}
         }).catch(() => {});

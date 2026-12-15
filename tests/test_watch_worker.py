@@ -126,7 +126,104 @@ def main() -> int:
     tok, src = ww.sup._count_tokens_text("Hello world! 中文 RAG 检索测试 " * 20)
     assert isinstance(tok, int) and tok > 50 and src in ("gemini_count_tokens_api", "local_tiktoken_o200k"), (tok, src)
 
-    print("ALL WATCH WORKER TESTS PASSED (11/11)!")
+    # 12. Direct-pair: Gemini 'stalled' while Build is actively tool_running -> NO alarm (waiting_for_peer)
+    ev12, code12, d12, w12, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "stalled", "busy": False},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "tool_running", "busy": True},
+        {"consecutiveTailErrors": 0, "lastToolCallAgeSec": 10},
+        now=1000.0,
+        both_idle_since=None,
+        both_idle_sec=180.0,
+        worker_last_progress_at=990.0,
+        director_last_progress_at=700.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+    )
+    assert ev12 is None and code12 is None and d12 == "waiting_for_peer" and w12 == "working", (ev12, code12, d12, w12)
+
+    # 13. Direct-pair: Build hits 200K idle -> wake host immediately (exit 2)
+    ev13, code13, _, w13, _, rec13 = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "idle", "busy": False},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False, "contextTokens": 204000, "contextHighRisk": True, "contextTokenSource": "aistudio_server_rpc"},
+        {"consecutiveTailErrors": 0},
+        now=1000.0,
+        both_idle_since=990.0,
+        both_idle_sec=180.0,
+        worker_last_progress_at=990.0,
+        director_last_progress_at=990.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+    )
+    assert ev13 == "worker_context_limit_200k" and code13 == 2 and "HANDOFF.md" in rec13, (ev13, code13, w13, rec13)
+
+    # 14. Direct-pair: Both idle past both_idle_sec without DONE -> wake host (direct_pair_both_idle)
+    ev14, code14, _, _, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "idle", "busy": False},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False},
+        {"consecutiveTailErrors": 0},
+        now=1200.0,
+        both_idle_since=1000.0,
+        both_idle_sec=180.0,
+        worker_last_progress_at=990.0,
+        director_last_progress_at=990.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+    )
+    assert ev14 == "direct_pair_both_idle" and code14 == 2, (ev14, code14)
+
+    # 15. Direct-pair: Gemini outputs [[SUPERVISOR_DONE]] while Build is idle -> exit 0
+    ev15, code15, _, _, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "idle", "busy": False, "sentinel": "DONE"},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False},
+        {"consecutiveTailErrors": 0},
+        now=1000.0,
+        both_idle_since=995.0,
+        both_idle_sec=180.0,
+        worker_last_progress_at=990.0,
+        director_last_progress_at=995.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+    )
+    assert ev15 == "direct_mission_done" and code15 == 0, (ev15, code15)
+
+    # 16. Direct-pair: Gemini outputs [[SUPERVISOR_BLOCKED]] -> exit 2
+    ev16, code16, _, _, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "idle", "busy": False, "sentinel": "BLOCKED", "sentinelReason": "need decision"},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False},
+        {"consecutiveTailErrors": 0},
+        now=1000.0,
+        both_idle_since=995.0,
+        both_idle_sec=180.0,
+        worker_last_progress_at=990.0,
+        director_last_progress_at=995.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+    )
+    assert ev16 == "director_blocked_sentinel" and code16 == 2, (ev16, code16)
+
+    # 17. Direct-pair: Build daily quota reset crossed local 16:00 -> exit 2 (build_quota_reset_ready)
+    ev17, code17, _, _, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "generating", "busy": True},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False},
+        {"consecutiveTailErrors": 0},
+        now=1000.0,
+        both_idle_since=None,
+        both_idle_sec=180.0,
+        worker_last_progress_at=990.0,
+        director_last_progress_at=995.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+        build_quota_exhausted_at="2025-01-01T00:00:00Z",
+    )
+    assert ev17 == "build_quota_reset_ready" and code17 == 2, (ev17, code17)
+
+    print("ALL WATCH WORKER TESTS PASSED (17/17)!")
     return 0
 
 

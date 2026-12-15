@@ -1,5 +1,7 @@
 param(
   [string]$ExtensionDir = "",
+  [ValidateSet("antigravity", "dsh", "all")]
+  [string]$Target = "antigravity",
   [switch]$InstallDeps,
   [switch]$InstallSkills,
   [switch]$PatchExtension,
@@ -14,7 +16,8 @@ $OutputEncoding = $utf8NoBom
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $RepoSlash = $RepoRoot.Replace('\', '/')
 $GeminiConfigDir = Join-Path $env:USERPROFILE '.gemini\config'
-$SkillsDestRoot = Join-Path $GeminiConfigDir 'skills'
+$AntigravitySkillsRoot = Join-Path $GeminiConfigDir 'skills'
+$DshSkillsRoot = Join-Path $env:USERPROFILE '.dsh\skills'
 
 if (-not ($InstallDeps -or $InstallSkills -or $PatchExtension -or $RunTests)) {
   $InstallDeps = $true
@@ -23,24 +26,35 @@ if (-not ($InstallDeps -or $InstallSkills -or $PatchExtension -or $RunTests)) {
   if (-not [string]::IsNullOrWhiteSpace($ExtensionDir)) { $PatchExtension = $true }
 }
 
-Write-Host "=== Antigravity Web Supervisor Installer ===" -ForegroundColor Cyan
-Write-Host "Repo: $RepoRoot"
+Write-Host "=== Antigravity Web Supervisor Installer (Unified Dual-Mode) ===" -ForegroundColor Cyan
+Write-Host "Repo:   $RepoRoot"
+Write-Host "Target: $Target"
 
 if ($InstallDeps) {
   Write-Host "`n[1/4] Installing Python dependencies (requirements.txt)..." -ForegroundColor Yellow
   python -m pip install -r (Join-Path $RepoRoot 'requirements.txt')
 }
 
+function Install-SkillFile([string]$skillName, [string]$destRoot) {
+  $src = Join-Path $RepoRoot "skills\$skillName\SKILL.md"
+  $dstDir = Join-Path $destRoot $skillName
+  New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+  $content = Get-Content $src -Raw -Encoding UTF8
+  $content = $content.Replace('<REPO_ROOT>', $RepoRoot).Replace('<path-to-antigravity-web-supervisor>', $RepoRoot)
+  [System.IO.File]::WriteAllText((Join-Path $dstDir 'SKILL.md'), $content, $utf8NoBom)
+  Write-Host "  Installed skill: $skillName -> $dstDir" -ForegroundColor Green
+}
+
 if ($InstallSkills) {
-  Write-Host "`n[2/4] Installing Antigravity Skills to $SkillsDestRoot..." -ForegroundColor Yellow
-  foreach ($skillName in @('web-worker-supervisor', 'web-orch', 'web-channel-supervisor')) {
-    $src = Join-Path $RepoRoot "skills\$skillName\SKILL.md"
-    $dstDir = Join-Path $SkillsDestRoot $skillName
-    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-    $content = Get-Content $src -Raw -Encoding UTF8
-    $content = $content.Replace('<path-to-antigravity-web-supervisor>', $RepoRoot)
-    [System.IO.File]::WriteAllText((Join-Path $dstDir 'SKILL.md'), $content, $utf8NoBom)
-    Write-Host "  Installed skill: $skillName" -ForegroundColor Green
+  if ($Target -in @('antigravity', 'all')) {
+    Write-Host "`n[2/4] Installing Antigravity Skills to $AntigravitySkillsRoot..." -ForegroundColor Yellow
+    foreach ($skillName in @('web-supervisor', 'web-worker-supervisor', 'web-orch')) {
+      Install-SkillFile $skillName $AntigravitySkillsRoot
+    }
+  }
+  if ($Target -in @('dsh', 'all')) {
+    Write-Host "`n[2/4] Installing unified DSH Skill to $DshSkillsRoot..." -ForegroundColor Yellow
+    Install-SkillFile 'web-supervisor' $DshSkillsRoot
   }
 }
 
@@ -54,6 +68,7 @@ if ($PatchExtension) {
 
 if ($RunTests) {
   Write-Host "`n[4/4] Running automated tests..." -ForegroundColor Yellow
+  python (Join-Path $RepoRoot 'tests\test_mode_state.py')
   python (Join-Path $RepoRoot 'tests\test_orchestrator_guard.py')
   python (Join-Path $RepoRoot 'tests\test_watch_worker.py')
   python (Join-Path $RepoRoot 'tests\test_direct_mcp.py')
@@ -65,24 +80,11 @@ if ($RunTests) {
   }
 }
 
-Write-Host "`n=== Next: Merge these entries into your Antigravity config ===" -ForegroundColor Cyan
-Write-Host "1) Add to $GeminiConfigDir\mcp_config.json (under mcpServers):" -ForegroundColor White
-Write-Host @"
-  "web-supervisor": {
-    "command": "python",
-    "args": ["$RepoSlash/mcp/supervisor_mcp.py"]
-  }
-"@
-
-Write-Host "`n2) Optional 0%-coding Orchestrator Lock - merge into $GeminiConfigDir\hooks.json:" -ForegroundColor White
-$hooksExample = (Get-Content (Join-Path $RepoRoot 'config\hooks.example.json') -Raw -Encoding UTF8).Replace('<PATH_TO_REPO>', $RepoSlash)
-Write-Host $hooksExample
-
-Write-Host "`n3) Start the loopback bridge (127.0.0.1:17755):" -ForegroundColor White
-Write-Host "   - With WebCodex proxy: point proxy config to $RepoSlash/bridge/server.py"
-Write-Host "   - Standalone bridge only: python `"$RepoRoot\bridge\server.py`" --bridge-only"
-
-Write-Host "`n4) Optional direct browser MCP channel (Gemini <-> AI Studio Build):" -ForegroundColor White
+Write-Host "`n=== Next: Single-Source Configuration ===" -ForegroundColor Cyan
+Write-Host "1) Point ALL hosts (Antigravity mcp_config.json / DSH cordis.patch.yml / Codex) to:" -ForegroundColor White
+Write-Host "   $RepoSlash/mcp/supervisor_mcp.py"
+Write-Host "`n2) Register browser proxy once (sets WEB_SUPERVISOR_CALLER=browser):" -ForegroundColor White
 Write-Host "   python `"$RepoRoot\scripts\enable_direct_mcp.py`" --config <MCP-SuperAssistant-proxy-config>"
-Write-Host "   Restart the proxy once, then see docs\DIRECT_MCP_CHANNEL.md." -ForegroundColor DarkGray
+Write-Host "`n3) Switch modes anytime with ZERO restarts:" -ForegroundColor White
+Write-Host "   web_intervene(action='set_mode', mode='direct'|'host', director_tab_id=..., worker_tab_id=..., handoff_path=...)"
 Write-Host "`nDone." -ForegroundColor Green

@@ -1,10 +1,8 @@
 # Antigravity Web Supervisor
 
-> 让 **Google Antigravity** 直接编排、派单并监督你浏览器里已登录的 **Google AI Studio Build** 与 **Google Gemini 网页端** —— 复用网页端订阅额度 + `MCP-SuperAssistant-G` 原生本地文件/终端能力，实现「Antigravity 纯编排 + 双网页干重活 + 异常自动兜底」。
+> 一套底座、两种零重启热切模式：既支持 **宿主主导（`host`）**（如 Antigravity 额度充裕时当技术主脑，双网页当程序员），也支持 **网页直连托管（`direct`，默认）**（由 Gemini 网页当技术主脑、AI Studio Build 当程序员、DSH/Antigravity 仅做 0-Token 通道运维与甲方接口）。
 
-也可以把 `mcp/supervisor_mcp.py` 注册进浏览器 MCP 代理，让 **Gemini Web** 与 **Google AI Studio Build** 直接调用 `web-supervisor.*` 工具互相派活，宿主只监督通道。见 [直连 MCP 通道指南](./docs/DIRECT_MCP_CHANNEL.md)。
-
-[English Documentation](./README_EN.md) | [外部 Agent / 本地 DeepSeek 自主适配指南](./docs/DEEPSEEK_ADAPTER_GUIDE.md) | [直连 MCP 通道指南](./docs/DIRECT_MCP_CHANNEL.md)
+[English Documentation](./README_EN.md) | [外部 Agent / 本地 DeepSeek 自主适配指南](./docs/DEEPSEEK_ADAPTER_GUIDE.md) | [直连 MCP 通道与双模式指南](./docs/DIRECT_MCP_CHANNEL.md)
 
 ---
 
@@ -43,7 +41,7 @@ flowchart LR
 | `web_dispatch_task` | 向指定标签页派发任务；支持附带本地文件/图片（`.md`/`.pdf`/`.png` 等最多 6 个）；支持 Gemini 切换原生工具（`deep_research` / `canvas` / `search` / `image` / `video` / `music`）以及双边思考/模型档位切换（`thinking_level`：`default` / `max` / `deep_think` / `pro` / `flash` / `neon`）；默认保护人类未发送草稿 |
 | `web_supervise_worker` | 无干扰读取标签页最新回复、完成信号（`[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]`）、精确 `contextTokens`（200K 上下文换窗预警）、限额卡片（`quota_exhausted`）、卡死/密钥弹窗（`env_var_required`）、Deep Research 沉浸式长报告与近期报错 |
 | `web_wait_until_settled` | 分片等待网页端完成（单次上限 140s，避免触发 Antigravity 180s MCP 超时），遇到卡死/额度耗尽/断连/需要填环境变量密钥立即提前返回；长任务推荐直接改用后台 0-Token 哨兵 `mcp/watch_worker.py` |
-| `web_intervene` | 干预操作：`nudge`（追问纠偏）、`rescue`（立即执行卡住的工具卡/提交结果）、`stop`（自动确认取消弹窗）、`reload`、`new_session`（AI Studio Build 内自动点击右上角 **`+` 新对话** 保持一项目一 App 避免 `CreateApplet 429`；Gemini 内原地开新会话）、`new_app`（仅启动全新项目时回 `/apps` 建新 App）、`start_research`（Deep Research 确认开始）、`select_model`（用 `model` 在 Build 设置或 Gemini 模式菜单里切 Neon/Carbon/Hydrogen）、`dismiss_alert`、`focus` |
+| `web_intervene` | 干预与模式控制：`set_mode` / `get_mode`（**宿主专属、零重启热切** `direct`/`host` 模式并绑定工位白名单与 `HANDOFF.md` 接力路径）、`select_model`（Build 设置或 Gemini 模式菜单切 Neon/Carbon/Hydrogen）、`nudge`、`rescue`、`stop`、`reload`、`new_session`（Build 应用内点 **`+` 新对话** 保持一项目一 App 避免 `CreateApplet 429`；Gemini 原地开新会话）、`new_app`（仅全新项目用）、`start_research`、`dismiss_alert`、`focus` |
 | `web_build_instructions` | 读写 AI Studio Build 的**全局 Custom instructions**，内置双段模板（通用工程底线 + 当前项目槽位），支持 `local_webcodex` 与 `cloud_publish_app` 两套预设，切换/结束项目一键清空防串味 |
 | `web_download_media` | 将 Gemini / AI Studio 最新一轮生成的图片、视频、音频或已打开的 Canvas 代码/文档直接提取并保存到指定本地目录 |
 | `web_open_worker` / `web_close_worker` | 按站点同窗口打开或关闭受控标签页（仅允许 `aistudio.google.com` / `gemini.google.com`） |
@@ -68,14 +66,16 @@ flowchart LR
   - 检测到 `/compact` 上下文压缩后，自动重新注入角色提醒与已绑定的标签页 ID。
 - **随时解锁**：`临时放行本地修改`（单轮临时放行，下一轮自动重新上锁）；`关闭网页编排模式`（永久关闭本对话锁定）。
 
-### 4. 配套 Antigravity Skills（`skills/`）
-- `web-orch`（斜杠命令 `/web-orch`）：双态启动器——在旧对话里自动按 `session-handoff` 写 `HANDOFF.md` + 生成极简新对话启动词；在新对话里直接触发物理编排锁、核验 `HANDOFF.md` 并开工。
-- `web-worker-supervisor`：双通道调度手册、副屏固定布局规范、定时唤醒巡检、双池额度切换与耗尽硬停机制、AI 间多模态沟通策略。
-- `web-channel-supervisor`：直连模式下的宿主侧通道监督，负责检查代理、桥和工位连接，做一次性规则引导与双向握手验收，不转发消息。
+### 4. 配套 Skills（`skills/`）
+- **`web-supervisor`（推荐统一主 Skill，全宿主通用）**：同时适用于 DSH / Codex / Antigravity，用同一份 Skill 管理 `direct`（两段式彻底托管）与 `host`（宿主主导）双模式、零重启切换、`HANDOFF.md` 换主脑接力、模型路由、200K 主动轮换与 16:00 切回 Build；不再需要删装多套冲突 Skill。
+- `web-orch`（Antigravity 斜杠命令 `/web-orch`）：双态启动器——在旧对话里自动按 `session-handoff` 写 `HANDOFF.md` + 生成极简新对话启动词；在新对话里直接触发物理编排锁并开工。
+- `web-worker-supervisor`：Antigravity 原有双通道详细调度手册（与 `web-supervisor` 互补兼容）。
 
-### 5. 网页直连 MCP 通道（Gemini ↔ AI Studio Build）
-- 浏览器 MCP SuperAssistant 代理（SSE 3006）已支持聚合多个 MCP server。把 `mcp/supervisor_mcp.py` 注册为 `web-supervisor` 后，两个网页可以直接调用 `web-supervisor.web_*` 工具互相派活，不再由宿主转发消息。
-- `scripts/enable_direct_mcp.py` 负责把 server 安全合并进代理配置（保留 `webcodex`、自动备份、支持 `--check` / `--remove` / `--dry-run`）。按 [直连 MCP 通道指南](./docs/DIRECT_MCP_CHANNEL.md) 完成后，宿主只做通道健康巡检和一次性规则引导。
+### 5. 统一双模式热切与最小权限护栏（`mcp/mode_state.py` + 3006 代理）
+- **一套底座，零重启切换**：3006 代理永久挂载 `web-supervisor` 并设置 `WEB_SUPERVISOR_CALLER=browser`（通过 `scripts/enable_direct_mcp.py` 写入）；全局状态落在 `~/mcp-superassistant/supervisor-mode.json`（默认 `direct`）。
+- **`host` 模式**：宿主调 `web_intervene(action="set_mode", mode="host")` 后，服务端**毫秒级硬拦截**浏览器侧所有 `web-supervisor.*` 调用，无需改代理配置、无需重启 3006。
+- **`direct` 模式**：放行 Gemini ↔ Build 互调，但服务端硬拦截高危操作（禁 `new_app` / `open/close` 标签页 / `reload_extension` / `set_mode` / 本地文件附件 / 同步等待死锁），且严格限制网页端只能操作宿主绑定的那一对 `(directorTabId, workerTabId)` 工作标签页，受保护私人标签页在列表和调用层均被隔离。
+- **双工位 0-Token 哨兵（`watch_worker.py --mode direct`）**：同时盯 Gemini 主脑与 Build 程序员；Build 干活时 Gemini 等待自动识别为 `waiting_for_peer`（不误报 `stalled`），遇断连/卡死/双边静默/200K/16:00 重置立即唤醒宿主执行分级自愈或轮换。详见 [直连 MCP 通道与双模式指南](./docs/DIRECT_MCP_CHANNEL.md)。
 
 ---
 

@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Stateless stdio MCP Server for supervising Gemini Web & AI Studio Build workers.
 
-Talks to the existing local loopback bridge inside webcodex-media-facade (127.0.0.1:17755)
-and cross-references C:\\Users\\Zegel\\mcp-superassistant\\tool-telemetry.jsonl.
-Zero third-party dependencies; multi-session safe across Antigravity conversations.
+Talks to the existing local loopback bridge (127.0.0.1:17755), reads tool telemetry from
+~/mcp-superassistant/tool-telemetry.jsonl, and enforces zero-restart dual-mode orchestration
+(direct vs host) via ~/mcp-superassistant/supervisor-mode.json.
+Zero third-party dependencies; multi-session safe across Antigravity, DSH, Codex, and browser proxy.
 """
 
 from __future__ import annotations
@@ -23,8 +24,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import mode_state  # noqa: E402
+
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
-LOG_DIR = Path(os.path.expanduser("~")) / "mcp-superassistant"
+LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
 SUPERVISOR_LOG = LOG_DIR / "web-supervisor-mcp.log"
 SUPERVISOR_TOKEN_FILE = LOG_DIR / "supervisor-bridge.token"
@@ -238,6 +245,8 @@ TOOLS: list[dict[str, Any]] = [
             "'new_app' (navigate AI Studio Build tab in-place to /apps to create ONE brand-new dedicated App; use ONLY when starting a brand-new project, NOT for context rotation inside an existing project), "
             "'start_research' (on Gemini Deep Research: click the '开始研究 / Start research' button after reviewing the proposed research plan), "
             "'select_model' (choose Gemini 4 Neon/Carbon/Hydrogen for an AI Studio Build tab through the Build settings dialog or the Gemini mode menu), "
+            "'set_mode' (host-only, zero-restart: switch global orchestration mode between 'direct' and 'host', bind director_tab_id/worker_tab_id whitelist, and record handoff_path), "
+            "'get_mode' (inspect current orchestration mode, caller role, bound tabs, and handoff_path), "
             "'dismiss_alert' (clear Plan B-4 idle banner), or "
             "'focus' (bring the Edge tab to foreground for human takeover)."
         ),
@@ -246,17 +255,43 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "tab_id": {
                     "type": "integer",
-                    "description": "Target Edge tabId.",
+                    "description": "Target Edge tabId (optional for action='get_mode', 'set_mode', or 'reload_extension').",
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "new_app", "start_research", "select_model", "dismiss_alert", "focus"],
+                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "new_app", "start_research", "select_model", "set_mode", "get_mode", "dismiss_alert", "focus"],
                     "description": "Intervention action to perform.",
                 },
                 "model": {
                     "type": "string",
                     "enum": ["neon", "carbon", "hydrogen"],
                     "description": "Required when action='select_model': underlying Gemini model to select. Use neon for normal work, hydrogen only for repetitive mechanical work, and carbon for complex code, complex logic, or long-horizon reasoning.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["direct", "host"],
+                    "description": "For action='set_mode': global orchestration mode ('direct' = Gemini director + Build worker + host keeper; 'host' = local host director, browser web-supervisor calls hard-blocked).",
+                },
+                "director_tab_id": {
+                    "type": "integer",
+                    "description": "Optional for action='set_mode': bind Gemini director tabId into the browser-caller whitelist.",
+                },
+                "worker_tab_id": {
+                    "type": "integer",
+                    "description": "Optional for action='set_mode': bind AI Studio Build worker tabId into the browser-caller whitelist.",
+                },
+                "clear_bound_tabs": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Optional for action='set_mode': clear existing bound tab whitelist before applying new IDs.",
+                },
+                "handoff_path": {
+                    "type": "string",
+                    "description": "Optional for action='set_mode': project HANDOFF.md path shared across host/direct mode switches.",
+                },
+                "build_quota_exhausted_at": {
+                    "type": "string",
+                    "description": "Optional for action='set_mode': ISO timestamp when Build quota exhausted (pass '' to clear after 16:00 reset).",
                 },
                 "message": {
                     "type": "string",
@@ -268,7 +303,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional for action='nudge': whether to overwrite an existing unsent draft.",
                 },
             },
-            "required": ["tab_id", "action"],
+            "required": ["action"],
             "additionalProperties": False,
         },
     },
@@ -668,45 +703,90 @@ def _count_tokens_text(text: str) -> tuple[int | None, str]:
     return (None, "tokenizer_unavailable")
 
 
+def _reconcile_selected_model(inspect_data: dict[str, Any]) -> None:
+    """Prefer a fresher UI-selected model when RPC history is stale or hasn't refreshed yet."""
+    ui_model = str(inspect_data.get("uiSelectedModel") or "").strip()
+    rpc_model = str(inspect_data.get("contextModel") or "").strip()
+    ui_ts = int(inspect_data.get("uiSelectedModelTs") or 0)
+    rpc_ts = int(inspect_data.get("contextTokenTs") or 0)
+    rpc_stale = bool(inspect_data.get("contextRpcStale"))
+    if ui_model and (not rpc_model or rpc_stale or (ui_ts > 0 and ui_ts >= rpc_ts)):
+        if rpc_model and rpc_model != ui_model:
+            inspect_data["contextRpcModelRaw"] = rpc_model
+        inspect_data["contextModel"] = ui_model
+        inspect_data["contextModelSource"] = "ui_selected_model"
+    elif rpc_model:
+        inspect_data.setdefault("contextModelSource", "aistudio_server_rpc")
+
+
 def _enrich_context_tokens(
     tab_id: int,
     inspect_data: dict[str, Any],
     *,
     fetch_if_missing: bool = True,
 ) -> dict[str, Any]:
-    """Attach exact contextTokens/contextHighRisk onto an inspect snapshot."""
+    """Attach exact contextTokens/contextHighRisk onto an inspect snapshot with stale-RPC fallback."""
     if not isinstance(inspect_data, dict) or not inspect_data.get("ok"):
         return inspect_data
 
     inspect_data["contextLimitTokens"] = CONTEXT_TOKEN_LIMIT
-    if inspect_data.get("contextTokenSource") == "aistudio_server_rpc":
-        val = inspect_data.get("contextTokens")
-        if isinstance(val, (int, float)) and int(val) > 0:
-            inspect_data["contextTokens"] = int(val)
-            inspect_data["contextHighRisk"] = int(val) >= CONTEXT_TOKEN_LIMIT
-            inspect_data.pop("contextText", None)
-            return inspect_data
-
     text_hash = str(inspect_data.get("contextTextHash") or "")
     text_chars = int(inspect_data.get("contextTextChars") or 0)
     url = str(inspect_data.get("url") or "")
+    rpc_stale = bool(inspect_data.get("contextRpcStale"))
+
+    rpc_val: int | None = None
+    if inspect_data.get("contextTokenSource") == "aistudio_server_rpc":
+        val = inspect_data.get("contextTokens")
+        if isinstance(val, (int, float)) and int(val) > 0:
+            rpc_val = int(val)
+            # Detect obviously stale RPC values (e.g. 317k DOM chars while RPC stuck at 23k after new_session or auth expiry)
+            if not rpc_stale and text_chars >= 48000 and rpc_val < int(text_chars / 6):
+                rpc_stale = True
+                inspect_data["contextRpcStale"] = True
+            if not rpc_stale:
+                inspect_data["contextTokens"] = rpc_val
+                inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
+                _reconcile_selected_model(inspect_data)
+                inspect_data.pop("contextText", None)
+                return inspect_data
+
     if text_chars <= 0 or not text_hash:
-        inspect_data["contextTokens"] = 0
-        inspect_data["contextTokenSource"] = "empty"
-        inspect_data["contextHighRisk"] = False
+        if rpc_val is not None:
+            inspect_data["contextTokens"] = rpc_val
+            inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
+        else:
+            inspect_data["contextTokens"] = 0
+            inspect_data["contextTokenSource"] = "empty"
+            inspect_data["contextHighRisk"] = False
+        _reconcile_selected_model(inspect_data)
         inspect_data.pop("contextText", None)
         return inspect_data
 
     cache_key = (int(tab_id), url, text_hash)
     if cache_key in _CONTEXT_TOKEN_CACHE:
         tok, src = _CONTEXT_TOKEN_CACHE[cache_key]
-        inspect_data["contextTokens"] = tok
-        inspect_data["contextTokenSource"] = src
-        inspect_data["contextHighRisk"] = tok >= CONTEXT_TOKEN_LIMIT
+        if rpc_val is not None:
+            if rpc_stale and (tok >= rpc_val or (tok - rpc_val) >= 12000):
+                inspect_data["contextRpcRawTokens"] = rpc_val
+                inspect_data["contextTokens"] = tok
+                inspect_data["contextTokenSource"] = f"{src}_rpc_stale_fallback"
+            else:
+                inspect_data["contextTokens"] = max(tok, rpc_val) if rpc_stale else rpc_val
+                inspect_data["contextTokenSource"] = f"{src}_rpc_stale_fallback" if (rpc_stale and tok > rpc_val) else "aistudio_server_rpc"
+        else:
+            inspect_data["contextTokens"] = tok
+            inspect_data["contextTokenSource"] = src
+        inspect_data["contextHighRisk"] = int(inspect_data["contextTokens"]) >= CONTEXT_TOKEN_LIMIT
+        _reconcile_selected_model(inspect_data)
         inspect_data.pop("contextText", None)
         return inspect_data
 
     if not fetch_if_missing:
+        if rpc_val is not None:
+            inspect_data["contextTokens"] = rpc_val
+            inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
+        _reconcile_selected_model(inspect_data)
         inspect_data.pop("contextText", None)
         return inspect_data
 
@@ -724,18 +804,40 @@ def _enrich_context_tokens(
             if len(_CONTEXT_TOKEN_CACHE) >= 64:
                 _CONTEXT_TOKEN_CACHE.pop(next(iter(_CONTEXT_TOKEN_CACHE)))
             _CONTEXT_TOKEN_CACHE[cache_key] = (tok, src)
-            inspect_data["contextTokens"] = tok
-            inspect_data["contextTokenSource"] = src
-            inspect_data["contextHighRisk"] = tok >= CONTEXT_TOKEN_LIMIT
+            if rpc_val is not None:
+                if rpc_stale or (tok > int(rpc_val * 1.35) and (tok - rpc_val) >= 12000):
+                    inspect_data["contextRpcStale"] = True
+                    inspect_data["contextRpcRawTokens"] = rpc_val
+                    inspect_data["contextTokens"] = max(tok, rpc_val)
+                    inspect_data["contextTokenSource"] = f"{src}_rpc_stale_fallback"
+                else:
+                    inspect_data["contextTokens"] = rpc_val
+            else:
+                inspect_data["contextTokens"] = tok
+                inspect_data["contextTokenSource"] = src
+            inspect_data["contextHighRisk"] = int(inspect_data["contextTokens"]) >= CONTEXT_TOKEN_LIMIT
         else:
-            inspect_data["contextTokenSource"] = src
-            inspect_data["contextHighRisk"] = False
+            if rpc_val is not None:
+                inspect_data["contextTokens"] = rpc_val
+                inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
+            else:
+                inspect_data["contextTokenSource"] = src
+                inspect_data["contextHighRisk"] = False
+    elif rpc_val is not None:
+        inspect_data["contextTokens"] = rpc_val
+        inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
 
+    _reconcile_selected_model(inspect_data)
     inspect_data.pop("contextText", None)
     return inspect_data
 
 
-def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) -> tuple[str, str]:
+def _classify_health(
+    inspect_data: dict[str, Any],
+    telemetry: dict[str, Any],
+    *,
+    peer_active_in_direct: bool = False,
+) -> tuple[str, str]:
     if not inspect_data.get("ok"):
         return ("offline_or_crashed", "Tab unresponsive or crashed; consider web_intervene(action='reload') or web_open_worker.")
     if inspect_data.get("mcpConnected") is False:
@@ -797,6 +899,11 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
             return ("needs_rescue", f"Worker has pending cards/results for {round(idle_ms/1000,1)}s; call web_intervene(action='rescue').")
         return ("working_plan_b_pending", "Tool cards/results pending auto-execution or Plan B v3 rescue.")
     if state == "stalled" and sentinel != "DONE":
+        if peer_active_in_direct:
+            return (
+                "waiting_for_peer",
+                "Direct-mode director is waiting while the peer worker tab is actively executing; no intervention needed.",
+            )
         return ("stalled", "Plan B-4 5-minute idle alert triggered; inspect lastAssistantReply and nudge or stop.")
     if state == "idle" and last_turn_role == "user" and idle_ms >= 35000 and not sentinel:
         return (
@@ -837,6 +944,11 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
         )
     if oom_risk == "high":
         return ("oom_high_risk", "AI Studio Build session is heavy (turnCount>=85 or DOM>=45k); write HANDOFF.md and call web_intervene(action='new_session') to open a fresh in-app chat thread.")
+    if peer_active_in_direct:
+        return (
+            "waiting_for_peer",
+            "Direct-mode director is idle while the peer worker tab is actively executing; keep watching.",
+        )
     return ("healthy_idle", "Worker is idle and ready for next prompt or review.")
 
 
@@ -1064,21 +1176,99 @@ def _wait_loop(
         time.sleep(min(poll_sec, max(0.5, timeout_sec - (time.time() - t0))))
 
 
+ACTIVE_WORKER_STATES = frozenset({"generating", "tool_running", "waiting_insert", "plan_b_recovering"})
+
+
+def _is_director_waiting_for_active_peer(
+    tab_id: int,
+    item: dict[str, Any],
+    peers: list[dict[str, Any]],
+    mstate: dict[str, Any],
+) -> bool:
+    """Return True when in direct mode, this tab is the Gemini director (idle/stalled with no pending cards)
+    and the peer AI Studio Build worker is actively executing."""
+    if mstate.get("mode") != "direct":
+        return False
+    if int(item.get("pendingExecCards") or 0) > 0 or int(item.get("pendingInsertButtons") or 0) > 0:
+        return False
+    if item.get("busy"):
+        return False
+    bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
+    dir_tid = bt.get("directorTabId")
+    wrk_tid = bt.get("workerTabId")
+    is_director = (dir_tid is not None and int(tab_id) == int(dir_tid)) or (
+        dir_tid is None and str(item.get("channelMode") or "") == "gemini"
+    )
+    if not is_director:
+        return False
+    for p in peers:
+        if not isinstance(p, dict) or not p.get("responsive", p.get("ok", False)):
+            continue
+        ptid = p.get("tabId")
+        if ptid is not None and int(ptid) == int(tab_id):
+            continue
+        if wrk_tid is not None and ptid is not None and int(ptid) != int(wrk_tid):
+            continue
+        if wrk_tid is None and not str(p.get("channelMode") or "").startswith("aistudio"):
+            continue
+        if str(p.get("state") or "") in ACTIVE_WORKER_STATES or bool(p.get("busy")):
+            return True
+    return False
+
+
+def _sync_build_quota_marker(item: dict[str, Any], diag: str, mstate: dict[str, Any]) -> None:
+    """Automatically track Build quota exhaustion timestamp so 16:00 daily reset failback works hands-free."""
+    ch = str(item.get("channelMode") or "")
+    if not ch.startswith("aistudio"):
+        return
+    try:
+        cur_mark = str(mstate.get("buildQuotaExhaustedAt") or "").strip()
+        if diag == "quota_exhausted" and not cur_mark:
+            mode_state.update_mode_state(
+                build_quota_exhausted_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                updated_by="auto_quota_detector",
+            )
+        elif diag in ("working", "done_sentinel", "done_oom_warning", "done_context_200k_warning") and cur_mark:
+            if mode_state.has_passed_next_daily_reset(cur_mark):
+                mode_state.update_mode_state(build_quota_exhausted_at="", updated_by="auto_quota_reset")
+    except Exception:
+        pass
+
+
 def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    caller = mode_state.get_caller_role()
+    mstate = mode_state.load_mode_state()
+    perm = mode_state.check_caller_permission(name, args, caller=caller, state=mstate)
+    if not perm.get("allowed"):
+        return {"ok": False, **perm}
+
     if name == "web_list_workers":
         res = _rpc("list_workers", timeout_sec=15.0)
         if not res.get("ok"):
             return res
         telem = _read_telemetry_summary(10)
         workers = res.get("workers") if isinstance(res.get("workers"), list) else []
+        bound_ids = mode_state.get_bound_tab_ids(mstate)
+        visible_workers = [
+            w for w in workers
+            if isinstance(w, dict) and (caller != "browser" or not bound_ids or w.get("tabId") in bound_ids)
+        ]
         enriched = []
-        for w in workers:
-            if not isinstance(w, dict):
-                continue
+        for w in visible_workers:
             item = dict(w)
             if item.get("responsive") and isinstance(item.get("tabId"), int):
-                item = _enrich_context_tokens(item["tabId"], item, fetch_if_missing=False)
-            diag, rec = _classify_health(item, telem) if item.get("responsive") else ("offline_or_crashed", "Tab unresponsive; reload or open fresh tab.")
+                item = _enrich_context_tokens(item["tabId"], item, fetch_if_missing=True)
+            peer_active = (
+                _is_director_waiting_for_active_peer(int(item["tabId"]), item, visible_workers, mstate)
+                if item.get("responsive") and isinstance(item.get("tabId"), int)
+                else False
+            )
+            diag, rec = (
+                _classify_health(item, telem, peer_active_in_direct=peer_active)
+                if item.get("responsive")
+                else ("offline_or_crashed", "Tab unresponsive; reload or open fresh tab.")
+            )
+            _sync_build_quota_marker(item, diag, mstate)
             ch_hint = str(item.get("channelMode") or ("gemini" if str(item.get("site") or "").lower() == "gemini" else ""))
             item["recommendedProfile"] = _resolve_profile("auto", ch_hint)
             item["diagnosis"] = diag
@@ -1086,6 +1276,14 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             enriched.append(item)
         return {
             "ok": True,
+            "orchestrationMode": {
+                "mode": mstate["mode"],
+                "caller": caller,
+                "boundTabs": mstate["boundTabs"],
+                "handoffPath": mstate["handoffPath"],
+                "buildQuotaExhaustedAt": mstate["buildQuotaExhaustedAt"],
+                "buildDailyResetReady": mode_state.has_passed_next_daily_reset(mstate["buildQuotaExhaustedAt"]),
+            },
             "workerCount": len(enriched),
             "workers": enriched,
             "recentTelemetry": telem,
@@ -1142,17 +1340,37 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
         inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
         telem = _read_telemetry_summary(telemetry_minutes)
-        diag, rec = _classify_health(inspect_res, telem)
+        peer_active = False
+        if mstate.get("mode") == "direct" and inspect_res.get("ok") and not inspect_res.get("busy"):
+            bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
+            wrk_tid = bt.get("workerTabId")
+            dir_tid = bt.get("directorTabId")
+            is_dir = (dir_tid is not None and tab_id == int(dir_tid)) or (
+                dir_tid is None and str(inspect_res.get("channelMode") or "") == "gemini"
+            )
+            if is_dir and wrk_tid is not None and int(wrk_tid) != tab_id:
+                peer_snap = _rpc("inspect", tab_id=int(wrk_tid), payload={"summaryOnly": True}, timeout_sec=8.0)
+                if isinstance(peer_snap, dict) and peer_snap.get("ok"):
+                    peer_snap["tabId"] = int(wrk_tid)
+                    peer_snap["responsive"] = True
+                    peer_active = _is_director_waiting_for_active_peer(tab_id, inspect_res, [peer_snap], mstate)
+        diag, rec = _classify_health(inspect_res, telem, peer_active_in_direct=peer_active)
+        _sync_build_quota_marker(inspect_res, diag, mstate)
         return {
             "ok": bool(inspect_res.get("ok")),
             "tabId": tab_id,
+            "orchestrationMode": mstate["mode"],
             "diagnosis": diag,
             "recommendedAction": rec,
             "recommendedProfile": _resolve_profile("auto", str(inspect_res.get("channelMode") or "")),
             "orchestratorHint": (
-                "Gemini 增量模式：审阅本步输出与改动后再派下一小步；源码修改请继续派给网页端。"
-                if str(inspect_res.get("channelMode") or "") == "gemini"
-                else "AI Studio Build 长闭环模式：验收 diff 与测试后若有缺陷，打包成一次集中 Debug 单派回 Build，勿自己改业务源码。"
+                "直连模式：Gemini 为技术主脑、Build 为程序员、宿主仅做通道运维与甲方接口。"
+                if mstate["mode"] == "direct"
+                else (
+                    "Gemini 增量模式：审阅本步输出与改动后再派下一小步；源码修改请继续派给网页端。"
+                    if str(inspect_res.get("channelMode") or "") == "gemini"
+                    else "AI Studio Build 长闭环模式：验收 diff 与测试后若有缺陷，打包成一次集中 Debug 单派回 Build，勿自己改业务源码。"
+                )
             ),
             "worker": inspect_res,
             "telemetry": telem,
@@ -1205,20 +1423,34 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "profile": profile, "dispatch": disp, "attachmentWarnings": file_errors}
 
         req_wait = str(args.get("wait_mode") or "auto")
-        effective_wait = req_wait if req_wait in ("sync", "async") else (
-            "async" if (profile == "aistudio_autonomous" or gemini_tool in ("deep_research", "video")) else "sync"
-        )
+        wait_coerced = False
+        if caller == "browser":
+            # Prevent two web tabs from deadlocking in mutual synchronous wait_mode='sync'.
+            if req_wait != "async":
+                wait_coerced = True
+            effective_wait = "async"
+        else:
+            effective_wait = req_wait if req_wait in ("sync", "async") else (
+                "async" if (profile == "aistudio_autonomous" or gemini_tool in ("deep_research", "video")) else "sync"
+            )
         if effective_wait == "async":
-            return {
+            out_async: dict[str, Any] = {
                 "ok": True,
                 "mode": "async",
                 "profile": profile,
                 "tabId": tab_id,
                 "dispatch": disp,
                 "attachmentWarnings": file_errors,
-                "orchestratorHint": "任务已异步派发。保持编排者职责：用 web_wait_until_settled 或 web_supervise_worker 监督进度，勿在本地重复动手改代码。",
+                "orchestratorHint": (
+                    "直连消息已异步送达对方标签页，请结束本轮等待对方完成后自动回报。"
+                    if caller == "browser"
+                    else "任务已异步派发。保持编排者职责：用 watch_worker.py 或 web_supervise_worker 监督进度，勿在本地重复动手改代码。"
+                ),
                 "nextHint": "Use web_supervise_worker(tab_id) for status snapshots or web_wait_until_settled(tab_id) to monitor until completion.",
             }
+            if wait_coerced:
+                out_async["waitModeCoercedToAsync"] = True
+            return out_async
 
         default_timeout = 120
         default_grace = 5.0 if profile == "gemini_iterative" else 18.0
@@ -1262,12 +1494,52 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
 
     if name == "web_intervene":
-        tab_id = int(args["tab_id"])
         action = str(args.get("action") or "").strip().lower()
-        if action == "reload":
-            return _rpc("reload_worker", tab_id=tab_id, timeout_sec=20.0)
+        if action == "get_mode":
+            cur = mode_state.load_mode_state()
+            return {
+                "ok": True,
+                "caller": caller,
+                "stateFile": str(mode_state.get_mode_state_path()),
+                **cur,
+                "buildDailyResetReady": mode_state.has_passed_next_daily_reset(cur.get("buildQuotaExhaustedAt", "")),
+            }
+        if action == "set_mode":
+            req_mode = args.get("mode")
+            try:
+                updated = mode_state.update_mode_state(
+                    mode=str(req_mode).strip().lower() if req_mode is not None else None,
+                    director_tab_id=args["director_tab_id"] if "director_tab_id" in args else ...,
+                    worker_tab_id=args["worker_tab_id"] if "worker_tab_id" in args else ...,
+                    handoff_path=str(args["handoff_path"]) if "handoff_path" in args and args["handoff_path"] is not None else None,
+                    build_quota_exhausted_at=(
+                        str(args["build_quota_exhausted_at"])
+                        if "build_quota_exhausted_at" in args and args["build_quota_exhausted_at"] is not None
+                        else None
+                    ),
+                    clear_bound_tabs=bool(args.get("clear_bound_tabs", False)),
+                    updated_by=f"mcp:{caller}",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), "allowedModes": list(mode_state.VALID_MODES)}
+            return {
+                "ok": True,
+                "caller": caller,
+                "stateFile": str(mode_state.get_mode_state_path()),
+                **updated,
+                "note": (
+                    "已即时切换为直连模式（零重启生效）：网页端仅可操作已绑定工位对且高危动作受程序硬拦截。"
+                    if updated["mode"] == "direct"
+                    else "已即时切换为宿主主导模式（零重启生效）：所有网页端 web-supervisor.* 调用已被服务端硬拦截。"
+                ),
+            }
         if action == "reload_extension":
             return _rpc("reload_extension", timeout_sec=10.0)
+        if args.get("tab_id") is None:
+            return {"ok": False, "error": "missing_tab_id", "action": action}
+        tab_id = int(args["tab_id"])
+        if action == "reload":
+            return _rpc("reload_worker", tab_id=tab_id, timeout_sec=20.0)
         if action == "new_session":
             return _rpc("new_session", tab_id=tab_id, payload={}, timeout_sec=20.0)
         if action == "new_app":
@@ -1392,7 +1664,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
                 "result": {
                     "protocolVersion": client_proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "web-supervisor", "version": "1.1.0"},
+                    "serverInfo": {"name": "web-supervisor", "version": "1.3.0"},
                 },
             }
         )
@@ -1456,7 +1728,15 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
 
 
 def main() -> None:
-    _log("supervisor_mcp.py v1.1.0 started (bridge=" + BRIDGE_BASE + ")")
+    _log(
+        "supervisor_mcp.py v1.3.0 started (bridge="
+        + BRIDGE_BASE
+        + ", caller="
+        + mode_state.get_caller_role()
+        + ", mode="
+        + mode_state.load_mode_state().get("mode", "direct")
+        + ")"
+    )
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="sup-mcp")
     try:
         for raw_line in sys.stdin.buffer:

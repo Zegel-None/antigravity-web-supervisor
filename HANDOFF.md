@@ -1,10 +1,10 @@
 # Handoff: Antigravity Web Supervisor
 
 ## Session Metadata
-- Created: 2026-12-15 20:05 (+08:00)
+- Created: 2026-12-16 03:00 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: **v1.2.1** production-hardened and live-verified; all **16/16 Hook tests + 11/11 Watch Worker tests + 16/16 Extension VM tests** green; includes v1.2.0 features (0-Token watcher, exact 200K context guard on both AI Studio Build & Gemini Web, 1-project-1-app in-app `+` `new_session`, 16:00 daily quota reset failback, `docs/DEEPSEEK_ADAPTER_GUIDE.md`) plus v1.2.1 live hotfix (Patch 6b-3 ignoring AI Studio Build in-app new-chat header `Cancel` button in `_d()`, fixing background `new_session` `"AI Studio"` space regex, and clearing stale `ve.chips` on `new_chat`).
+- Status: **v1.3.0** Unified Dual-Mode architecture shipped and verified; all **8/8 Mode State & Guard tests + 16/16 Hook tests + 17/17 Watch Worker tests + Direct MCP tests + Model Selection tests + 18/18 Extension VM tests** green (`agnix` 0 errors, `LEAK_COUNT=0`). Key v1.3.0 upgrades: zero-restart `direct`/`host` hot switching (`mcp/mode_state.py`), server-side least-privilege browser caller guard & bound-tab whitelist (`WEB_SUPERVISOR_CALLER=browser`), dual-tab 0-Token watcher (`watch_worker.py --mode direct`) with `waiting_for_peer` suppression and proactive 200K / 16:00 auto-wake, unified cross-host `skills/web-supervisor/SKILL.md`, `select_model` (`neon`/`carbon`/`hydrogen`), and fresh-auth `token_tap_main.js` + stale-RPC `tiktoken` fallback.
 
 ## Current State Summary
 

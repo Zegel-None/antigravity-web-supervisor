@@ -51,6 +51,7 @@ def main() -> int:
         servers = data["mcpServers"]
         assert "web-supervisor" in servers, servers
         assert servers["web-supervisor"]["args"] == [str(ROOT / "mcp" / "supervisor_mcp.py")]
+        assert servers["web-supervisor"]["env"]["WEB_SUPERVISOR_CALLER"] == "browser"
         assert servers["webcodex"] == original["mcpServers"]["webcodex"]
         assert data["unrelated"] == {"keep": True}
         assert list(Path(tmp).glob("proxy.json.bak-*")), "missing config backup"

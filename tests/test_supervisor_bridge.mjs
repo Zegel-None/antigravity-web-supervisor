@@ -658,11 +658,13 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   FakeXHR.prototype.setRequestHeader = function(k, v) { this._hdrs[k] = v; };
   FakeXHR.prototype.addEventListener = function(ev, fn) { this._h[ev] = fn; };
   FakeXHR.prototype.send = function(body) { sentReqs.push({ req: this, body }); };
+  const tapListeners = {};
   const tapSb = {
     window: {},
     document: { documentElement: docEl },
     location: { pathname: '/apps/96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c' },
     XMLHttpRequest: FakeXHR,
+    addEventListener: (ev, fn) => { tapListeners[ev] = fn; },
     setTimeout: (fn) => { fn(); return 0; },
   };
   tapSb.window = tapSb;
@@ -673,6 +675,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   const xhr1 = new FakeXHR();
   xhr1.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/LoadCodeAssistantInteractionHistory');
   xhr1.setRequestHeader('x-goog-api-key', 'TEST');
+  xhr1.setRequestHeader('Authorization', 'SAPISIDHASH OLD_TOKEN');
   xhr1.send('["96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c",100,null,null,null,"CA175"]');
   xhr1.readyState = 4;
   xhr1.responseText = '[null,[[[[[null,"hi"]],"model"],null,1,1,"models/gemini-4-hydrogen",null,["16141","133"],"CA175"],[[[[[null,"t47"]],"model"],null,47,1,"models/gemini-4-hydrogen",null,["21617","5459","129411"],"CA175"]]]';
@@ -685,21 +688,32 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(parsed.model, 'models/gemini-4-hydrogen');
   assert.equal(parsed.appletId, '96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c');
 
-  // 2) Live StreamRunAgentTask finishes without inline tokens -> auto read-only refresh fetches Turn 55 (>200K!)
+  // 2) Live StreamRunAgentTask finishes with fresh Authorization header -> refresh uses fresh header & fetches Turn 55 (>200K!)
   const xhr2 = new FakeXHR();
   xhr2.open('POST', 'https://alkalimakersuiteapplets.pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.applets.AppletGenerationService/StreamRunAgentTask');
-  xhr2.send('[...]');
+  xhr2.setRequestHeader('Authorization', 'SAPISIDHASH FRESH_TOKEN');
+  xhr2.send('["models/gemini-4-carbon"]');
   xhr2.readyState = 4;
   xhr2.responseText = '["stream_without_usage_metadata"]';
   xhr2._h.loadend.call(xhr2);
+  assert.equal(docEl.dataset.mcpStreamModel, 'models/gemini-4-carbon');
   assert.equal(sentReqs.length, 3, 'Expected auto read-only LoadCodeAssistantInteractionHistory refresh');
   const refreshXhr = sentReqs[2].req;
+  assert.equal(refreshXhr._hdrs.Authorization, 'SAPISIDHASH FRESH_TOKEN', 'Refresh must use freshest Authorization header');
   refreshXhr.status = 200;
   refreshXhr.readyState = 4;
   refreshXhr.responseText = '[null,[[[[[null,"t55"]],"model"],null,55,1,"models/gemini-4-hydrogen",null,["25000","3200","180500"],"CA175"]]]';
   refreshXhr._h.load.call(refreshXhr);
   parsed = JSON.parse(docEl.dataset.mcpTokenUsage);
   assert.equal(parsed.promptTokens, 205500);
+  assert.equal(parsed.stale, false);
+
+  // 2b) On mcp-token-tap-reset (in-app '+' new_chat), stale lastHistoryReq is dropped and dataset cleared
+  assert.equal(typeof tapListeners['mcp-token-tap-reset'], 'function');
+  tapListeners['mcp-token-tap-reset']();
+  assert.equal(docEl.dataset.mcpTokenUsage, undefined);
+  // Re-seed usage for step 3 inspect check
+  docEl.dataset.mcpTokenUsage = JSON.stringify(parsed);
 
   // 3) Verify inspectNow reads exact server tokens (uncached+cached=205500) and flags contextHighRisk >= 200K
   const t1 = new MockEl('div', { class: 'chat-turn-container model' }, 'Done');
@@ -724,6 +738,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.ok(snap.contextTextChars > 0);
   assert.ok(snap.contextTextHash.length > 0);
   assert.equal(snap.contextText, 'Done');
+  assert.equal(snap.uiSelectedModel, 'models/gemini-4-carbon');
 }
 
 // ---------- Test 16: Patched _d() ignores in-app '+' header Cancel button & background new_session matches 'AI Studio' ----------
@@ -803,4 +818,4 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(modeBtn.clicked, 1);
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (18/18)!');
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (18/18, with fresh-auth token tap & reset)!');
