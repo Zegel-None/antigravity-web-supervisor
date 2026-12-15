@@ -9,7 +9,7 @@ Use the `web-supervisor` MCP (`web_list_workers`, `web_dispatch_task`, `web_supe
 
 ## 1. Channel Priority & Workflows (CRITICAL — Daily Quota First)
 
-**AI Studio Build quota resets DAILY (use-it-or-lose-it).** Therefore, **Google AI Studio Build is ALWAYS the primary default workhorse** — prioritize exhausting AI Studio Build's daily quota before spending Gemini turns:
+**AI Studio Build quota resets DAILY at 16:00 local time (UTC+8 / 00:00 Pacific Time, use-it-or-lose-it).** Therefore, **Google AI Studio Build is ALWAYS the primary default workhorse** — prioritize exhausting AI Studio Build's daily quota before spending Gemini turns:
 
 - **Route to AI Studio Build FIRST (Default Workhorse)**:
   1. All heavy / long-running tasks (multi-file implementation, refactors, benchmarks, report generation, concentrated Debug);
@@ -48,8 +48,9 @@ Best for: Gemini-exclusive native capabilities (`Deep Research`, `Canvas`, `Goog
 2. Let `settle_grace_sec` stay short (`5s`). Review Gemini's reply after each step before sending the next slice.
 3. If you discover a pile of small follow-up tasks instead of 1 quick check, bundle them and route back to AI Studio Build while daily Build quota remains.
 
-### C. Quota Failover & Dual-Pool Exhaustion Hard-Stop (NON-NEGOTIABLE)
-- **Primary → Failover**: If **AI Studio Build** hits its quota/rate limit (`diagnosis == "quota_exhausted"` or visible limit message), seamlessly **fail over heavy construction to Gemini Web** (reuse the same `PLAN_WAVE_*.md` Spec Packet, slicing remaining work into verifiable incremental milestones suited to Gemini).
+### C. Quota Failover, 16:00 Daily Failback & Dual-Pool Exhaustion Hard-Stop (NON-NEGOTIABLE)
+- **Primary → Failover**: If **AI Studio Build** hits its daily quota/rate limit (`diagnosis == "quota_exhausted"` or visible limit message), record the failover timestamp/reset time and seamlessly **fail over heavy construction to Gemini Web** (reuse the same `PLAN_WAVE_*.md` Spec Packet, slicing remaining work into verifiable incremental milestones suited to Gemini).
+- **Daily 16:00 Reset → Failback to Build**: AI Studio Build's daily quota resets at **16:00 local time (UTC+8 / 00:00 Pacific Time)**. Once local time passes the next **16:00** reset boundary (or the quota card's stated countdown elapses), do **NOT** stay on Gemini indefinitely: let the current Gemini milestone finish cleanly at a verifiable checkpoint, then **switch subsequent heavy / batched waves back to AI Studio Build** — first call `web_intervene(tab_id, action="reload")` (or `new_session`) on the parked Build tab to clear any stale cached quota banner, then dispatch and ensure `web_build_instructions(action="set_project", ...)` is synced so the fresh day's Build quota is consumed first.
 - **Both Pools Exhausted → HARD STOP**: If **BOTH** AI Studio Build AND Gemini Web exhaust their independent quota pools, Antigravity MUST **immediately stop**, save the exact checkpoint to `ORCHESTRATOR_MISSION.md`, and report status + blockers to the human. **NEVER fall back to Antigravity editing source code locally.**
 
 ## 2. Secondary-Monitor Fixed-Layout Discipline (MANDATORY)

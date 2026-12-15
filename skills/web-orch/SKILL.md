@@ -24,7 +24,7 @@ Every generated new-chat launch prompt **MUST** include these 5 items (without t
 1. **Line-Start Lock Trigger**: First line starts with `/web-orch` or `开启网页编排模式` (optionally prefixed with `/goal ` for long autonomous runs). Must be at line start so `orchestrator_guard.py` activates cleanly without false positives.
 2. **Ground-Truth Entry Pointer**: Exact path to `HANDOFF.md` (or project root + 1-sentence goal if starting from scratch).
 3. **Project Hard Red Lines**: Non-negotiable constraints the model cannot guess (e.g., never merge/push `main`, no holdout leakage, GPU VRAM cleanup, read-only source data). Sync these into AI Studio Build's global project slot.
-4. **Build-First Daily Quota & Hard Stop**: AI Studio Build quota resets **daily** (use-it-or-lose-it) — always prioritize exhausting Build first (all heavy tasks + batched bundles of light tasks); use Gemini Web only for Gemini-exclusive tools (`Deep Research`/`Canvas`/Search/media), single quick low-latency checks, or failover after Build's daily quota runs out. If **both** pools exhaust → save `HANDOFF.md` / `ORCHESTRATOR_MISSION.md` and STOP (never fall back to local Antigravity coding).
+4. **Build-First Daily Quota, 16:00 Failback & Hard Stop**: AI Studio Build quota resets **daily at 16:00 local time (UTC+8 / 00:00 PT)** (use-it-or-lose-it) — always prioritize exhausting Build first (all heavy tasks + batched bundles of light tasks); use Gemini Web only for Gemini-exclusive tools (`Deep Research`/`Canvas`/Search/media), single quick low-latency checks, or failover after Build's daily quota runs out. After failing over to Gemini, once local time passes the next **16:00** reset boundary and the current Gemini milestone cleanly wraps up, **fail back to AI Studio Build** for subsequent heavy/batched work. If **both** pools exhaust → save `HANDOFF.md` / `ORCHESTRATOR_MISSION.md` and STOP (never fall back to local Antigravity coding).
 5. **Stop & Teardown Criteria**: Quantitative/clear completion condition + mandatory teardown (`web_build_instructions(action="clear_project")` + update `HANDOFF.md`).
 
 **Do NOT hardcode** low-level MCP tool arguments, 120s polling loops, Plan B rescue mechanics, `watch_worker.py` / `schedule` intervals, or secondary-monitor rules into the prompt — the model already has `web-worker-supervisor` and can adapt autonomously.
@@ -39,6 +39,6 @@ Every generated new-chat launch prompt **MUST** include these 5 items (without t
 - <red line 1>
 - <red line 2>
 
-执行底线：优先把 AI Studio Build 当日额度用满（重活及批量轻活打包派 Build；仅 Gemini 独占能力、单次极轻秒回或 Build 日额耗尽后走 Gemini）；双池均耗尽则更新 HANDOFF.md 立即停机汇报，禁止本地代写业务源码。
+执行底线：优先把 AI Studio Build 当日额度用满（每日 16:00 重置；重活及批量轻活打包派 Build；仅 Gemini 独占能力、单次极轻秒回或 Build 日额耗尽后转 Gemini；转 Gemini 后跨过下一个 16:00 且当前里程碑收口即切回 Build）；双池均耗尽则更新 HANDOFF.md 立即停机汇报，禁止本地代写业务源码。
 完成判据：<clear stop condition>；收尾时清空 AI Studio 全局项目槽位（`clear_project`）并更新 `HANDOFF.md`。
 ```
