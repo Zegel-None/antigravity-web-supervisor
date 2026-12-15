@@ -606,6 +606,129 @@ def _looks_like_quota_exhausted(inspect_data: dict[str, Any]) -> bool:
     return any(p in low for p in QUOTA_LIMIT_PHRASES)
 
 
+CONTEXT_TOKEN_LIMIT = int(os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT", "200000"))
+_CONTEXT_TOKEN_CACHE: dict[tuple[int, str, str], tuple[int, str]] = {}
+_TIKTOKEN_ENC: Any = None
+_TIKTOKEN_CHECKED = False
+
+
+def _count_tokens_text(text: str) -> tuple[int | None, str]:
+    """Count exact tokens via free Google countTokens API (if GEMINI_API_KEY set) or local tiktoken o200k_base.
+
+    Never falls back to rough character-division heuristics.
+    """
+    global _TIKTOKEN_ENC, _TIKTOKEN_CHECKED
+    if not text:
+        return (0, "empty")
+
+    api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    if api_key:
+        model = (os.environ.get("WEB_SUPERVISOR_COUNT_MODEL") or "gemini-2.5-flash").strip()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:countTokens"
+        payload = json.dumps({"contents": [{"parts": [{"text": text}]}]}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            total = data.get("totalTokens")
+            if isinstance(total, (int, float)) and int(total) >= 0:
+                return (int(total), "gemini_count_tokens_api")
+        except Exception:
+            pass
+
+    if not _TIKTOKEN_CHECKED:
+        _TIKTOKEN_CHECKED = True
+        try:
+            import tiktoken  # type: ignore
+
+            _TIKTOKEN_ENC = tiktoken.get_encoding("o200k_base")
+        except Exception:
+            _TIKTOKEN_ENC = None
+
+    if _TIKTOKEN_ENC is not None:
+        try:
+            return (len(_TIKTOKEN_ENC.encode(text, disallowed_special=())), "local_tiktoken_o200k")
+        except Exception:
+            pass
+
+    return (None, "tokenizer_unavailable")
+
+
+def _enrich_context_tokens(
+    tab_id: int,
+    inspect_data: dict[str, Any],
+    *,
+    fetch_if_missing: bool = True,
+) -> dict[str, Any]:
+    """Attach exact contextTokens/contextHighRisk onto an inspect snapshot."""
+    if not isinstance(inspect_data, dict) or not inspect_data.get("ok"):
+        return inspect_data
+
+    inspect_data["contextLimitTokens"] = CONTEXT_TOKEN_LIMIT
+    if inspect_data.get("contextTokenSource") == "aistudio_server_rpc":
+        val = inspect_data.get("contextTokens")
+        if isinstance(val, (int, float)) and int(val) > 0:
+            inspect_data["contextTokens"] = int(val)
+            inspect_data["contextHighRisk"] = int(val) >= CONTEXT_TOKEN_LIMIT
+            inspect_data.pop("contextText", None)
+            return inspect_data
+
+    text_hash = str(inspect_data.get("contextTextHash") or "")
+    text_chars = int(inspect_data.get("contextTextChars") or 0)
+    url = str(inspect_data.get("url") or "")
+    if text_chars <= 0 or not text_hash:
+        inspect_data["contextTokens"] = 0
+        inspect_data["contextTokenSource"] = "empty"
+        inspect_data["contextHighRisk"] = False
+        inspect_data.pop("contextText", None)
+        return inspect_data
+
+    cache_key = (int(tab_id), url, text_hash)
+    if cache_key in _CONTEXT_TOKEN_CACHE:
+        tok, src = _CONTEXT_TOKEN_CACHE[cache_key]
+        inspect_data["contextTokens"] = tok
+        inspect_data["contextTokenSource"] = src
+        inspect_data["contextHighRisk"] = tok >= CONTEXT_TOKEN_LIMIT
+        inspect_data.pop("contextText", None)
+        return inspect_data
+
+    if not fetch_if_missing:
+        inspect_data.pop("contextText", None)
+        return inspect_data
+
+    raw_text = inspect_data.get("contextText")
+    if not isinstance(raw_text, str):
+        full = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True, "includeContextText": True}, timeout_sec=15.0)
+        if isinstance(full, dict) and full.get("ok") and isinstance(full.get("contextText"), str):
+            raw_text = full["contextText"]
+        else:
+            raw_text = ""
+
+    if raw_text:
+        tok, src = _count_tokens_text(raw_text)
+        if tok is not None:
+            if len(_CONTEXT_TOKEN_CACHE) >= 64:
+                _CONTEXT_TOKEN_CACHE.pop(next(iter(_CONTEXT_TOKEN_CACHE)))
+            _CONTEXT_TOKEN_CACHE[cache_key] = (tok, src)
+            inspect_data["contextTokens"] = tok
+            inspect_data["contextTokenSource"] = src
+            inspect_data["contextHighRisk"] = tok >= CONTEXT_TOKEN_LIMIT
+        else:
+            inspect_data["contextTokenSource"] = src
+            inspect_data["contextHighRisk"] = False
+
+    inspect_data.pop("contextText", None)
+    return inspect_data
+
+
 def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) -> tuple[str, str]:
     if not inspect_data.get("ok"):
         return ("offline_or_crashed", "Tab unresponsive or crashed; consider web_intervene(action='reload') or web_open_worker.")
@@ -619,6 +742,12 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
     consec_fmt = int(wd.get("consecutiveFormatNudges") or 0)
     consec_err = int(telemetry.get("consecutiveTailErrors") or 0)
     oom_risk = str(inspect_data.get("oomRisk") or "low")
+    ctx_tokens = inspect_data.get("contextTokens")
+    ctx_limit = int(inspect_data.get("contextLimitTokens") or CONTEXT_TOKEN_LIMIT)
+    ctx_src = str(inspect_data.get("contextTokenSource") or "")
+    ctx_high = bool(inspect_data.get("contextHighRisk")) or (
+        isinstance(ctx_tokens, (int, float)) and int(ctx_tokens) >= ctx_limit
+    )
     sentinel = inspect_data.get("sentinel")
     last_turn_role = str(inspect_data.get("lastTurnRole") or "")
     if not last_turn_role:
@@ -649,6 +778,11 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
     if state == "circuit_breaker" or consec_fmt >= 2:
         return ("circuit_breaker_tripped", "Plan B-5 format correction hit 2-nudge circuit breaker; use web_intervene(action='nudge') with clear JSONL guidance.")
     if state in ("generating", "tool_running"):
+        if ctx_high and isinstance(ctx_tokens, (int, float)):
+            return (
+                "working_context_200k_warning",
+                f"Worker is active, but context reached {int(ctx_tokens):,} / {ctx_limit:,} tokens ({ctx_src}). After this turn finishes, write/update HANDOFF.md and call web_intervene(action='new_session') to rotate.",
+            )
         if oom_risk == "high":
             return ("working_oom_warning", "Worker is active, but AI Studio Build turn/DOM count is high; plan a HANDOFF.md rotation after this run.")
         return ("working", "Worker is actively generating or executing a WebCodex tool.")
@@ -682,11 +816,21 @@ def _classify_health(inspect_data: dict[str, Any], telemetry: dict[str, Any]) ->
             "AI Studio Build quota/rate-limit detected. Fail over remaining work to Gemini Web; if BOTH pools are exhausted, HARD STOP, save ORCHESTRATOR_MISSION.md, and report to human (NEVER code locally).",
         )
     if sentinel == "DONE":
+        if ctx_high and isinstance(ctx_tokens, (int, float)):
+            return (
+                "done_context_200k_warning",
+                f"Worker reported [[SUPERVISOR_DONE]] and context reached {int(ctx_tokens):,} / {ctx_limit:,} tokens ({ctx_src}). Verify outputs, write/update HANDOFF.md, and call web_intervene(action='new_session') before the next wave.",
+            )
         if oom_risk == "high":
-            return ("done_oom_warning", "Worker reported [[SUPERVISOR_DONE]]. Verify outputs and consider rotating to a fresh Build tab next.")
+            return ("done_oom_warning", "Worker reported [[SUPERVISOR_DONE]]. Verify outputs and write HANDOFF.md + call web_intervene(action='new_session') next.")
         return ("done_sentinel", "Worker reported [[SUPERVISOR_DONE]]; ready for Antigravity verification and Debug check.")
+    if ctx_high and isinstance(ctx_tokens, (int, float)):
+        return (
+            "context_limit_200k",
+            f"Context reached {int(ctx_tokens):,} / {ctx_limit:,} tokens ({ctx_src}) — rotate now to prevent long-context attention drift: write/update HANDOFF.md FIRST, then call web_intervene(action='new_session') (in-app '+' on AI Studio Build / fresh chat on Gemini Web).",
+        )
     if oom_risk == "high":
-        return ("oom_high_risk", "AI Studio Build session is heavy (turnCount>=85 or DOM>=45k); ask user before rotating to a fresh Build tab with HANDOFF.md.")
+        return ("oom_high_risk", "AI Studio Build session is heavy (turnCount>=85 or DOM>=45k); write HANDOFF.md and call web_intervene(action='new_session') to open a fresh in-app chat thread.")
     return ("healthy_idle", "Worker is idle and ready for next prompt or review.")
 
 
@@ -925,9 +1069,11 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         for w in workers:
             if not isinstance(w, dict):
                 continue
-            diag, rec = _classify_health(w, telem) if w.get("responsive") else ("offline_or_crashed", "Tab unresponsive; reload or open fresh tab.")
             item = dict(w)
-            ch_hint = str(w.get("channelMode") or ("gemini" if str(w.get("site") or "").lower() == "gemini" else ""))
+            if item.get("responsive") and isinstance(item.get("tabId"), int):
+                item = _enrich_context_tokens(item["tabId"], item, fetch_if_missing=False)
+            diag, rec = _classify_health(item, telem) if item.get("responsive") else ("offline_or_crashed", "Tab unresponsive; reload or open fresh tab.")
+            ch_hint = str(item.get("channelMode") or ("gemini" if str(item.get("site") or "").lower() == "gemini" else ""))
             item["recommendedProfile"] = _resolve_profile("auto", ch_hint)
             item["diagnosis"] = diag
             item["recommendedAction"] = rec
@@ -988,6 +1134,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         recent_turns = int(args.get("recent_turns") or 3)
         telemetry_minutes = int(args.get("telemetry_minutes") or 10)
         inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
+        inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
         telem = _read_telemetry_summary(telemetry_minutes)
         diag, rec = _classify_health(inspect_res, telem)
         return {

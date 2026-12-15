@@ -260,7 +260,7 @@ def _build_anchor_message(state: dict[str, Any], just_toggled: str = "") -> str:
         "通道优先级（重要）：AI Studio Build 额度每日 16:00（本地时间 / UTC+8）刷新清零，默认绝对优先消耗 Build 当日额度——所有重活、长活以及成批零碎轻活（打包成清单）均优先派给 AI Studio Build（profile='aistudio_autonomous'）；"
         "仅在需要 Gemini 独占能力（Deep Research/Canvas/联网/生图视频音乐）、单次极轻秒回检查、或 Build 当日额度打空接力时，才使用 Gemini 网页端（profile='gemini_iterative'）。"
         "若当日 Build 耗尽已转 Gemini 接力，在跨过下一个 16:00 重置点且当前 Gemini 里程碑收口后，应主动切回 AI Studio Build 承接后续重活。"
-        "AI Studio Build 遵循「一项目一 App」：同项目需要清上下文/防 OOM 轮换时，必须先写好最新 HANDOFF.md，再调用 web_intervene(action='new_session') 点击应用内 '+'（新对话）开启同应用空线程，严禁反复回 /apps 建新应用以免触发 CreateApplet 429（仅启动全新项目时才用 action='new_app'）。"
+        "AI Studio Build 遵循「一项目一 App」且两端（Build/Gemini）上下文上限均为 200K tokens：当 contextTokens>=200K 或 oomRisk=='high' 需轮换清上下文时，必须先写好最新 HANDOFF.md，再调用 web_intervene(action='new_session')（Build 内自动点应用内 '+' 开同应用空线程，严禁反复回 /apps 建新应用触发 CreateApplet 429；仅启动全新项目时用 action='new_app'）。"
         "若两者独立额度池均耗尽，必须立即停机落盘总账本并向人类汇报，绝不允许自己代写源码。"
         "严禁静默跳过任何工具报错/告警（包括 web_build_instructions 写入失败、Max 档位切换失败、扩展断连、密钥弹窗等）：遇到故障或被迫绕行必须明确报给人类。"
         "长程等网页端干活时优先在后台挂 0-Token 哨兵（python watch_worker.py --tab-id <id> --max-minutes 25）等待完成/异常唤醒，避免主对话每几分钟自巡浪费上下文与 Token。"

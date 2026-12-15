@@ -883,7 +883,54 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       });
       turns.push({role,text,toolBlocks:blocks});
     }
-    return {totalTurnNodes:nodes.length,recentTurns:turns};
+    return {totalTurnNodes:nodes.length,recentTurns:turns,allTurnNodes:nodes};
+  };
+  const readServerTokenUsage=(mode,turnCount)=>{
+    if(!mode||!mode.startsWith("aistudio_build")||turnCount<=0)return null;
+    try{
+      const raw=document.documentElement&&document.documentElement.dataset?document.documentElement.dataset.mcpTokenUsage:"";
+      if(!raw)return null;
+      const obj=JSON.parse(raw);
+      if(!obj||typeof obj.promptTokens!=="number"||!Number.isFinite(obj.promptTokens)||obj.promptTokens<=0)return null;
+      const m=String(location.pathname||"").match(/\\/(?:app\\/)?apps\\/([^/?#]+)/i);
+      const curApp=m?m[1]:"";
+      if(obj.appletId&&curApp&&obj.appletId!==curApp)return null;
+      return {
+        contextTokens:Math.round(obj.promptTokens),
+        contextOutputTokens:typeof obj.outputTokens==="number"?Math.round(obj.outputTokens):null,
+        contextThoughtTokens:typeof obj.thoughtTokens==="number"?Math.round(obj.thoughtTokens):null,
+        contextModel:String(obj.model||""),
+        contextTokenSource:"aistudio_server_rpc",
+        contextTokenRpc:String(obj.rpc||""),
+        contextTokenTs:Number(obj.ts||0)
+      };
+    }catch{return null;}
+  };
+  const collectContextStats=(nodes,includeText)=>{
+    let totalChars=0;
+    let hash=2166136261;
+    const parts=[];
+    const maxChars=1500000;
+    for(const n of (nodes||[])){
+      let t="";
+      try{t=String(n.innerText||n.textContent||"");}catch{}
+      if(!t)continue;
+      totalChars+=t.length;
+      const step=t.length>4000?Math.ceil(t.length/4000):1;
+      for(let i=0;i<t.length;i+=step){
+        hash^=t.charCodeAt(i);
+        hash=Math.imul(hash,16777619)>>>0;
+      }
+      if(includeText&&parts.length<2000){
+        const rem=maxChars-parts.reduce((a,b)=>a+b.length,0);
+        if(rem>0)parts.push(t.length<=rem?t:t.slice(0,rem));
+      }
+    }
+    hash^=totalChars;
+    hash=Math.imul(hash,16777619)>>>0;
+    const out={contextTextChars:totalChars,contextTextHash:totalChars>0?(totalChars.toString(16)+"-"+hash.toString(16)):""};
+    if(includeText)out.contextText=parts.join("\\n\\n");
+    return out;
   };
   const parseSentinel=(text)=>{
     const raw=String(text||"");
@@ -1009,8 +1056,13 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       autoSettings={mcpEnabled:st?st.mcpEnabled!==!1:!0,autoExecute:!!(prefs&&prefs.autoExecute),autoInsert:!!(prefs&&prefs.autoInsert),autoSubmit:!!(prefs&&prefs.autoSubmit)};
     }catch{}
     const maxTurns=opts&&opts.summaryOnly?2:Math.max(1,Math.min(12,Number(opts&&opts.recentTurns)||3));
-    const {totalTurnNodes,recentTurns}=collectTurns(root,mode,maxTurns);
+    const {totalTurnNodes,recentTurns,allTurnNodes}=collectTurns(root,mode,maxTurns);
     const turnCount=Math.max(totalTurnNodes,resultCount);
+    const serverTok=readServerTokenUsage(mode,turnCount);
+    const ctxStats=collectContextStats(allTurnNodes,!!(opts&&opts.includeContextText));
+    const CONTEXT_LIMIT_TOKENS=200000;
+    const contextTokens=serverTok?serverTok.contextTokens:null;
+    const contextHighRisk=typeof contextTokens==="number"&&contextTokens>=CONTEXT_LIMIT_TOKENS;
     const domNodes=document.getElementsByTagName("*").length;
     const oomRisk=(mode.startsWith("aistudio_build")&&(turnCount>=85||domNodes>=45000))?"high":(mode.startsWith("aistudio_build")&&(turnCount>=60||domNodes>=25000))?"medium":"low";
     const lastTurn=recentTurns.length?recentTurns[recentTurns.length-1]:null;
@@ -1045,6 +1097,16 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       toolResultCount:resultCount,
       domNodes,
       oomRisk,
+      contextTokens,
+      contextOutputTokens:serverTok?serverTok.contextOutputTokens:null,
+      contextThoughtTokens:serverTok?serverTok.contextThoughtTokens:null,
+      contextModel:serverTok?serverTok.contextModel:"",
+      contextTokenSource:serverTok?serverTok.contextTokenSource:null,
+      contextTokenRpc:serverTok?serverTok.contextTokenRpc:"",
+      contextLimitTokens:CONTEXT_LIMIT_TOKENS,
+      contextHighRisk,
+      contextTextChars:ctxStats.contextTextChars,
+      contextTextHash:ctxStats.contextTextHash,
       watchdog:wd,
       sentinel,
       sentinelReason,
@@ -1065,6 +1127,9 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       if(imm.hasImmersivePanel){
         out.immersiveReportText=imm.immersiveText.length<=48000?imm.immersiveText:(imm.immersiveText.slice(0,48000)+"\\n...[truncated "+(imm.immersiveText.length-48000)+" chars; use web_download_media for full file]...");
       }
+    }
+    if(opts&&opts.includeContextText){
+      out.contextText=ctxStats.contextText||"";
     }
     return out;
   };
@@ -1560,6 +1625,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         try{if(typeof window.__mcpWatchdog.dismissAlert==="function")window.__mcpWatchdog.dismissAlert();}catch{}
         try{if(typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("new-chat");}catch{}
       }
+      try{if(document.documentElement)document.documentElement.removeAttribute("data-mcp-token-usage");}catch{}
       return {
         ok:!0,
         mode:"in_app_new_chat",
@@ -2389,4 +2455,164 @@ if (fs.existsSync(BG_BACKUP)) {
   fs.writeFileSync(BG_BUNDLE, bgCode, 'utf8');
   execFileSync(process.execPath, ['--check', BG_BUNDLE], { stdio: 'inherit' });
   console.log('Applied Patch 7b (ATP loopback SSE bridge) & syntax-checked:', BG_BUNDLE);
+}
+
+// =========================================================================
+// Patch 9: MAIN-world read-only XHR/fetch token tap for AI Studio Build
+// Captures exact server-side token usage from LoadCodeAssistantInteractionHistory
+// and StreamRunAgentTask without making extra API calls or consuming quota.
+// =========================================================================
+{
+  const path = await import('node:path');
+  const extRootDir = path.dirname(path.dirname(EXT_BUNDLE));
+  const tapPath = path.join(extRootDir, 'content', 'token_tap_main.js');
+  const manifestPath = path.join(extRootDir, 'manifest.json');
+
+  const TOKEN_TAP_MAIN_JS = `/* MCP SuperAssistant G — MAIN-world read-only AI Studio Build token usage tap */
+(() => {
+  if (window.__mcpTokenTapInstalled) return;
+  window.__mcpTokenTapInstalled = true;
+
+  const RPC_RE = /alkalimakersuite.*(?:LoadCodeAssistantInteractionHistory|StreamRunAgentTask|GenerateContent)/i;
+  const PROTO_USAGE_RE = /"(models\\/[a-z0-9._-]+)"\\s*,\\s*(?:null|"[^"]*"|\\d+)\\s*,\\s*\\[\\s*"?(\\d{2,9})"?(?:\\s*,\\s*"?(\\d{1,9})"?(?:\\s*,\\s*"?(\\d{1,9})"?)?)?\\s*\\]/gi;
+  const JSON_PROMPT_RE = /"promptTokenCount"\\s*:\\s*"?(\\d{2,9})"?/gi;
+  const JSON_CAND_RE = /"candidatesTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
+  const JSON_THOUGHT_RE = /"thoughtsTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
+
+  const currentAppletId = () => {
+    try {
+      const m = String(location.pathname || '').match(/\\/(?:app\\/)?apps\\/([^/?#]+)/i);
+      return m ? m[1] : '';
+    } catch { return ''; }
+  };
+
+  const parseUsageFromText = (text, url) => {
+    if (!text || text.length < 24) return null;
+    const scan = text.length > 120000 ? text.slice(-120000) : text;
+    let lastProto = null;
+    PROTO_USAGE_RE.lastIndex = 0;
+    let m;
+    while ((m = PROTO_USAGE_RE.exec(scan)) !== null) {
+      const p = Number(m[2]);
+      const o = m[3] !== undefined ? Number(m[3]) : null;
+      const t = m[4] !== undefined ? Number(m[4]) : null;
+      if (Number.isFinite(p) && p >= 10 && p <= 5000000) {
+        lastProto = { model: m[1], promptTokens: p, outputTokens: o, thoughtTokens: t };
+      }
+    }
+    if (lastProto) {
+      const rpcMatch = String(url || '').match(/\\/([A-Za-z0-9_]+)(?:\\?|$)/);
+      return {
+        ...lastProto,
+        appletId: currentAppletId(),
+        rpc: rpcMatch ? rpcMatch[1] : 'MakerSuiteService',
+        ts: Date.now(),
+      };
+    }
+    let lastPrompt = null;
+    JSON_PROMPT_RE.lastIndex = 0;
+    while ((m = JSON_PROMPT_RE.exec(scan)) !== null) {
+      const v = Number(m[1]);
+      if (Number.isFinite(v) && v >= 10 && v <= 5000000) lastPrompt = v;
+    }
+    if (lastPrompt !== null) {
+      let lastCand = null;
+      let lastThought = null;
+      JSON_CAND_RE.lastIndex = 0;
+      while ((m = JSON_CAND_RE.exec(scan)) !== null) lastCand = Number(m[1]);
+      JSON_THOUGHT_RE.lastIndex = 0;
+      while ((m = JSON_THOUGHT_RE.exec(scan)) !== null) lastThought = Number(m[1]);
+      const rpcMatch = String(url || '').match(/\\/([A-Za-z0-9_]+)(?:\\?|$)/);
+      return {
+        model: '',
+        promptTokens: lastPrompt,
+        outputTokens: lastCand,
+        thoughtTokens: lastThought,
+        appletId: currentAppletId(),
+        rpc: rpcMatch ? rpcMatch[1] : 'MakerSuiteService',
+        ts: Date.now(),
+      };
+    }
+    return null;
+  };
+
+  const publishUsage = (usage) => {
+    if (!usage || !document.documentElement) return;
+    try {
+      document.documentElement.dataset.mcpTokenUsage = JSON.stringify(usage);
+    } catch {}
+  };
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    try { this.__mcpTapUrl = String(url || ''); } catch {}
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function() {
+    try {
+      if (this.__mcpTapUrl && RPC_RE.test(this.__mcpTapUrl)) {
+        const tapUrl = this.__mcpTapUrl;
+        const onDone = () => {
+          try {
+            if (this.readyState !== 4 && this.readyState !== 3) return;
+            const txt = typeof this.responseText === 'string' ? this.responseText : '';
+            if (!txt) return;
+            const usage = parseUsageFromText(txt, tapUrl);
+            if (usage) publishUsage(usage);
+          } catch {}
+        };
+        this.addEventListener('load', onDone);
+        this.addEventListener('loadend', onDone);
+      }
+    } catch {}
+    return origSend.apply(this, arguments);
+  };
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(input, init) {
+      const reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      const p = origFetch.apply(this, arguments);
+      if (reqUrl && RPC_RE.test(reqUrl)) {
+        p.then((res) => {
+          try {
+            if (!res || !res.ok || typeof res.clone !== 'function') return;
+            res.clone().text().then((txt) => {
+              const usage = parseUsageFromText(txt, reqUrl);
+              if (usage) publishUsage(usage);
+            }).catch(() => {});
+          } catch {}
+        }).catch(() => {});
+      }
+      return p;
+    };
+  }
+})();
+`;
+
+  fs.writeFileSync(tapPath, TOKEN_TAP_MAIN_JS, 'utf8');
+  execFileSync(process.execPath, ['--check', tapPath], { stdio: 'inherit' });
+  console.log('Wrote & syntax-checked Patch 9 MAIN-world token tap:', tapPath);
+
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
+    if (Array.isArray(manifest.content_scripts)) {
+      const hasTap = manifest.content_scripts.some(
+        (cs) => Array.isArray(cs.js) && cs.js.includes('content/token_tap_main.js')
+      );
+      if (!hasTap) {
+        manifest.content_scripts.push({
+          matches: ['*://*.aistudio.google.com/*'],
+          js: ['content/token_tap_main.js'],
+          run_at: 'document_start',
+          world: 'MAIN',
+        });
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+        console.log('Patched manifest.json with MAIN-world token_tap_main.js:', manifestPath);
+      } else {
+        console.log('manifest.json already contains content/token_tap_main.js');
+      }
+    }
+  }
 }

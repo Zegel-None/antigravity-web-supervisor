@@ -645,4 +645,59 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(dismissed, true);
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (14/14)!');
+// ---------- Test 15: Patch 9 token_tap_main.js parses real AI Studio RPC & inspect exposes 200K contextHighRisk ----------
+{
+  const tapPath = CS_PATH.replace(/index\.iife\.js$/, 'token_tap_main.js');
+  const tapSrc = fs.readFileSync(tapPath, 'utf8');
+  const docEl = { dataset: {}, removeAttribute(k) { if (k === 'data-mcp-token-usage') delete this.dataset.mcpTokenUsage; } };
+  const handlers = {};
+  function FakeXHR() {}
+  FakeXHR.prototype.open = function() {};
+  FakeXHR.prototype.send = function() {};
+  FakeXHR.prototype.addEventListener = function(ev, fn) { handlers[ev] = fn; };
+  const tapSb = {
+    window: {},
+    document: { documentElement: docEl },
+    location: { pathname: '/apps/96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c' },
+    XMLHttpRequest: FakeXHR,
+  };
+  tapSb.window = tapSb;
+  vm.createContext(tapSb);
+  vm.runInContext(tapSrc, tapSb);
+  const xhr = new FakeXHR();
+  xhr.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/LoadCodeAssistantInteractionHistory');
+  xhr.send();
+  xhr.readyState = 4;
+  xhr.responseText = '[null,[[[[[null,"hi"]],"model"],null,1,1,"models/gemini-4-hydrogen",null,["16141","133"],"CA175"],[[[[[null,"OK"]],"model"],null,5,1,"models/gemini-4-hydrogen",null,["205432","23","2597"],"CA175"]]]';
+  handlers.load.call(xhr);
+  const parsed = JSON.parse(docEl.dataset.mcpTokenUsage);
+  assert.equal(parsed.promptTokens, 205432);
+  assert.equal(parsed.outputTokens, 23);
+  assert.equal(parsed.thoughtTokens, 2597);
+  assert.equal(parsed.model, 'models/gemini-4-hydrogen');
+  assert.equal(parsed.appletId, '96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c');
+
+  // Verify inspectNow reads exact server tokens and flags contextHighRisk >= 200K
+  const t1 = new MockEl('div', { class: 'chat-turn-container model' }, 'Done');
+  const root = new MockEl('div', { id: 'root' }, '', [t1]);
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://aistudio.google.com/apps/96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c?showPreview=true', pathname: '/apps/96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c' },
+    document: { title: 'App', documentElement: docEl, querySelector: (s) => root.querySelector(s), querySelectorAll: (s) => root.querySelectorAll(s), getElementsByTagName: () => new Array(100) },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    $e: () => false, pr: () => true, Ir: () => true,
+    setTimeout,
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const snap = await sb.__testHandle('inspect', { includeContextText: true });
+  assert.equal(snap.contextTokens, 205432);
+  assert.equal(snap.contextTokenSource, 'aistudio_server_rpc');
+  assert.equal(snap.contextHighRisk, true);
+  assert.equal(snap.contextLimitTokens, 200000);
+  assert.ok(snap.contextTextChars > 0);
+  assert.ok(snap.contextTextHash.length > 0);
+  assert.equal(snap.contextText, 'Done');
+}
+
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (15/15)!');

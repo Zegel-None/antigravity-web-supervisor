@@ -44,6 +44,7 @@ IMMEDIATE_ANOMALIES = {
 DONE_DIAGNOSES = {
     "done_sentinel",
     "done_oom_warning",
+    "done_context_200k_warning",
 }
 
 
@@ -93,9 +94,9 @@ def evaluate_snapshot(
             )
         return (None, None, diag, rec)
 
-    # Idle (healthy_idle or oom_high_risk without DONE sentinel)
-    if diag == "oom_high_risk":
-        return ("oom_high_risk", 2, diag, rec)
+    # Idle (healthy_idle, context_limit_200k, or oom_high_risk without DONE sentinel)
+    if diag in ("context_limit_200k", "oom_high_risk"):
+        return (diag, 2, diag, rec)
 
     if idle_since is not None:
         idle_dur = now - idle_since
@@ -132,6 +133,10 @@ def _compact_payload(
         "toolResultCount": snap.get("toolResultCount"),
         "domNodes": snap.get("domNodes"),
         "oomRisk": snap.get("oomRisk"),
+        "contextTokens": snap.get("contextTokens"),
+        "contextTokenSource": snap.get("contextTokenSource"),
+        "contextLimitTokens": snap.get("contextLimitTokens"),
+        "contextHighRisk": bool(snap.get("contextHighRisk")),
         "sentinel": snap.get("sentinel"),
         "sentinelReason": snap.get("sentinelReason") or "",
         "envVarRequired": bool(snap.get("envVarRequired")),
@@ -172,6 +177,7 @@ def run_watcher(
         elapsed = now - t0
 
         snap = sup._rpc("inspect", tab_id=tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
+        snap = sup._enrich_context_tokens(tab_id, snap, fetch_if_missing=True)
         telem = sup._read_telemetry_summary(10)
 
         if not snap.get("ok"):

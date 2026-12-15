@@ -97,7 +97,36 @@ def main() -> int:
     ev4, code4, _, _ = _eval({"ok": False, "error": "timeout"}, unresponsive_streak=2)
     assert ev4 == "tab_or_bridge_offline" and code4 == 2, (ev4, code4)
 
-    print("ALL WATCH WORKER TESTS PASSED (8/8)!")
+    # 9. Idle >= 200K contextTokens -> exit 2 (context_limit_200k)
+    ev5, code5, diag5, rec5 = _eval({
+        "ok": True,
+        "mcpConnected": True,
+        "state": "idle",
+        "contextTokens": 205000,
+        "contextTokenSource": "aistudio_server_rpc",
+        "contextHighRisk": True,
+        "oomRisk": "low",
+    })
+    assert ev5 == "context_limit_200k" and code5 == 2 and "HANDOFF.md" in rec5, (ev5, code5, diag5, rec5)
+
+    # 10. DONE sentinel + >= 200K contextTokens -> exit 0 (done_context_200k_warning)
+    ev6, code6, diag6, rec6 = _eval({
+        "ok": True,
+        "mcpConnected": True,
+        "state": "idle",
+        "sentinel": "DONE",
+        "contextTokens": 210000,
+        "contextTokenSource": "local_tiktoken_o200k",
+        "contextHighRisk": True,
+        "oomRisk": "low",
+    })
+    assert ev6 == "done_context_200k_warning" and code6 == 0 and "HANDOFF.md" in rec6, (ev6, code6, diag6, rec6)
+
+    # 11. Local tiktoken o200k_base counter works cleanly with caching
+    tok, src = ww.sup._count_tokens_text("Hello world! 中文 RAG 检索测试 " * 20)
+    assert isinstance(tok, int) and tok > 50 and src in ("gemini_count_tokens_api", "local_tiktoken_o200k"), (tok, src)
+
+    print("ALL WATCH WORKER TESTS PASSED (11/11)!")
     return 0
 
 
