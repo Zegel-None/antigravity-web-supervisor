@@ -1,10 +1,10 @@
 # Handoff: Antigravity Web Supervisor
 
 ## Session Metadata
-- Created: 2026-12-15 02:15 (+08:00)
+- Created: 2026-12-15 18:55 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: v1.1 published to GitHub (`Zegel-None/antigravity-web-supervisor`); all 14 Hook tests + 11 Extension VM tests green; v1.1 additions (`thinking_level`, `env_var_required`, `web_download_media`) are unit/VM-verified and awaiting live browser test after extension/MCP reload.
+- Status: **v1.2.0** production-hardened across 24h+ live autonomous soak test; all **16/16 Hook tests + 11/11 Watch Worker tests + 15/15 Extension VM tests** green; includes 0-Token watcher (`mcp/watch_worker.py`), Patch 9 MAIN-world exact AI Studio server RPC token tap (`uncached + cached`) + Gemini `countTokens`/`tiktoken` 200K context guard, 1-project-1-app in-app `+` `new_session` (`CreateApplet 429` immune), 16:00 daily quota reset failback, Deep Research immersive panel export, and `docs/DEEPSEEK_ADAPTER_GUIDE.md` for local DeepSeek / external MCP agent self-adaptation.
 
 ## Current State Summary
 

@@ -2,7 +2,7 @@
 
 > 让 **Google Antigravity** 直接编排、派单并监督你浏览器里已登录的 **Google AI Studio Build** 与 **Google Gemini 网页端** —— 复用网页端订阅额度 + `MCP-SuperAssistant-G` 原生本地文件/终端能力，实现「Antigravity 纯编排 + 双网页干重活 + 异常自动兜底」。
 
-[English Documentation](./README_EN.md)
+[English Documentation](./README_EN.md) | [外部 Agent / 本地 DeepSeek 自主适配指南](./docs/DEEPSEEK_ADAPTER_GUIDE.md)
 
 ---
 
@@ -21,7 +21,7 @@
 ```mermaid
 flowchart LR
   User["人类用户<br/>(只和 Antigravity 对话)"] <--> AGY["Antigravity<br/>编排 / 审校 / 验收<br/>(+ orchestrator_guard.py)"]
-  AGY <-->|"stdio MCP (8 个 web_* 工具)"| MCP["mcp/supervisor_mcp.py"]
+  AGY <-->|"stdio MCP (9 个 web_* 工具)"| MCP["mcp/supervisor_mcp.py<br/>(+ mcp/watch_worker.py 0-Token 哨兵)"]
   MCP <-->|"HTTP + X-Supervisor-Token<br/>127.0.0.1:17755"| Bridge["bridge/server.py<br/>(HTTP/SSE 共享桥 + HD PDF/看图)"]
   Bridge <-->|"SSE 推送 + /ack 回执"| ExtBG["Edge / Chrome 扩展<br/>MCP-SuperAssistant-G (v0.3.0 + 补丁)<br/>background.js"]
   ExtBG <--> AIS["Google AI Studio Build<br/>0%→100% 重施工<br/>(Global System Instructions + Plan B v3)"]
@@ -39,9 +39,9 @@ flowchart LR
 |---|---|
 | `web_list_workers` | 枚举当前浏览器里所有 AI Studio / Gemini 标签页状态、空闲/生成中、Plan B 指标、上下文膨胀风险与近期工具遥测 |
 | `web_dispatch_task` | 向指定标签页派发任务；支持附带本地文件/图片（`.md`/`.pdf`/`.png` 等最多 6 个）；支持 Gemini 切换原生工具（`deep_research` / `canvas` / `search` / `image` / `video` / `music`）以及双边思考/模型档位切换（`thinking_level`：`default` / `max` / `deep_think` / `pro` / `flash` / `neon`）；默认保护人类未发送草稿 |
-| `web_supervise_worker` | 无干扰读取标签页最新回复、完成信号（`[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]`）、卡死/密钥弹窗（`env_var_required`）诊断与近期报错 |
-| `web_wait_until_settled` | 分片等待网页端完成（单次上限 140s，避免触发 Antigravity 180s MCP 超时），遇到卡死/额度耗尽/断连/需要填环境变量密钥立即提前返回 |
-| `web_intervene` | 干预操作：`nudge`（追问纠偏）、`rescue`（立即执行卡住的工具卡/提交结果）、`stop`、`reload`、`new_session`（原地新开会话不乱弹标签）、`start_research`（Deep Research 确认开始）、`dismiss_alert`、`focus` |
+| `web_supervise_worker` | 无干扰读取标签页最新回复、完成信号（`[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]`）、精确 `contextTokens`（200K 上下文换窗预警）、限额卡片（`quota_exhausted`）、卡死/密钥弹窗（`env_var_required`）、Deep Research 沉浸式长报告与近期报错 |
+| `web_wait_until_settled` | 分片等待网页端完成（单次上限 140s，避免触发 Antigravity 180s MCP 超时），遇到卡死/额度耗尽/断连/需要填环境变量密钥立即提前返回；长任务推荐直接改用后台 0-Token 哨兵 `mcp/watch_worker.py` |
+| `web_intervene` | 干预操作：`nudge`（追问纠偏）、`rescue`（立即执行卡住的工具卡/提交结果）、`stop`（自动确认取消弹窗）、`reload`、`new_session`（AI Studio Build 内自动点击右上角 **`+` 新对话** 保持一项目一 App 避免 `CreateApplet 429`；Gemini 内原地开新会话）、`new_app`（仅启动全新项目时回 `/apps` 建新 App）、`start_research`（Deep Research 确认开始）、`dismiss_alert`、`focus` |
 | `web_build_instructions` | 读写 AI Studio Build 的**全局 Custom instructions**，内置双段模板（通用工程底线 + 当前项目槽位），支持 `local_webcodex` 与 `cloud_publish_app` 两套预设，切换/结束项目一键清空防串味 |
 | `web_download_media` | 将 Gemini / AI Studio 最新一轮生成的图片、视频、音频或已打开的 Canvas 代码/文档直接提取并保存到指定本地目录 |
 | `web_open_worker` / `web_close_worker` | 按站点同窗口打开或关闭受控标签页（仅允许 `aistudio.google.com` / `gemini.google.com`） |
@@ -50,7 +50,12 @@ flowchart LR
 基于上游 `MCP-SuperAssistant-G v0.3.0` 的幂等补丁脚本（自动备份原文件，可反复执行并带 `node --check` 语法校验）：
 - **Plan B v3 全局自主看门狗**：自动补点漏执行的工具卡、自动批量插入多个待插入结果、首轮 `/apps -> /apps/<id>` URL 跳转不断链。
 - **原生文件/高清图片注入**：拦截 MCP `ImageContent` 并剥离 Base64，自动转为 `File` 附件注入输入框，等待附件上传就绪后再自动发送。
-- **AI Studio Build 全局指令自动化** + **Gemini `+` 菜单（「上传和工具」→「更多工具」）自动化切换**。
+- **AI Studio Build 全局指令自动化** + **Gemini `+` 菜单（「上传和工具」→「更多工具」）自动化切换** + **Deep Research / Canvas 沉浸式长报告提取**。
+- **Patch 9 精确 200K 上下文守护**：
+  - AI Studio Build：通过 `manifest.json` 注册 MAIN-world 只读旁路脚本（`content/token_tap_main.js`），直接捕获 Google 服务端真实 `uncached + cached` 输入 Token，并在每轮 `StreamRunAgentTask` 结束后静默只读刷新（0 推理消耗）。
+  - Gemini Web：提取含折叠工具结果卡片的完整 `textContent`，由 `supervisor_mcp.py` 优先调 Google 官方免费 `countTokens`（配 `GEMINI_API_KEY` 时，3,000 RPM 免费）或本地 `tiktoken o200k_base` 精确分词统计，到 200K 自动触发写 `HANDOFF.md` + `new_session`。
+- **一项目一 App + `/apps` 429 防假报**：同项目轮换默认点应用内 `+` 开空线程不碰 `CreateApplet`；`/apps` 落地页点发送后校验 2.5s 跳转，遇 `429` 明确返回 `landing_submit_rejected_or_rate_limited`。
+- **0-Token 后台哨兵（`mcp/watch_worker.py`）**：长任务挂后台每 15s 确定性轮询，期间消耗 **0 LLM Token**，完成/异常/200K/25m 心跳秒级唤醒主对话。
 - **UI 噪音清理**：回读 Gemini / AI Studio 回复时自动过滤思考过程与推荐追问按钮文案。
 
 ### 3. 会话级防越权编排锁（`hooks/orchestrator_guard.py`）
@@ -97,7 +102,7 @@ cd antigravity-web-supervisor
 1. 安装 `requirements.txt`（`httpx`、`PyMuPDF`、`Pillow`）；
 2. 将 `web-worker-supervisor` 与 `web-orch`（`/web-orch` 斜杠命令）两个 Skill 安装到 `~/.gemini/config/skills/`；
 3. 自动备份原版 `index.iife.js` / `background.js` 并打入本套件全部补丁；
-4. 运行 16 项 Hook 单元测试 + 11 项扩展 VM 单元测试；
+4. 运行 16 项 Hook 单元测试 + 11 项哨兵单元测试 + 15 项扩展 VM 单元测试；
 5. 输出带本机绝对路径的配置片段。
 
 完成后，在浏览器扩展页点击一次 **重新加载 `MCP SuperAssistant G`**。
@@ -122,9 +127,9 @@ cd antigravity-web-supervisor
 
 - **纯编排模式**：对话开头说 `开启网页编排模式` → Antigravity 只做调研、写规格书、派单监督与结果验收，绝不抢着自己改源码。
 - **双通道分工**：
-  - 0→100% 大体量编码、重构、跑测试 → 派给 **AI Studio Build**（开工前自动用 `web_build_instructions` 写入项目规则，收工自动清空）。
-  - 方案讨论、错例分析、代码评审、Deep Research / Canvas / 联网搜索 → 派给 **Gemini Web**。
-  - AI Studio Build 额度用尽 → 自动降级由 Gemini 接力；双池都用尽 → 立即停机汇报，不退回本地硬写。
+  - **AI Studio Build 每日 16:00 重置优先与回切**：0→100% 大体量编码、重构、跑测试及成批零碎轻活打包均优先派给 AI Studio Build；若当日额度用尽自动降级由 Gemini 接力，跨过下一个 **16:00（UTC+8 / 00:00 PT）** 重置点且当前 Gemini 里程碑收口后自动切回 Build；双池均耗尽则落盘 `HANDOFF.md` 立即停机汇报，绝不退回本地硬写源码。
+  - **一项目一 App + 200K 换窗**：每个项目只建/复用 1 个 AI Studio App，双端上下文触达 200K（或 `oomRisk == "high"`）时先写 `HANDOFF.md` 再用 `new_session` 开新线程。
+  - **接入本地 DeepSeek / 其他 MCP Agent**：参见 [docs/DEEPSEEK_ADAPTER_GUIDE.md](./docs/DEEPSEEK_ADAPTER_GUIDE.md)，可直接发给本地 DeepSeek 自主完成挂载与自检。
 - **工具链更新检查**：
   ```powershell
   .\scripts\check_toolchain_updates.ps1 -ExtensionDir "C:\Tools\mcp-superassistant-g"
@@ -145,13 +150,15 @@ cd antigravity-web-supervisor
 
 ```text
 ├── bridge/server.py                      # 127.0.0.1:17755 HTTP/SSE 桥 + WebCodex 高清 PDF/图片 MCP 门面
-├── mcp/supervisor_mcp.py                 # 无状态 Antigravity MCP Server (9 个 web_* 工具)
+├── mcp/supervisor_mcp.py                 # 无状态标准 stdio MCP Server (9 个 web_* 工具 + 200K 上下文守护)
+├── mcp/watch_worker.py                   # 0-Token 确定性后台哨兵 CLI（完成/异常/200K/心跳唤醒）
 ├── hooks/orchestrator_guard.py           # Antigravity 会话级防越权编排锁
-├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁脚本
+├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁脚本 (Patch 1~9 + MAIN-world token tap)
+├── docs/DEEPSEEK_ADAPTER_GUIDE.md        # 外部 Agent / 本地 DeepSeek 自主适配与自检指南
 ├── skills/                               # Antigravity Skills (web-orch / web-worker-supervisor)
 ├── config/                               # mcp_config / hooks / proxy 配置示例
 ├── scripts/                              # install.ps1 / check_toolchain_updates.ps1 / analyze_telemetry.py
-└── tests/                                # 14 项 Hook 测试 + 8 项扩展 VM 测试
+└── tests/                                # 16 项 Hook 测试 + 11 项哨兵测试 + 15 项扩展 VM 测试
 ```
 
 ---

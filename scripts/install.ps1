@@ -55,6 +55,7 @@ if ($PatchExtension) {
 if ($RunTests) {
   Write-Host "`n[4/4] Running automated tests..." -ForegroundColor Yellow
   python (Join-Path $RepoRoot 'tests\test_orchestrator_guard.py')
+  python (Join-Path $RepoRoot 'tests\test_watch_worker.py')
   if (-not [string]::IsNullOrWhiteSpace($ExtensionDir)) {
     node (Join-Path $RepoRoot 'tests\test_supervisor_bridge.mjs') --ext-dir $ExtensionDir
   } else {

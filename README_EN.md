@@ -2,13 +2,17 @@
 
 > Let **Google Antigravity** orchestrate, dispatch, and supervise your logged-in **Google AI Studio Build** and **Google Gemini Web** tabs — reusing your native browser session, subscription quotas, and `MCP-SuperAssistant-G` local MCP tooling without Playwright/CDP fragility.
 
-[中文文档](./README.md)
+[中文文档](./README.md) | [Local DeepSeek / External Agent Self-Adaptation Guide (中文)](./docs/DEEPSEEK_ADAPTER_GUIDE.md)
 
 ---
 
 ## Key Features
 
-- **Dual-Channel Orchestration (`mcp/supervisor_mcp.py`)**: 9 stateless MCP tools (`web_list_workers`, `web_dispatch_task`, `web_supervise_worker`, `web_wait_until_settled`, `web_intervene`, `web_build_instructions`, `web_download_media`, `web_open_worker`, `web_close_worker`) with channel-specific profiles (`aistudio_autonomous` for 0%→100% heavy runs, `gemini_iterative` for step-by-step analysis & review), thinking/model tier switching (`thinking_level`), and early-exit alerts for AI Studio Secrets prompts (`env_var_required`).
+- **Dual-Channel Orchestration (`mcp/supervisor_mcp.py` + `mcp/watch_worker.py`)**: 9 stateless standard stdio MCP tools (`web_list_workers`, `web_dispatch_task`, `web_supervise_worker`, `web_wait_until_settled`, `web_intervene`, `web_build_instructions`, `web_download_media`, `web_open_worker`, `web_close_worker`) + **0-Token deterministic background watcher** (`watch_worker.py`), daily 16:00 (00:00 PT) Build quota failback, quota card detection (`quota_exhausted`), thinking/model tier switching (`thinking_level`), and early-exit alerts for AI Studio Secrets prompts (`env_var_required`).
+- **Exact 200K Context Cap & 1-App-Per-Project Rotation**:
+  - **AI Studio Build**: MAIN-world read-only XHR tap (`content/token_tap_main.js`) captures exact Google server-side `uncached + cached` input tokens from `LoadCodeAssistantInteractionHistory` and auto-refreshes read-only after every `StreamRunAgentTask` turn (0 generation quota). `web_intervene(action="new_session")` clicks the in-app **`+` (New chat)** button inside the existing project app (avoiding `CreateApplet 429` while preserving `Max` mode); `action="new_app"` is reserved for starting a brand-new project.
+  - **Gemini Web**: collects full `textContent` (including collapsed tool result panels) and counts exact tokens via free Google `countTokens` API (3,000 RPM when `GEMINI_API_KEY` is set) or local `tiktoken o200k_base` fallback. Reaching 200K triggers `context_limit_200k` / `done_context_200k_warning` for `HANDOFF.md` + `new_session` rotation.
+- **Host-Agnostic / DeepSeek Ready**: Any local MCP-capable agent (such as DeepSeek Harness / DSH, Claude Code, or Codex) can mount `mcp/supervisor_mcp.py` and run `mcp/watch_worker.py` directly against the shared `127.0.0.1:17755` bridge — see [docs/DEEPSEEK_ADAPTER_GUIDE.md](./docs/DEEPSEEK_ADAPTER_GUIDE.md).
 - **Native Browser Extension Bridge (`extension/patch_extension.mjs` + `bridge/server.py`)**: Idempotent patcher for upstream `MCP-SuperAssistant-G v0.3.0` adding:
   - **Plan B v3 Autonomous Watchdog**: auto-executes stuck tool cards, batch-inserts pending tool results, and maintains session continuity across `/apps -> /apps/<id>` redirects.
   - **AI Studio Build Global Custom Instructions API**: cleanly manages two-section instructions (`UNIVERSAL_ENGINEERING_RULES` + `ACTIVE_PROJECT`) with `local_webcodex` and `cloud_publish_app` presets.
@@ -48,6 +52,7 @@
 
 ```powershell
 python tests/test_orchestrator_guard.py
+python tests/test_watch_worker.py
 node tests/test_supervisor_bridge.mjs --ext-dir "C:\Path\To\patched-mcp-superassistant-g"
 ```
 
