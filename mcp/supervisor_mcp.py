@@ -2322,7 +2322,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
                 "result": {
                     "protocolVersion": client_proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "web-supervisor", "version": "1.3.1"},
+                    "serverInfo": {"name": "web-supervisor", "version": "1.4.0"},
                 },
             }
         )

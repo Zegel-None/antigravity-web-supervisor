@@ -1,8 +1,22 @@
-# Antigravity Web Supervisor
+# Antigravity Web Supervisor (v1.4.0)
 
-> Unified dual-mode web orchestration for **Google AI Studio Build** and **Google Gemini Web**: switch instantly (zero proxy/extension restarts) between **`direct` mode (default)** — Gemini Web leads as technical director, Build codes, and your local host (DSH / Antigravity / Codex) runs a 0-token keeper — and **`host` mode** — your local host leads while browser-side `web-supervisor.*` calls are hard-blocked server-side.
+> Unified dual-mode web orchestration + deterministic Plan Contract Governance + protocol-level network stream monitoring & pluggable transport/channel pool for **Google AI Studio Build** and **Google Gemini Web** (zero third-party deps in `mcp/`, 0 GPU VRAM, 100% real-login browser reuse).
 
-[中文文档](./README.md) | [Local DeepSeek / External Agent Self-Adaptation Guide (中文)](./docs/DEEPSEEK_ADAPTER_GUIDE.md) | [Direct Browser MCP Channel & Dual-Mode Guide (中文)](./docs/DIRECT_MCP_CHANNEL.md)
+[中文完整安装与实战教学](./README.md) | [Plan Contract Governance Architecture](./docs/GOVERNANCE_ARCHITECTURE_AND_PLAN.md) | [Direct Browser MCP Channel & Dual-Mode Guide (中文)](./docs/DIRECT_MCP_CHANNEL.md) | [Local DeepSeek / External Agent Guide (中文)](./docs/DEEPSEEK_ADAPTER_GUIDE.md)
+
+---
+
+## What's New in v1.4.0
+
+- **Deterministic Plan Contract Governance Kernel (`mcp/governance_*.py` + `web_governance`)**: Out-of-band root of trust under `~/mcp-superassistant/governance/<missionId>/`, SHA-256 protected asset locking (Git + non-Git), hash-chained `ledger.jsonl`, 0ms pre-write/pre-push guard (`governance_guard.py` + Git `pre-push` hook), independent E3 verifier (`cmd` / `http` / `metric_json` / `wrapped_runner` with output redaction and 2-strike circuit breaker), `--governance-auto-nudge` 0-token first-strike rejection loop, role-scoped `tools/list` projection, and browser shorthand sentinels (`[[GOV_CLAIM_DONE]]` / `[[GOV_REBUT]]` / `[[GOV_CR_T1]]`).
+- **Protocol-Level Network Stream Monitoring & Un-Truncated Replies**:
+  - **Tier 1 `NetworkStreamTap`** (zero infobar, zero browser restart): upgraded MAIN-world read-only XHR/fetch tap covering both AI Studio Build (`StreamRunAgentTask` / `CreateApplet` / `GenerateContent`) and Gemini Web (`StreamGenerate`), capturing real HTTP `429/503/403`, `Retry-After`, active streaming chunks, and true completion timestamps — paired with `bridge/server.py` (`supervisor-v2`) `/supervisor/net_event` + `/supervisor/full_reply` and `read_full_reply` RPC so sentinels are never lost to 300-char tail truncation.
+  - **Tier 2 Optional Read-Only CDP Observer (`mcp/transport/cdp_observer.py`)**: pure Python stdlib RFC 6455 loopback WebSocket client (zero Node/Puppeteer), supporting `DevToolsActivePort` / `--remote-debugging-port` discovery, `Emulation.setFocusEmulationEnabled(true)` against background-tab throttling, and `Inspector.targetCrashed` detection, degrading silently when debugging is off.
+- **Unified `WorkerTransportAdapter` & `ChannelPool` (`mcp/transport/*` + `mcp/channel_pool.py`)**:
+  - Backward-compatible `mode_state.py` `schemaVersion: 2` (synthesizes default slots automatically from `boundTabs` with zero extra config).
+  - Protocol-grade 429 cooldown classifier (`quota_policy.py`: Pacific midnight PST/PDT reset, `resets in` parser, minute windows, escalating backoff, and `rejectedSizeBytes` size-aware filtering).
+  - Pluggable host-only `OpenAICompatApiAdapter` (native `tool_calls`, mandatory 0ms `governance_guard`, standard `tool-telemetry.jsonl` emission, 2-strike HTTP 403 circuit breaker with automatic failover back to real-login `browser_ext`).
+- **14 Automated Test Suites**: Run via `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunTests` (plus optional `-PatchExtension -ExtensionDir "<path>"` to patch and run extension VM tests).
 
 ---
 
