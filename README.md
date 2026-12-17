@@ -286,7 +286,7 @@ web_intervene({ "action": "clear_cooldown", "slot_id": "slot-worker-tab-202" })
 ├── extension/patch_extension.mjs         # MCP-SuperAssistant-G v0.3.0 幂等补丁（Plan B v3 + NetworkStreamTap）
 ├── config/                               # mcp_config / hooks / proxy / missions 契约示例模板
 ├── docs/                                 # 治理架构 / 直连指南 / DeepSeek 适配指南
-├── skills/                               # 统一 Skills (web-supervisor / web-orch)
+├── skills/                               # 宿主 Skills (web-supervisor / web-orch) + Gemini 网页端原生 Skills (gemini-web/*)
 ├── scripts/                              # install.ps1 / enable_direct_mcp.py / check_toolchain_updates.ps1
 └── tests/                                # 14+ 套全自动回归测试（Python 13 套 + Node VM 2 套）
 ```

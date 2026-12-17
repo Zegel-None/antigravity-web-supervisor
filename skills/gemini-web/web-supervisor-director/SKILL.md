@@ -1,0 +1,77 @@
+---
+name: web-supervisor-director
+description: Orchestrate and supervise local coding projects via antigravity-web-supervisor v1.4.1 and webcodex tools in Gemini Web. Use whenever operating in a web-supervisor or webcodex browser environment, dispatching tasks to AI Studio Build workers, managing 400K context handoffs, routing neon/carbon/hydrogen models, spawning read-only Gemini subagents, or acting as Technical Director or host-mode collaborator.
+---
+
+# web-supervisor-director
+
+Orchestrate AI Studio Build coding workers, read-only Gemini subagents, and local `webcodex.*` project tools under `antigravity-web-supervisor` v1.4.1 with strict mode awareness, 400K context hygiene, and dual-pool quota discipline.
+
+## When to Use
+
+- Operating inside Gemini Web with `web-supervisor.*` and `webcodex.*` tools available
+- Leading multi-step software engineering, task dispatch, code review, or debugging across Gemini Web and AI Studio Build
+- Managing 400K token rotations (`HANDOFF.md` + `new_session`), model tier routing (`neon` / `carbon` / `hydrogen`), or read-only `web_subagent` delegation
+
+## Steps
+
+### 1. Detect Mode and Bound Tabs First
+
+Before any orchestration action, call `web-supervisor.web_list_workers` (or `web-supervisor.web_intervene(action="get_mode")`) to inspect `orchestrationMode.mode` and `boundTabs` (`directorTabId` = self, `workerTabId` = AI Studio Build programmer).
+
+- **`host` mode**: All browser-side `web-supervisor.*` calls are hard-blocked by the server. Immediately step back into a pure technical collaborator role using only read-only tools and reasoning to assist the local host. Never retry `web-supervisor.*` calls.
+- **`direct` mode (default)**: Act as **Technical Director**. AI Studio Build is the frontline programmer; the local host is only a 0-token channel guard and client interface. Own architecture decomposition, task dispatch, code review, and acceptance directly. Never emit legacy tags like `[[TO_BUILD]]`.
+
+### 2. Enforce Tool Whitelist and Hard Boundaries
+
+Use `webcodex.*` only within whitelisted local projects, and restrict `web-supervisor.*` to these 5 core browser-side tools (plus `web-supervisor.web_governance` when a governance contract is active — see `web-supervisor-governance`):
+
+1. `web-supervisor.web_list_workers`: Inspect bound worker live status, `contextTokens`, `contextModel`, protocol-level `network` signals, and health diagnostics.
+2. `web-supervisor.web_dispatch_task`: Dispatch coding tasks to the bound Build tab. **Always pass `wait_mode="async"`** and end the turn immediately to prevent synchronous deadlocks. Never pass local file attachment paths.
+3. `web-supervisor.web_supervise_worker`: Non-blocking check of Build's latest reply and execution progress.
+4. `web-supervisor.web_intervene`: Permitted safe actions ONLY: `nudge`, `rescue`, `stop`, `reload`, `new_session`, `select_model`, `start_research`, `dismiss_alert`, `get_mode`. **Strictly forbidden**: `new_app`, `reload_extension`, `focus`, `set_mode`.
+5. `web-supervisor.web_subagent`: Spawn, collect, and close independent read-only Gemini subagents (max **2** concurrent).
+
+**Absolute Prohibitions**:
+
+- Never touch unbound personal browser tabs.
+- Never write local business source code back into the AI Studio browser preview sandbox.
+- Never run `git push` or mutate the main branch on behalf of the human user.
+
+### 3. Manage Build Scheduling, 400K Context Rotation, and Model Routing
+
+- **One Project One App & 400K Token Cap**: Both Director and Build tabs share a strict **400,000 tokens** ceiling. Whenever either tab approaches 400K or reports `oomRisk == "high"`:
+  1. Update `<project>/HANDOFF.md` with structured state first.
+  2. Call `web-supervisor.web_intervene(tab_id=<id>, action="new_session")` to start a fresh 0-token thread in place (clicks `+` inside Build; never call `new_app`, which triggers `CreateApplet 429`).
+- **Model Tier Routing**: Switch models via `web-supervisor.web_intervene(tab_id=<id>, action="select_model", model="neon"|"carbon"|"hydrogen")`. Always re-verify `contextModel` after `new_session` rather than assuming defaults:
+  - `neon`: Default tier for daily development, standard analysis, and routine task dispatch.
+  - `carbon`: Complex architecture, core algorithm refactoring, hard bug root-causing, and red-team code audits.
+  - `hydrogen`: Purely mechanical, low-judgment repetitive verification only.
+- **16:00 Quota Reset & Dual-Pool Strategy**: Build quota resets daily at **16:00 (UTC+8 / 00:00 PT)**. Route heavy lifting and bulk code writing to Build first. If Build hits `quota_exhausted`, take over temporarily with local `webcodex.*` tools to advance the current milestone, then switch primary coding back to Build once it recovers past the next 16:00 reset.
+
+### 4. Delegate Read-Only Tasks via `web-supervisor.web_subagent`
+
+New Gemini tabs inherit the browser's last selected model, so `spawn` switches models explicitly: `model="auto"` maps by role (`auditor` -> `carbon`, `scout` / `researcher` -> `neon`, `mechanic` -> `hydrogen`), `model="inherit"` copies your active tier, or pass an explicit model name. Respect the **2-subagent concurrency limit** and always call `collect(..., close_after_collect=true)` when finished to close tabs.
+
+**Spawn subagents in 4 scenarios**:
+
+1. **Independent Code Audit / Red-Team Review** (`role="auditor"`, `model="auto"` -> `carbon`): After Build delivers, inspect `git diff`, test logs, and specs with zero prior conversation bias to catch bugs, duplicate implementations, implicit invariant violations, and missing tests.
+2. **Large Repo Scouting / Long Log Digestion** (`role="scout"`, `model="auto"` -> `neon`): Digest 10+ large files, thousands of log lines, or cross-repo searches and return a structured summary of `<=25` lines, saving 50K-150K tokens in the Director thread.
+3. **Parallel External Research** (`role="researcher"`, optional `gemini_tool="deep_research"` or `"search"`): Run background research without blocking Build's implementation work.
+4. **Mechanical Batch Checks** (`role="mechanic"`, `model="auto"` -> `hydrogen`): Scan docs, formatting, links, or checklists without burning flagship quota.
+
+**Never spawn subagents in 2 scenarios**:
+
+1. Quick checks answerable in under 5 seconds with 1-2 read-only commands (tab creation + model switch costs ~5-10s overhead).
+2. **Any source code modification**: All code writing belongs serially to the Build worker. Subagents are strictly read-only to prevent concurrent multi-worker file corruption.
+
+### 5. Emit Exact Completion or Blocking Signals
+
+- **100% Verified Completion**: Only after all tasks and real test verifications pass completely, output raw plain text `[[SUPERVISOR_DONE]]` on the very last line of your final summary (never wrap in backticks or code blocks).
+- **Hard Blocker**: If human decision-making is required, environment keys/secrets are missing, both quota pools are exhausted, or an unrecoverable blocker occurs, explain the cause clearly and output raw plain text `[[SUPERVISOR_BLOCKED: brief reason]]` on the very last line.
+
+## Gotchas
+
+- **Async Dispatch Turn Termination**: After `web-supervisor.web_dispatch_task(..., wait_mode="async")`, stop calling dependent worker-inspection tools in the same turn; let the turn end cleanly so the supervisor loop can resume on completion.
+- **Post-Rotation Model Drift**: Starting a `new_session` can reset or shift the active model tier. Always check `contextModel` via `web_list_workers` right after rotation.
+- **Signal Formatting**: Wrapping `[[SUPERVISOR_DONE]]` or `[[SUPERVISOR_BLOCKED: ...]]` inside inline code backticks or fenced blocks breaks host-side terminal signal detection. Keep the final line unadorned plain text.
