@@ -7,6 +7,8 @@ venv/
 *.jsonl
 .supervisor-backups/
 extension/backups/
+.srclight/
+.codegraph/
 .DS_Store
 Thumbs.db
 GEMINI_TASK.md

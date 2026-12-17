@@ -104,13 +104,15 @@ X-Supervisor-Token: <token-from-file>
 
 ```bash
 # host 模式（单工位）
-python <PATH_TO_REPO>/mcp/watch_worker.py --tab-id <TAB_ID> --max-minutes 25
+python <PATH_TO_REPO>/mcp/watch_worker.py --tab-id <TAB_ID> --max-minutes 60
 
 # direct 模式（双工位彻底托管：同时盯 Gemini 主脑与 Build 程序员）
-python <PATH_TO_REPO>/mcp/watch_worker.py --mode direct --director-tab <G_TAB> --worker-tab <B_TAB> --max-minutes 25
+python <PATH_TO_REPO>/mcp/watch_worker.py --mode direct --director-tab <G_TAB> --worker-tab <B_TAB> --max-minutes 60
 ```
 
 `watch_worker.py` 每 15 秒轮询本地 `127.0.0.1:17755` 与 `tool-telemetry.jsonl`（**0 LLM Token 消耗**），仅在发生关键事件时退出并向 `stdout` 输出 ~10 行精简 JSON：
+
+> 心跳节律：轮询本身 0 Token，但每次 `exitCode=3` 心跳会唤醒宿主并消耗一轮上下文。普通长任务用 `--max-minutes 60`；夜间或已有外层定时检查时拉长到 `90`–`120` 分钟，事件型退出与 `--auto-rescue` 保持不变。不要为每次心跳专门做 Compact（按阈值自动压缩即可）。
 
 | 退出码 | 事件 (`event`) | DeepSeek 收到后的标准动作 |
 |---|---|---|

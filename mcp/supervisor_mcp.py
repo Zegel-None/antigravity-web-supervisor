@@ -28,7 +28,19 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import channel_pool  # noqa: E402
+import governance_guard as gguard  # noqa: E402
+import governance_probe as gprobe  # noqa: E402
+import governance_store as gs  # noqa: E402
+import governance_verifier as gver  # noqa: E402
 import mode_state  # noqa: E402
+from transport import (  # noqa: E402
+    BrowserExtAdapter,
+    OpenAICompatApiAdapter,
+    classify_quota_cooldown,
+    get_default_cdp_manager,
+    parse_network_signal,
+)
 
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
@@ -248,6 +260,10 @@ TOOLS: list[dict[str, Any]] = [
             "'select_model' (choose Gemini 4 Neon/Carbon/Hydrogen for an AI Studio Build tab through the Build settings dialog or the Gemini mode menu), "
             "'set_mode' (host-only, zero-restart: switch global orchestration mode between 'direct' and 'host', bind director_tab_id/worker_tab_id whitelist, and record handoff_path), "
             "'get_mode' (inspect current orchestration mode, caller role, bound tabs, and handoff_path), "
+            "'pool_status' (host-only: inspect ChannelPool slots, active cooldowns, and registered transport adapters), "
+            "'register_slot' / 'remove_slot' / 'clear_cooldown' (host-only: manage ChannelPool slots & 429 cooldowns), "
+            "'read_full_reply' (host-only: fetch un-truncated latest reply from bridge/extension buffer), "
+            "'cdp_status' (host-only: inspect optional Tier-2 read-only CDP observer status), "
             "'dismiss_alert' (clear Plan B-4 idle banner), or "
             "'focus' (bring the Edge tab to foreground for human takeover)."
         ),
@@ -256,12 +272,50 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "tab_id": {
                     "type": "integer",
-                    "description": "Target Edge tabId (optional for action='get_mode', 'set_mode', or 'reload_extension').",
+                    "description": "Target Edge tabId (optional for mode/pool/cdp actions or reload_extension).",
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["nudge", "rescue", "stop", "reload", "reload_extension", "new_session", "new_app", "start_research", "select_model", "set_mode", "get_mode", "dismiss_alert", "focus"],
+                    "enum": [
+                        "nudge",
+                        "rescue",
+                        "stop",
+                        "reload",
+                        "reload_extension",
+                        "new_session",
+                        "new_app",
+                        "start_research",
+                        "select_model",
+                        "set_mode",
+                        "get_mode",
+                        "pool_status",
+                        "register_slot",
+                        "remove_slot",
+                        "clear_cooldown",
+                        "read_full_reply",
+                        "cdp_status",
+                        "dismiss_alert",
+                        "focus",
+                    ],
                     "description": "Intervention action to perform.",
+                },
+                "slot_id": {
+                    "type": "string",
+                    "description": "Host-only for pool actions ('register_slot', 'remove_slot', 'clear_cooldown').",
+                },
+                "slot_config": {
+                    "type": "object",
+                    "description": "Host-only for action='register_slot': slot configuration dict (adapter, accountKey, channelMode, tabId/baseUrl/model/apiKeyEnv, priority, enabled).",
+                },
+                "roles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Host-only for action='register_slot': pool roles to bind (e.g. ['worker'], ['director']).",
+                },
+                "probe_cdp": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Host-only for action='cdp_status': force an immediate loopback CDP target discovery probe.",
                 },
                 "model": {
                     "type": "string",
@@ -289,6 +343,10 @@ TOOLS: list[dict[str, Any]] = [
                 "handoff_path": {
                     "type": "string",
                     "description": "Optional for action='set_mode': project HANDOFF.md path shared across host/direct mode switches.",
+                },
+                "mission_id": {
+                    "type": "string",
+                    "description": "Optional for action='set_mode': bind active governance missionId (or '' to clear).",
                 },
                 "build_quota_exhausted_at": {
                     "type": "string",
@@ -448,6 +506,153 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "web_governance",
+        "description": (
+            "Unified deterministic plan-contract governance tool. "
+            "Browser callers (Director in direct mode) are limited to least-privilege actions: "
+            "'get_status', 'claim_done', 'submit_cr', 'rebut_alert'. "
+            "Host-only actions (hard-blocked for browser callers): "
+            "'init_mission', 'run_probe', 'run_verifier', 'run_check', 'approve_cr', 'render_status', 'kpi_report'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "get_status",
+                        "claim_done",
+                        "submit_cr",
+                        "rebut_alert",
+                        "init_mission",
+                        "validate_draft",
+                        "install_hooks",
+                        "governance_anchor",
+                        "relock_protected",
+                        "run_probe",
+                        "run_verifier",
+                        "run_check",
+                        "approve_cr",
+                        "render_status",
+                        "kpi_report",
+                    ],
+                    "description": "Governance action to perform.",
+                },
+                "mission_id": {
+                    "type": "string",
+                    "description": "Optional missionId (defaults to bound missionId in supervisor-mode.json).",
+                },
+                "contract_path": {
+                    "type": "string",
+                    "description": "Host-only for action='init_mission': local path to mission contract JSON file.",
+                },
+                "allow_dirty_protected": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Host-only for action='init_mission': allow locking dirty git-tracked protected files (logged as exception).",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Host-only for action='init_mission': overwrite an existing locked mission.",
+                },
+                "bind_mode_state": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Host-only for action='init_mission': bind missionId in supervisor-mode.json (default true).",
+                },
+                "item_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Item IDs for 'claim_done' or partial 'run_verifier'.",
+                },
+                "check_id": {
+                    "type": "string",
+                    "description": "Host-only for action='run_check': acceptanceCheck or hardRedLine ID.",
+                },
+                "enforce_full_gate": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Host-only for action='run_verifier': enforce full milestone gate & clean worktree check.",
+                },
+                "shadow": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Host-only for action='run_probe': record probe without wakeHost.",
+                },
+                "tier": {
+                    "type": "integer",
+                    "enum": [1, 2],
+                    "description": "For action='submit_cr': 1 (autonomous logged) or 2 (protected/gate change).",
+                },
+                "target_id": {
+                    "type": "string",
+                    "description": "For action='submit_cr': item ID, protectedAsset ID, or hardRedLine ID.",
+                },
+                "change_type": {
+                    "type": "string",
+                    "description": "For action='submit_cr': e.g. add_expected_paths, add_item, supersede_item, update_budget, reorder_depends, add_acceptance_check, modify_protected_asset.",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Rationale for 'submit_cr' or 'rebut_alert'.",
+                },
+                "patch": {
+                    "type": "object",
+                    "description": "Structured patch payload for 'submit_cr'.",
+                },
+                "gate_impact": {
+                    "type": "string",
+                    "enum": ["none", "strengthened", "relaxed"],
+                    "default": "none",
+                    "description": "For action='submit_cr': impact on acceptance gates.",
+                },
+                "cr_id": {
+                    "type": "string",
+                    "description": "Host-only for action='approve_cr': CR identifier (e.g. CR-001).",
+                },
+                "decision": {
+                    "type": "string",
+                    "enum": ["approve", "reject"],
+                    "description": "Host-only for action='approve_cr': approve or reject.",
+                },
+                "approval_actor": {
+                    "type": "string",
+                    "enum": ["host", "user"],
+                    "default": "host",
+                    "description": "Host-only for action='approve_cr': 'user' is required when approving gate relaxations.",
+                },
+                "fingerprint": {
+                    "type": "string",
+                    "description": "For action='rebut_alert': alert fingerprint from reminder.",
+                },
+                "timebox_min": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 45,
+                    "default": 20,
+                    "description": "For action='rebut_alert': bounded timebox in minutes (5..45).",
+                },
+                "exit_cond": {
+                    "type": "string",
+                    "description": "For action='rebut_alert': concrete verifiable exit condition for the timebox.",
+                },
+                "caller_role": {
+                    "type": "string",
+                    "enum": ["director", "host"],
+                    "default": "director",
+                    "description": "Declared logical role for browser governance submissions.",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Optional note for 'claim_done' or 'approve_cr'.",
+                },
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -516,6 +721,56 @@ def _rpc(action: str, tab_id: int | None = None, payload: dict[str, Any] | None 
     if tab_id is not None:
         req_body["tabId"] = int(tab_id)
     return _http_json("POST", "/supervisor/rpc", req_body, timeout=timeout_sec + 5.0)
+
+
+_pool_init_lock = threading.Lock()
+_adapter_registry: channel_pool.AdapterRegistry | None = None
+_browser_adapter: BrowserExtAdapter | None = None
+_api_adapter: OpenAICompatApiAdapter | None = None
+_channel_pool_inst: channel_pool.ChannelPool | None = None
+
+
+def _ensure_transport_stack() -> tuple[BrowserExtAdapter, OpenAICompatApiAdapter, channel_pool.ChannelPool]:
+    global _adapter_registry, _browser_adapter, _api_adapter, _channel_pool_inst
+    with _pool_init_lock:
+        if _browser_adapter is None or _api_adapter is None or _channel_pool_inst is None:
+            _adapter_registry = channel_pool.AdapterRegistry()
+            _browser_adapter = BrowserExtAdapter(
+                rpc_fn=_rpc,
+                http_json_fn=_http_json,
+                bridge_base=BRIDGE_BASE,
+                cdp_manager=get_default_cdp_manager(),
+            )
+            _api_adapter = OpenAICompatApiAdapter()
+            try:
+                persisted_slots = mode_state.load_mode_state().get("pool", {}).get("slots") or {}
+                for sid, scfg in persisted_slots.items():
+                    if isinstance(scfg, dict) and scfg.get("adapter") == "openai_compat_api":
+                        _api_adapter.configure_slot(str(sid), scfg)
+            except Exception:
+                pass
+            _adapter_registry.register(_browser_adapter)
+            _adapter_registry.register(_api_adapter)
+            _channel_pool_inst = channel_pool.ChannelPool(_adapter_registry)
+        return _browser_adapter, _api_adapter, _channel_pool_inst
+
+
+def _get_browser_adapter() -> BrowserExtAdapter:
+    return _ensure_transport_stack()[0]
+
+
+def _get_channel_pool() -> channel_pool.ChannelPool:
+    return _ensure_transport_stack()[2]
+
+
+def _enrich_network_signals(tab_id: int, inspect_data: dict[str, Any]) -> dict[str, Any]:
+    """Attach Tier-1 (NetworkStreamTap/bridge) and optional Tier-2 (CDP) protocol signals."""
+    if not isinstance(inspect_data, dict):
+        return inspect_data
+    try:
+        return _get_browser_adapter().enrich_with_network_signals(tab_id, inspect_data)
+    except Exception:
+        return inspect_data
 
 
 def _parse_iso_ts(raw_ts: Any) -> float | None:
@@ -674,6 +929,7 @@ def _build_orchestration_summary(mstate: dict[str, Any], caller: str) -> dict[st
         "boundTabs": mstate["boundTabs"],
         "halfBound": mode_state.is_half_bound(mstate),
         "handoffPath": mstate["handoffPath"],
+        "missionId": mstate.get("missionId") or "",
         "buildQuotaExhaustedAt": mstate["buildQuotaExhaustedAt"],
         "buildDailyResetReady": mode_state.has_passed_next_daily_reset(mstate["buildQuotaExhaustedAt"]),
         "corrupted": bool(mstate.get("corrupted", False)),
@@ -866,12 +1122,53 @@ def _enrich_context_tokens(
     return inspect_data
 
 
+def _evaluate_network_liveness(net: Any, state: str, now_ts: float) -> tuple[bool, bool]:
+    """Single source of truth for reconciling protocol stream liveness with DOM state.
+
+    Returns (net_actively_streaming, net_completed_ui_lag).
+    """
+    sig = parse_network_signal(net)
+    if sig.source == "none":
+        return False, False
+    net_actively_streaming = (
+        sig.phase == "streaming"
+        and sig.last_chunk_at > 0
+        and (now_ts - sig.last_chunk_at) < 30.0
+    )
+    net_completed_ui_lag = (
+        state == "generating"
+        and sig.phase == "completed"
+        and sig.stream_completed_at > 0
+        and (now_ts - sig.stream_completed_at) >= 15.0
+    )
+    return net_actively_streaming, net_completed_ui_lag
+
+
+def _is_effective_active(inspect_data: dict[str, Any], *, now_ts: float | None = None) -> bool:
+    """Reconcile DOM active state with protocol-level NetworkSignal (single source of truth)."""
+    if not isinstance(inspect_data, dict) or not (inspect_data.get("ok") or inspect_data.get("responsive")):
+        return False
+    cur = now_ts if now_ts is not None else time.time()
+    state = str(inspect_data.get("state") or "idle")
+    net_streaming, net_ui_lag = _evaluate_network_liveness(inspect_data.get("network"), state, cur)
+    if net_streaming:
+        return True
+    if net_ui_lag:
+        return False
+    return state in ACTIVE_WORKER_STATES or bool(inspect_data.get("busy"))
+
+
 def _classify_health(
     inspect_data: dict[str, Any],
     telemetry: dict[str, Any],
     *,
     peer_active_in_direct: bool = False,
+    now_ts: float | None = None,
 ) -> tuple[str, str]:
+    net = parse_network_signal(inspect_data.get("network"))
+    cdp_info = inspect_data.get("cdp") if isinstance(inspect_data.get("cdp"), dict) else {}
+    if net.crashed or cdp_info.get("crashed"):
+        return ("offline_or_crashed", "CDP reported Inspector.targetCrashed; reload tab or open a fresh worker.")
     if not inspect_data.get("ok"):
         return ("offline_or_crashed", "Tab unresponsive or crashed; consider web_intervene(action='reload') or web_open_worker.")
     if inspect_data.get("mcpConnected") is False:
@@ -897,10 +1194,13 @@ def _classify_health(
         if isinstance(turns, list) and turns and isinstance(turns[-1], dict):
             last_turn_role = str(turns[-1].get("role") or "")
 
-    if inspect_data.get("quotaExhausted") or state == "quota_exhausted":
+    # Protocol-grade 429 / quota signal takes priority over delayed DOM cards.
+    protocol_quota = net.http_status == 429 or bool(net.quota_kind)
+    if inspect_data.get("quotaExhausted") or state == "quota_exhausted" or protocol_quota:
         mode = str(inspect_data.get("channelMode") or "")
-        qmsg = str(inspect_data.get("quotaMessage") or "").strip()
-        suffix = f" ({qmsg})" if qmsg else ""
+        qmsg = str(inspect_data.get("quotaMessage") or net.quota_detail or net.error_message or "").strip()
+        src_tag = f" [via {net.source} HTTP {net.http_status}]" if protocol_quota and net.http_status else ""
+        suffix = f" ({qmsg}){src_tag}" if qmsg else src_tag
         if mode == "gemini":
             return (
                 "quota_exhausted",
@@ -919,7 +1219,11 @@ def _classify_health(
         )
     if state == "circuit_breaker" or consec_fmt >= 2:
         return ("circuit_breaker_tripped", "Plan B-5 format correction hit 2-nudge circuit breaker; use web_intervene(action='nudge') with clear JSONL guidance.")
-    if state in ("generating", "tool_running"):
+
+    # Protocol-level stream liveness reconciles DOM render lag cleanly (shared single source of truth).
+    cur_ts = now_ts if now_ts is not None else time.time()
+    net_actively_streaming, net_completed_ui_lag = _evaluate_network_liveness(net, state, cur_ts)
+    if (state in ("generating", "tool_running") and not net_completed_ui_lag) or net_actively_streaming:
         if ctx_high and isinstance(ctx_tokens, (int, float)):
             return (
                 "working_context_200k_warning",
@@ -1088,6 +1392,8 @@ def _wait_loop(
         polls += 1
         elapsed = time.time() - t0
         snap = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
+        if snap.get("ok"):
+            snap = _enrich_network_signals(tab_id, snap)
         last_snap = snap
 
         if not snap.get("ok"):
@@ -1115,7 +1421,7 @@ def _wait_loop(
         cur_results = int(snap.get("toolResultCount") or 0)
         cur_reply_len = int(snap.get("lastReplyLen") or 0)
 
-        active_now = state in ACTIVE_WORKER_STATES
+        active_now = _is_effective_active(snap)
         changed_from_base = (
             (base_turns >= 0 and cur_turns > base_turns)
             or (base_results >= 0 and cur_results > base_results)
@@ -1124,11 +1430,16 @@ def _wait_loop(
         if active_now or changed_from_base:
             saw_activity = True
 
-        # Check immediate anomaly exits via unified _classify_health (covers needs_rescue, quota_exhausted, mcp_proxy_disconnected, circuit_breaker, stalled)
+        # Check immediate anomaly exits via unified _classify_health (covers needs_rescue, quota_exhausted, mcp_proxy_disconnected, circuit_breaker, stalled, CDP crash)
         wd = snap.get("watchdog") if isinstance(snap.get("watchdog"), dict) else {}
         telem_live = _read_telemetry_summary(10)
         diag_live, rec_live = _classify_health(snap, telem_live)
-        if diag_live in ("circuit_breaker_tripped", "stalled", "stalled_after_submit", "needs_rescue", "quota_exhausted", "mcp_proxy_disconnected", "env_var_required"):
+        if diag_live == "quota_exhausted":
+            try:
+                _sync_build_quota_marker(snap, diag_live, mode_state.load_mode_state())
+            except Exception:
+                pass
+        if diag_live in ("circuit_breaker_tripped", "stalled", "stalled_after_submit", "needs_rescue", "quota_exhausted", "mcp_proxy_disconnected", "env_var_required", "offline_or_crashed"):
             return {
                 "ok": True,
                 "settled": False,
@@ -1250,14 +1561,53 @@ def _is_director_waiting_for_active_peer(
             continue
         if wrk_tid is None and not str(p.get("channelMode") or "").startswith("aistudio"):
             continue
-        if str(p.get("state") or "") in ACTIVE_WORKER_STATES or bool(p.get("busy")):
+        if _is_effective_active(p):
             return True
     return False
 
 
 def _sync_build_quota_marker(item: dict[str, Any], diag: str, mstate: dict[str, Any]) -> dict[str, Any]:
-    """Automatically track Build quota exhaustion timestamp so daily reset failback works hands-free.
+    """Automatically track Build quota exhaustion timestamp and protocol-grade pool cooldowns.
+    Avoids redundant disk writes when an identical active cooldown is already persisted.
     Returns the (possibly updated) mode state dictionary."""
+    from transport.quota_policy import CooldownState
+
+    tab_id = mode_state.parse_opt_tab_id(item.get("tabId"))
+    resolved_sid = mode_state.resolve_slot_id_for_tab(mstate, tab_id) if tab_id else ""
+    slot_key = str(item.get("slotId") or resolved_sid or str(item.get("channelMode") or "unknown"))
+    if diag == "quota_exhausted":
+        try:
+            net = parse_network_signal(item.get("network"))
+            existing_cds = (mstate.get("pool") or {}).get("cooldowns") or {}
+            prev_cd = CooldownState.from_dict(existing_cds.get(slot_key))
+            cd = classify_quota_cooldown(
+                http_status=net.http_status or 429,
+                message=str(item.get("quotaMessage") or net.quota_detail or net.error_message or "daily limit"),
+                quota_kind_hint=net.quota_kind,
+                retry_after_sec=net.retry_after_sec,
+                request_size_bytes=net.request_size_bytes,
+                previous=prev_cd,
+            )
+            if cd is not None:
+                unchanged = (
+                    prev_cd is not None
+                    and prev_cd.active()
+                    and prev_cd.kind == cd.kind
+                    and prev_cd.until == cd.until
+                    and prev_cd.rejected_size_bytes == cd.rejected_size_bytes
+                )
+                if not unchanged:
+                    mstate = mode_state.set_slot_cooldown(slot_key, cd.to_dict(), updated_by="auto_quota_detector")
+        except Exception:
+            pass
+    elif diag in ("working", "done_sentinel", "done_oom_warning", "done_context_200k_warning"):
+        try:
+            existing_cds = (mstate.get("pool") or {}).get("cooldowns") or {}
+            if slot_key in existing_cds:
+                mstate = mode_state.clear_slot_cooldown(slot_key, updated_by="auto_quota_recovered")
+        except Exception:
+            pass
+
     ch = str(item.get("channelMode") or "")
     if not ch.startswith("aistudio"):
         return mstate
@@ -1309,6 +1659,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             item = dict(w)
             if item.get("responsive") and isinstance(item.get("tabId"), int):
                 item = _enrich_context_tokens(item["tabId"], item, fetch_if_missing=True)
+                item = _enrich_network_signals(item["tabId"], item)
             peer_active = (
                 _is_director_waiting_for_active_peer(int(item["tabId"]), item, visible_workers, mstate)
                 if item.get("responsive") and isinstance(item.get("tabId"), int)
@@ -1325,13 +1676,17 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             item["diagnosis"] = diag
             item["recommendedAction"] = rec
             enriched.append(item)
-        return {
+        out_list: dict[str, Any] = {
             "ok": True,
             "orchestrationMode": _build_orchestration_summary(mstate, caller),
             "workerCount": len(enriched),
             "workers": enriched,
             "recentTelemetry": telem,
         }
+        if caller != "browser":
+            out_list["poolSummary"] = _get_channel_pool().status_summary(state=mstate)
+            out_list["cdpStatus"] = get_default_cdp_manager().status(probe=False)
+        return out_list
 
     if name == "web_open_worker":
         channel = str(args.get("channel") or "aistudio_build")
@@ -1372,6 +1727,13 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": False, "error": "missing_project_name_or_project_instructions"}
             univ = str(args.get("universal_rules") or default_univ).strip()
             combined = f"{univ}\n\n=== ACTIVE_PROJECT: {pname} ===\n{pinstr}"
+            mid = str(mstate.get("missionId") or "").strip()
+            if mid and "[GOVERNANCE_ANCHOR" not in combined:
+                try:
+                    anchor = gs.build_governance_anchor(mid)
+                    combined = f"{combined}\n\n{anchor}"
+                except Exception:
+                    pass
             res = _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": combined}, timeout_sec=18.0)
             res["projectName"] = pname
             res["modePreset"] = mode_preset
@@ -1389,9 +1751,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         telemetry_minutes = int(args.get("telemetry_minutes") or 10)
         inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
         inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
+        inspect_res = _enrich_network_signals(tab_id, inspect_res)
         telem = _read_telemetry_summary(telemetry_minutes)
         peer_active = False
-        if mstate.get("mode") == "direct" and inspect_res.get("ok") and not inspect_res.get("busy"):
+        if mstate.get("mode") == "direct" and inspect_res.get("ok") and not _is_effective_active(inspect_res):
             bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
             wrk_tid = bt.get("workerTabId")
             if wrk_tid is not None and int(wrk_tid) != tab_id:
@@ -1399,6 +1762,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(peer_snap, dict) and peer_snap.get("ok"):
                     peer_snap["tabId"] = int(wrk_tid)
                     peer_snap["responsive"] = True
+                    peer_snap = _enrich_network_signals(int(wrk_tid), peer_snap)
                     peer_active = _is_director_waiting_for_active_peer(tab_id, inspect_res, [peer_snap], mstate)
         diag, rec = _classify_health(inspect_res, telem, peer_active_in_direct=peer_active)
         mstate = _sync_build_quota_marker(inspect_res, diag, mstate)
@@ -1432,6 +1796,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         req_profile = str(args.get("profile") or "auto")
         channel_mode = ""
+        probe: dict[str, Any] = {}
         if req_profile == "auto":
             probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
             if not probe.get("ok"):
@@ -1443,8 +1808,20 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if append_sentinel is None:
             append_sentinel = profile == "aistudio_autonomous"
         final_prompt = raw_prompt
-        if append_sentinel and "[[SUPERVISOR_DONE]]" not in raw_prompt:
-            final_prompt = raw_prompt + SENTINEL_INSTRUCTION
+        # Auto-inject compact Governance Anchor on fresh/rotated web sessions so 200K rotations never lose contract context
+        inject_mode = str(args.get("inject_instructions") or "auto").strip().lower()
+        active_mid = str(mstate.get("missionId") or "").strip()
+        if active_mid and not probe and inject_mode == "auto":
+            probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
+        is_fresh_session = bool(probe.get("ok") and int(probe.get("turnCount") or 0) == 0)
+        if active_mid and "[GOVERNANCE_ANCHOR" not in final_prompt and (inject_mode == "always" or is_fresh_session):
+            try:
+                anchor = gs.build_governance_anchor(active_mid)
+                final_prompt = f"{final_prompt}\n\n---\n{anchor}"
+            except Exception:
+                pass
+        if append_sentinel and "[[SUPERVISOR_DONE]]" not in final_prompt:
+            final_prompt = final_prompt + SENTINEL_INSTRUCTION
 
         image_paths = args.get("image_paths") if isinstance(args.get("image_paths"), list) else []
         file_paths = args.get("file_paths") if isinstance(args.get("file_paths"), list) else []
@@ -1564,6 +1941,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     director_tab_id=args["director_tab_id"] if "director_tab_id" in args else ...,
                     worker_tab_id=args["worker_tab_id"] if "worker_tab_id" in args else ...,
                     handoff_path=str(args["handoff_path"]) if "handoff_path" in args and args["handoff_path"] is not None else None,
+                    mission_id=str(args["mission_id"]) if "mission_id" in args and args["mission_id"] is not None else None,
                     build_quota_exhausted_at=(
                         str(args["build_quota_exhausted_at"])
                         if "build_quota_exhausted_at" in args and args["build_quota_exhausted_at"] is not None
@@ -1586,6 +1964,43 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     else "已即时切换为宿主主导模式（零重启生效）：所有网页端 web-supervisor.* 调用已被服务端硬拦截。"
                 ),
             }
+        if action == "pool_status":
+            cur = mode_state.load_mode_state()
+            return {
+                "ok": True,
+                "caller": caller,
+                "pool": _get_channel_pool().status_summary(state=cur),
+            }
+        if action == "register_slot":
+            sid = str(args.get("slot_id") or "").strip()
+            scfg = args.get("slot_config") if isinstance(args.get("slot_config"), dict) else {}
+            roles = args.get("roles") if isinstance(args.get("roles"), list) else None
+            if not sid:
+                return {"ok": False, "error": "missing_slot_id"}
+            try:
+                updated = mode_state.register_pool_slot(sid, scfg, roles=roles, updated_by=f"mcp:{caller}")
+                if str(scfg.get("adapter") or "").strip().lower() == "openai_compat_api":
+                    _ensure_transport_stack()[1].configure_slot(sid, updated["pool"]["slots"][sid])
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "slotId": sid, "pool": _get_channel_pool().status_summary(state=updated)}
+        if action == "remove_slot":
+            sid = str(args.get("slot_id") or "").strip()
+            if not sid:
+                return {"ok": False, "error": "missing_slot_id"}
+            updated = mode_state.remove_pool_slot(sid, updated_by=f"mcp:{caller}")
+            return {"ok": True, "removedSlotId": sid, "pool": _get_channel_pool().status_summary(state=updated)}
+        if action == "clear_cooldown":
+            sid = str(args.get("slot_id") or "").strip() or None
+            updated = mode_state.clear_slot_cooldown(sid, updated_by=f"mcp:{caller}")
+            return {"ok": True, "cleared": sid or "all", "pool": _get_channel_pool().status_summary(state=updated)}
+        if action == "cdp_status":
+            return {"ok": True, **get_default_cdp_manager().status(probe=bool(args.get("probe_cdp", False)))}
+        if action == "read_full_reply":
+            tab_id = _require_positive_tab_id(args)
+            if tab_id is None:
+                return {"ok": False, "error": "missing_or_invalid_tab_id", "action": action}
+            return _get_browser_adapter().read_full_reply(tab_id)
         if action == "reload_extension":
             return _rpc("reload_extension", timeout_sec=10.0)
         tab_id = _require_positive_tab_id(args)
@@ -1692,6 +2107,121 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "warnings": warnings,
         }
 
+    if name == "web_governance":
+        action = str(args.get("action") or "").strip().lower()
+        cur_mstate = mode_state.load_mode_state()
+        mid = str(args.get("mission_id") or cur_mstate.get("missionId") or "").strip()
+        declared_role = str(args.get("caller_role") or ("director" if caller == "browser" else "host")).strip().lower()
+        actor_label = f"{caller}:{declared_role}"
+
+        try:
+            if action == "init_mission":
+                cpath = str(args.get("contract_path") or "").strip()
+                if not cpath:
+                    return {"ok": False, "error": "missing_contract_path"}
+                res = gs.init_mission(
+                    cpath,
+                    allow_dirty_protected=bool(args.get("allow_dirty_protected", False)),
+                    overwrite=bool(args.get("overwrite", False)),
+                    actor=actor_label,
+                )
+                if bool(args.get("bind_mode_state", True)) and res.get("ok"):
+                    mode_state.update_mode_state(mission_id=res["missionId"], updated_by=f"mcp:{caller}")
+                    res["boundInModeState"] = True
+                return res
+            if action == "validate_draft":
+                cpath = str(args.get("contract_path") or "").strip()
+                if not cpath:
+                    return {"ok": False, "error": "missing_contract_path"}
+                return gs.lint_contract_draft(cpath)
+
+            if not mid:
+                return {"ok": False, "error": "missing_mission_id"}
+
+            if action == "install_hooks":
+                return gguard.install_git_guard_hooks(mid)
+            if action == "governance_anchor":
+                return {"ok": True, "missionId": mid, "anchor": gs.build_governance_anchor(mid)}
+            if action == "relock_protected":
+                aid = str(args.get("target_id") or "").strip()
+                if not aid:
+                    return {"ok": False, "error": "missing_target_id"}
+                return gs.relock_protected_asset(mid, aid, actor=actor_label)
+
+            if action == "get_status":
+                return {"ok": True, "auditPacket": gs.build_audit_packet(mid)}
+            if action == "claim_done":
+                item_ids = [str(x).strip() for x in (args.get("item_ids") or []) if str(x).strip()]
+                if not item_ids:
+                    return {"ok": False, "error": "missing_item_ids"}
+                return gs.claim_done(
+                    mid,
+                    item_ids,
+                    note=str(args.get("note") or ""),
+                    caller_role=declared_role,
+                    actor=actor_label,
+                )
+            if action == "submit_cr":
+                return gs.submit_cr(
+                    mid,
+                    tier=int(args.get("tier") or 1),
+                    target_id=str(args.get("target_id") or "").strip(),
+                    change_type=str(args.get("change_type") or "").strip(),
+                    reason=str(args.get("reason") or "").strip(),
+                    patch=args.get("patch") if isinstance(args.get("patch"), dict) else {},
+                    gate_impact=str(args.get("gate_impact") or "none"),
+                    caller_role=declared_role,
+                    actor=actor_label,
+                )
+            if action == "rebut_alert":
+                return gs.rebut_alert(
+                    mid,
+                    fingerprint=str(args.get("fingerprint") or "").strip(),
+                    reason=str(args.get("reason") or "").strip(),
+                    timebox_min=int(args.get("timebox_min") or 20),
+                    exit_cond=str(args.get("exit_cond") or ""),
+                    caller_role=declared_role,
+                    actor=actor_label,
+                )
+            if action == "run_probe":
+                return gprobe.run_probe(mid, shadow=bool(args.get("shadow", False)))
+            if action == "run_verifier":
+                raw_ids = args.get("item_ids")
+                item_ids = [str(x).strip() for x in raw_ids if str(x).strip()] if isinstance(raw_ids, list) else None
+                return gver.verify_mission(
+                    mid,
+                    item_ids=item_ids,
+                    enforce_full_gate=bool(args.get("enforce_full_gate", True)),
+                    actor=actor_label,
+                )
+            if action == "run_check":
+                cid = str(args.get("check_id") or "").strip()
+                if not cid:
+                    return {"ok": False, "error": "missing_check_id"}
+                return gver.run_check(mid, cid, actor=actor_label)
+            if action == "approve_cr":
+                cr_id = str(args.get("cr_id") or "").strip()
+                if not cr_id:
+                    return {"ok": False, "error": "missing_cr_id"}
+                app_actor = str(args.get("approval_actor") or "host").strip().lower()
+                if app_actor not in ("host", "user"):
+                    app_actor = "host"
+                return gs.approve_cr(
+                    mid,
+                    cr_id,
+                    decision=str(args.get("decision") or ""),
+                    actor=app_actor,
+                    note=str(args.get("note") or ""),
+                )
+            if action == "render_status":
+                p = gs.render_status_markdown(mid)
+                return {"ok": True, "missionId": mid, "statusPath": str(p)}
+            if action == "kpi_report":
+                return gs.build_kpi_report(mid)
+            return {"ok": False, "error": f"unsupported_governance_action:{action}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     return {"ok": False, "error": f"unknown_tool:{name}"}
 
 
@@ -1700,6 +2230,79 @@ def _write_jsonrpc(obj: dict[str, Any]) -> None:
     with _stdout_lock:
         sys.stdout.buffer.write(line.encode("utf-8"))
         sys.stdout.buffer.flush()
+
+
+_BROWSER_GOV_PROPS = frozenset(
+    {
+        "action",
+        "mission_id",
+        "item_ids",
+        "tier",
+        "target_id",
+        "change_type",
+        "reason",
+        "patch",
+        "gate_impact",
+        "fingerprint",
+        "timebox_min",
+        "exit_cond",
+        "note",
+    }
+)
+_BROWSER_INTERVENE_HOST_ONLY_PROPS = frozenset(
+    {
+        "mode",
+        "director_tab_id",
+        "worker_tab_id",
+        "clear_bound_tabs",
+        "handoff_path",
+        "mission_id",
+        "build_quota_exhausted_at",
+        "slot_id",
+        "slot_config",
+        "roles",
+        "probe_cdp",
+    }
+)
+_BROWSER_DISPATCH_HOST_ONLY_PROPS = frozenset({"image_paths", "file_paths"})
+
+
+def _tools_for_caller(caller: str | None = None, mode: str | None = None) -> list[dict[str, Any]]:
+    """Project role-scoped minimal tool schemas so browser sessions never pay host-only schema token tax."""
+    eff_caller = (caller or mode_state.get_caller_role()).strip().lower()
+    if eff_caller != "browser":
+        return TOOLS
+    eff_mode = (mode or mode_state.load_mode_state().get("mode", "direct")).strip().lower()
+    if eff_mode != "direct":
+        return []
+
+    projected: list[dict[str, Any]] = []
+    for tool in TOOLS:
+        tname = tool["name"]
+        if tname not in mode_state.BROWSER_ALLOWED_TOOLS:
+            continue
+        tcopy = json.loads(json.dumps(tool))
+        props = tcopy.get("inputSchema", {}).get("properties", {})
+        if tname == "web_governance":
+            tcopy["description"] = (
+                "Compact browser governance tool (direct mode): "
+                "'get_status', 'claim_done', 'submit_cr', 'rebut_alert'."
+            )
+            tcopy["inputSchema"]["properties"] = {k: v for k, v in props.items() if k in _BROWSER_GOV_PROPS}
+            if "action" in tcopy["inputSchema"]["properties"]:
+                tcopy["inputSchema"]["properties"]["action"]["enum"] = sorted(mode_state.BROWSER_ALLOWED_GOVERNANCE_ACTIONS)
+        elif tname == "web_intervene":
+            tcopy["inputSchema"]["properties"] = {
+                k: v for k, v in props.items() if k not in _BROWSER_INTERVENE_HOST_ONLY_PROPS
+            }
+            if "action" in tcopy["inputSchema"]["properties"]:
+                tcopy["inputSchema"]["properties"]["action"]["enum"] = sorted(mode_state.BROWSER_ALLOWED_INTERVENE_ACTIONS)
+        elif tname == "web_dispatch_task":
+            tcopy["inputSchema"]["properties"] = {
+                k: v for k, v in props.items() if k not in _BROWSER_DISPATCH_HOST_ONLY_PROPS
+            }
+        projected.append(tcopy)
+    return projected
 
 
 def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
@@ -1730,7 +2333,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
         return
 
     if method == "tools/list":
-        _write_jsonrpc({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
+        _write_jsonrpc({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": _tools_for_caller()}})
         return
 
     if method == "tools/call":

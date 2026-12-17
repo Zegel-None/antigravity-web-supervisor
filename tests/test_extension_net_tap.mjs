@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+
+const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const PATCH_SRC = fs.readFileSync(path.join(REPO_ROOT, 'extension', 'patch_extension.mjs'), 'utf8').replace(/\r\n/g, '\n');
+
+// 1. Extract the exact TOKEN_TAP_MAIN_JS template literal from patch_extension.mjs
+const tapStartMarker = 'const TOKEN_TAP_MAIN_JS = `';
+const tapEndMarker = '\n`;\n\n  fs.writeFileSync(tapPath, TOKEN_TAP_MAIN_JS';
+const sIdx = PATCH_SRC.indexOf(tapStartMarker);
+const eIdx = PATCH_SRC.indexOf(tapEndMarker, sIdx);
+assert.ok(sIdx !== -1 && eIdx > sIdx, 'Could not locate TOKEN_TAP_MAIN_JS in patch_extension.mjs');
+
+// Evaluate the template literal safely via JS string literal decoding (no interpolation inside TOKEN_TAP_MAIN_JS)
+const rawTemplate = PATCH_SRC.slice(sIdx + tapStartMarker.length, eIdx);
+const tapCode = vm.runInNewContext('`' + rawTemplate + '`');
+
+// Verify syntax via vm.Script compilation
+new vm.Script(tapCode, { filename: 'token_tap_main.js' });
+
+// 2. Execute TOKEN_TAP_MAIN_JS in a realistic mocked browser MAIN-world VM
+async function runNetTapVmTests() {
+  const emittedEvents = [];
+  const listeners = new Map();
+  const dataset = {};
+
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  class MockXHR {
+    constructor() {
+      this._listeners = {};
+      this.readyState = 0;
+      this.status = 0;
+      this.responseText = '';
+      this._respHeaders = {};
+    }
+    open(method, url) { this._method = method; this._url = url; }
+    setRequestHeader(k, v) { this._reqHeaders = { ...(this._reqHeaders || {}), [k]: v }; }
+    getResponseHeader(k) { return this._respHeaders[String(k).toLowerCase()] ?? null; }
+    addEventListener(ev, fn) { (this._listeners[ev] ||= []).push(fn); }
+    _emit(ev) { for (const fn of (this._listeners[ev] || [])) fn(); }
+    send(body) { this._body = body; }
+  }
+
+  let nextFetchImpl = async () => ({ ok: true, status: 200, headers: new Map(), clone() { return this; }, text: async () => '' });
+
+  const sandbox = {
+    window: null,
+    location: { pathname: '/apps/demo-app-123' },
+    document: {
+      documentElement: {
+        dataset,
+        removeAttribute(name) {
+          const camel = name.replace(/^data-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          delete dataset[camel];
+        },
+      },
+    },
+    XMLHttpRequest: MockXHR,
+    CustomEvent: MockCustomEvent,
+    TextDecoder,
+    Headers: Map,
+    Date,
+    Number,
+    Math,
+    JSON,
+    String,
+    Object,
+    Array,
+    RegExp,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    addEventListener(ev, fn) { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
+    dispatchEvent(ev) {
+      if (ev.type === 'mcp-net-event') emittedEvents.push(ev.detail);
+      for (const fn of (listeners.get(ev.type) || [])) fn(ev);
+    },
+    fetch: (...args) => nextFetchImpl(...args),
+  };
+  sandbox.window = sandbox;
+
+  vm.runInNewContext(tapCode, sandbox, { filename: 'token_tap_main.js' });
+
+  // Test A: AI Studio Build XHR StreamRunAgentTask HTTP 429 with Retry-After + daily limit
+  const xhr429 = new sandbox.XMLHttpRequest();
+  xhr429.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/AppletGenerationService/StreamRunAgentTask');
+  xhr429.send('{"model":"models/gemini-4-neon","text":"hello"}');
+  assert.equal(emittedEvents.length, 1);
+  assert.equal(emittedEvents[0].signal.phase, 'request_sent');
+  assert.equal(emittedEvents[0].signal.rpcMethod, 'StreamRunAgentTask');
+
+  xhr429.readyState = 4;
+  xhr429.status = 429;
+  xhr429._respHeaders['retry-after'] = '120';
+  xhr429.responseText = '{"error":{"message":"You have reached your daily limit"}}';
+  xhr429._emit('loadend');
+
+  const ev429 = emittedEvents.at(-1).signal;
+  assert.equal(ev429.phase, 'http_error');
+  assert.equal(ev429.httpStatus, 429);
+  assert.equal(ev429.retryAfterSec, 120);
+  assert.equal(ev429.quotaKind, 'daily');
+  assert.ok(dataset.mcpNetSignal && JSON.parse(dataset.mcpNetSignal).httpStatus === 429);
+
+  // Test B: Gemini Web fetch StreamGenerate streaming chunks -> completed
+  const chunks = [
+    new TextEncoder().encode('chunk-1-hello'),
+    new TextEncoder().encode('chunk-2-world'),
+  ];
+  let idx = 0;
+  nextFetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    clone() {
+      return {
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (idx < chunks.length) return { done: false, value: chunks[idx++] };
+                return { done: true, value: undefined };
+              },
+            };
+          },
+        },
+      };
+    },
+  });
+
+  await sandbox.fetch('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', {
+    method: 'POST',
+    body: 'f.req=123',
+  });
+  // Allow reader microtasks to flush
+  await new Promise((r) => setTimeout(r, 30));
+
+  const lastGem = emittedEvents.at(-1).signal;
+  assert.equal(lastGem.rpcMethod, 'StreamGenerate');
+  assert.equal(lastGem.phase, 'completed');
+  assert.equal(lastGem.httpStatus, 200);
+  assert.equal(lastGem.bytesReceived, 26);
+
+  // Regression Audit-B1: generic UI batchexecute must NOT emit net events or overwrite StreamGenerate signal
+  const beforeBatch = emittedEvents.length;
+  nextFetchImpl = async () => ({ ok: true, status: 200, headers: { get: () => null }, clone() { return this; }, text: async () => 'ok' });
+  await sandbox.fetch('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=foo', { method: 'POST', body: 'f.req=[]' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(emittedEvents.length, beforeBatch, 'batchexecute must not clobber generation network signal');
+
+  // Regression Audit-C4: mid-stream AbortError transitions phase cleanly to 'idle' (never stuck on 'streaming')
+  nextFetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    clone() {
+      return {
+        body: {
+          getReader() {
+            return {
+              async read() {
+                const err = new Error('The user aborted a request.');
+                err.name = 'AbortError';
+                throw err;
+              },
+            };
+          },
+        },
+      };
+    },
+  });
+  await sandbox.fetch('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: 'f.req=abort' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(emittedEvents.at(-1).signal.phase, 'idle');
+  assert.equal(emittedEvents.at(-1).signal.errorMessage, 'stream_aborted');
+
+  // Test C: Rollback switch window.__mcpNetTapMode = 'token_only' suppresses net events while keeping token capture
+  const countBefore = emittedEvents.length;
+  sandbox.__mcpNetTapMode = 'token_only';
+  const xhrTok = new sandbox.XMLHttpRequest();
+  xhrTok.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/LoadCodeAssistantInteractionHistory');
+  xhrTok.send('req');
+  xhrTok.readyState = 4;
+  xhrTok.status = 200;
+  xhrTok.responseText = '["models/gemini-4-hydrogen",null,["16141","133","2000"]]';
+  xhrTok._emit('loadend');
+
+  assert.equal(emittedEvents.length, countBefore, 'token_only rollback must suppress net events');
+  const usage = JSON.parse(dataset.mcpTokenUsage);
+  assert.equal(usage.promptTokens, 18141);
+  assert.equal(usage.cachedInputTokens, 2000);
+}
+
+// 3. Verify Plan B-5 malformed tool call detector catches <<<function_call_start>>> and JSON array calls
+function runPlanB5DetectorTests() {
+  const start = PATCH_SRC.indexOf('const detectMalformedToolCall=(preEl)=>{');
+  const end = PATCH_SRC.indexOf('\n  // Lightweight memory slimming:', start);
+  assert.ok(start !== -1 && end > start, 'Could not locate detectMalformedToolCall');
+  const rawFn = PATCH_SRC.slice(start, end);
+  // Decode JS template escaping inside FM_INIT_REPLACEMENT (e.g., \\r?\\n -> \r?\n)
+  const fnCode = vm.runInNewContext('`' + rawFn + '`');
+
+  const ctx = {
+    isKnownToolName: (n) => /^webcodex\./.test(String(n || '')),
+  };
+  vm.runInNewContext(fnCode + '; globalThis.__detect = detectMalformedToolCall;', ctx);
+  const makePre = (txt) => ({
+    isConnected: true,
+    closest: () => null,
+    querySelector: () => ({ textContent: txt }),
+    textContent: txt,
+  });
+
+  const d1 = ctx.__detect(makePre('<<<function_call_start>>>\n{"name":"webcodex.read_files"}'));
+  assert.ok(d1 && d1.kind === 'broken_jsonl', 'Should detect <<<function_call_start>>> drift');
+
+  const d2 = ctx.__detect(makePre('[{"name":"webcodex.read_files","arguments":{"project":"p","paths":["a.py"]}}]'));
+  assert.ok(d2 && d2.kind === 'wrong_json_wrapper' && d2.toolName === 'webcodex.read_files', 'Should detect fenced JSON array tool call');
+
+  const d3 = ctx.__detect(makePre('print("just normal python code, not a tool call")'));
+  assert.equal(d3, null, 'Normal code block must not false-positive');
+}
+
+await runNetTapVmTests();
+runPlanB5DetectorTests();
+console.log('ALL EXTENSION NETWORK TAP & PLAN B-5 VM TESTS PASSED (5/5)!');

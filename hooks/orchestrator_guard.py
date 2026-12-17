@@ -263,7 +263,7 @@ def _build_anchor_message(state: dict[str, Any], just_toggled: str = "") -> str:
         "AI Studio Build 遵循「一项目一 App」且两端（Build/Gemini）上下文上限均为 200K tokens：当 contextTokens>=200K 或 oomRisk=='high' 需轮换清上下文时，必须先写好最新 HANDOFF.md，再调用 web_intervene(action='new_session')（Build 内自动点应用内 '+' 开同应用空线程，严禁反复回 /apps 建新应用触发 CreateApplet 429；仅启动全新项目时用 action='new_app'）。"
         "若两者独立额度池均耗尽，必须立即停机落盘总账本并向人类汇报，绝不允许自己代写源码。"
         "严禁静默跳过任何工具报错/告警（包括 web_build_instructions 写入失败、Max 档位切换失败、扩展断连、密钥弹窗等）：遇到故障或被迫绕行必须明确报给人类。"
-        "长程等网页端干活时优先在后台挂 0-Token 哨兵（单工位 `python mcp/watch_worker.py --tab-id <id> --max-minutes 25` 或直连双工位 `python mcp/watch_worker.py --mode direct --max-minutes 25`）等待完成/异常唤醒，避免主对话每几分钟自巡浪费上下文与 Token。"
+        "长程等网页端干活时优先在后台挂 0-Token 哨兵（单工位 `python mcp/watch_worker.py --tab-id <id> --max-minutes 60` 或直连双工位 `python mcp/watch_worker.py --mode direct --max-minutes 60`）等待完成/异常唤醒；普通长任务用 60，夜间或已有外层定时检查时可拉长到 90–120。避免主对话每几分钟自巡和过密心跳唤醒浪费上下文与 Token；不要为每次心跳单独 Compact。"
         "如项目内存在 ORCHESTRATOR_MISSION.md，压缩后请优先读取它恢复进度与红线。"
         f"{worker_str}{goal_str}"
     )
@@ -351,14 +351,50 @@ def _handle_pre_invocation(payload: dict[str, Any], spath: Path | None) -> dict[
     }
 
 
-def _handle_pre_tool_use(payload: dict[str, Any], spath: Path | None) -> dict[str, Any]:
-    state = _load_state(spath)
-    if not state.get("enabled") or state.get("bypassOnce"):
-        return {"decision": "allow"}
+def _load_governance_guard() -> Any:
+    try:
+        mcp_dir = str(Path(__file__).resolve().parent.parent / "mcp")
+        if mcp_dir not in sys.path:
+            sys.path.insert(0, mcp_dir)
+        import governance_guard as gguard  # noqa: E402
 
+        return gguard
+    except Exception:
+        return None
+
+
+def _handle_pre_tool_use(payload: dict[str, Any], spath: Path | None) -> dict[str, Any]:
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(tool_call.get("name") or "").strip().lower()
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+
+    # 0ms governance pre-write & git-push guard (applies whenever a mission contract is bound)
+    gguard = _load_governance_guard()
+    if gguard is not None:
+        if tool_name in FILE_WRITE_TOOLS:
+            target = _extract_target_path(args)
+            if target:
+                chk = gguard.check_write_allowed(target)
+                if not chk.get("allowed", True):
+                    return {"decision": "deny", "reason": f"[治理契约 0ms 拦截] {chk.get('hint') or chk.get('error')}"}
+        elif tool_name == "call_mcp_tool":
+            sub_tool = str(args.get("ToolName") or "").strip().lower()
+            sub_args = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else {}
+            if sub_tool in MCP_CODE_WRITE_TOOLS:
+                target = str(sub_args.get("relative_path") or sub_args.get("path") or sub_args.get("file_path") or "").strip()
+                if target:
+                    chk = gguard.check_write_allowed(target)
+                    if not chk.get("allowed", True):
+                        return {"decision": "deny", "reason": f"[治理契约 0ms 拦截] {chk.get('hint') or chk.get('error')}"}
+        elif tool_name == "run_command":
+            cmd_pre = str(args.get("CommandLine") or args.get("command") or "")
+            chk_cmd = gguard.check_shell_command_allowed(cmd_pre)
+            if not chk_cmd.get("allowed", True):
+                return {"decision": "deny", "reason": f"[治理契约 0ms 拦截] {chk_cmd.get('hint') or chk_cmd.get('error')}"}
+
+    state = _load_state(spath)
+    if not state.get("enabled") or state.get("bypassOnce"):
+        return {"decision": "allow"}
 
     if tool_name in FILE_WRITE_TOOLS:
         target = _extract_target_path(args)

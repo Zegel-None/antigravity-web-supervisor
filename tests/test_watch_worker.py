@@ -256,7 +256,76 @@ def main() -> int:
     )
     assert ev19 is None and code19 is None and d19 == "waiting_for_peer" and w19 == "working", (ev19, code19, d19, w19)
 
-    print("ALL WATCH WORKER TESTS PASSED (19/19)!")
+    # 20-23. GovernanceMonitor: DONE gate intercept (fail -> exit 2, pass -> exit 0), critical tamper wake, shadow & single-worker non-blocking
+    import os
+    import tempfile
+    from unittest import mock
+
+    import governance_store as gs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        gov_root = tmp_path / "gov_store"
+        wt = tmp_path / "wt_non_git"
+        (wt / "src").mkdir(parents=True)
+        (wt / "src" / "flag.txt").write_text("bad\n", encoding="utf-8")
+        (wt / "protected.txt").write_text("orig\n", encoding="utf-8")
+        contract = {
+            "schemaVersion": 1,
+            "missionId": "ww-gov-test",
+            "contractRevision": 1,
+            "title": "Watch Worker Gov Test",
+            "workspaceRepoKey": "worktree",
+            "requireCleanForGate": False,
+            "repos": {"worktree": {"path": str(wt), "vcs": "none"}},
+            "protectedAssets": [
+                {"id": "PA-1", "repoKey": "worktree", "paths": ["protected.txt"], "policy": "read_only_strict"},
+            ],
+            "hardRedLines": [],
+            "items": [
+                {
+                    "id": "M-1",
+                    "title": "Set flag good",
+                    "priority": "P0",
+                    "expectedPaths": ["src/flag.txt"],
+                    "acceptanceChecks": [
+                        {
+                            "id": "CHK-FLAG",
+                            "type": "cmd",
+                            "mode": "exec_fresh",
+                            "repoKey": "worktree",
+                            "cmd": [sys.executable, "-c", "from pathlib import Path; assert Path('src/flag.txt').read_text().strip() == 'good'"],
+                        }
+                    ],
+                }
+            ],
+        }
+        with mock.patch.dict(os.environ, {"WEB_SUPERVISOR_GOVERNANCE_ROOT": str(gov_root), "MCP_SUPERASSISTANT_DIR": str(tmp_path)}):
+            gs.init_mission(contract_data=contract)
+            mon = ww.GovernanceMonitor(mission_id="ww-gov-test", probe_every_polls=1, shadow=False, enforce_done_gate=True)
+
+            # 20. Director DONE with failing check -> intercepted (exitCode=2, done_gate_failed)
+            res20 = mon.intercept_mission_done()
+            assert res20 is not None and res20[0] == "done_gate_failed" and res20[1] == 2, res20
+
+            # 21. Single-worker mode (enforce_done_gate=False) does NOT intercept sub-task DONE
+            mon_single = ww.GovernanceMonitor(mission_id="ww-gov-test", probe_every_polls=1, shadow=False, enforce_done_gate=False)
+            assert mon_single.intercept_mission_done() is None
+
+            # 22. Protected file tampered -> maybe_probe returns governance_critical (exitCode=2); shadow suppresses
+            (wt / "protected.txt").write_text("tampered\n", encoding="utf-8")
+            mon_shadow = ww.GovernanceMonitor(mission_id="ww-gov-test", probe_every_polls=1, shadow=True, enforce_done_gate=True)
+            assert mon_shadow.maybe_probe(1) is None
+            res22 = mon.maybe_probe(1)
+            assert res22 is not None and res22[0] == "governance_critical" and res22[1] == 2, res22
+
+            # 23. Restore protected file + fix flag -> DONE gate passes (exitCode=0, direct_mission_done_verified)
+            (wt / "protected.txt").write_text("orig\n", encoding="utf-8")
+            (wt / "src" / "flag.txt").write_text("good\n", encoding="utf-8")
+            res23 = mon.intercept_mission_done()
+            assert res23 is not None and res23[0] == "direct_mission_done_verified" and res23[1] == 0, res23
+
+    print("ALL WATCH WORKER TESTS PASSED (23/23)!")
     return 0
 
 

@@ -81,6 +81,15 @@ if ($RunTests) {
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_watch_worker.py'))
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_direct_mcp.py'))
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_model_selection.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_governance_store.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_governance_probe.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_governance_verifier.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_governance_optimizations.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_quota_policy.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_channel_pool.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_cdp_observer.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_openai_compat_adapter.py'))
+  Invoke-Checked 'node' @((Join-Path $RepoRoot 'tests\test_extension_net_tap.mjs'))
   if (-not [string]::IsNullOrWhiteSpace($ExtensionDir)) {
     Invoke-Checked 'node' @((Join-Path $RepoRoot 'tests\test_supervisor_bridge.mjs'), '--ext-dir', $ExtensionDir)
   } else {

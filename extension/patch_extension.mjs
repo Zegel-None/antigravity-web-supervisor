@@ -357,30 +357,34 @@ const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
     const raw=(codeNode.textContent||"").trim();
     if(raw.length<15||raw.length>32000)return null;
 
-    // Signature A: broken/unclosed MCP JSONL protocol block that failed to render a .function-block
-    if(raw.includes('"function_call_start"')){
+    // Signature A: broken/unclosed MCP JSONL protocol block or angle-bracket drift (<<<function_call_start>>>)
+    if(raw.includes('"function_call_start"')||raw.includes("<<<function_call_start>>>")||raw.includes("<<<call:")){
       return {kind:"broken_jsonl",toolName:"(jsonl)",snippet:raw.slice(0,120)};
     }
 
-    // Signature B: wrong JSON wrapper like {"tool":"webcodex.read_files","args":{...}} or {"name":"...","arguments":{...}}
+    // Signature B: wrong JSON wrapper like {"tool":"webcodex.read_files","args":{...}},
+    // {"name":"...","arguments":{...}}, or fenced JSON array [{"name":"...","arguments":{...}}]
     const candidates=[];
-    if(raw.startsWith("{")&&raw.endsWith("}")){
+    if((raw.startsWith("{")&&raw.endsWith("}"))||(raw.startsWith("[")&&raw.endsWith("]"))){
       candidates.push(raw);
     }else if(raw.includes("{")){
       for(const line of raw.split(/\\r?\\n/)){
         const t=line.trim();
-        if(t.startsWith("{")&&t.endsWith("}"))candidates.push(t);
+        if((t.startsWith("{")&&t.endsWith("}"))||(t.startsWith("[")&&t.endsWith("]")))candidates.push(t);
       }
     }
     for(const cand of candidates.slice(0,8)){
       try{
-        const obj=JSON.parse(cand);
-        if(!obj||typeof obj!=="object"||Array.isArray(obj))continue;
-        if(obj.type==="function_call_start"||obj.type==="function_call_end"||obj.type==="parameter"||obj.type==="description")continue;
-        const toolName=obj.tool||obj.tool_name||obj.function||obj.function_name||obj.name;
-        const hasArgs=("args" in obj)||("arguments" in obj)||("params" in obj)||("parameters" in obj)||("input" in obj)||obj.type==="tool_call"||obj.type==="function_call";
-        if(hasArgs&&isKnownToolName(toolName)){
-          return {kind:"wrong_json_wrapper",toolName:String(toolName).trim(),snippet:cand.slice(0,120)};
+        const parsed=JSON.parse(cand);
+        const objs=Array.isArray(parsed)?parsed.slice(0,6):[parsed];
+        for(const obj of objs){
+          if(!obj||typeof obj!=="object"||Array.isArray(obj))continue;
+          if(obj.type==="function_call_start"||obj.type==="function_call_end"||obj.type==="parameter"||obj.type==="description")continue;
+          const toolName=obj.tool||obj.tool_name||obj.function||obj.function_name||obj.name;
+          const hasArgs=("args" in obj)||("arguments" in obj)||("params" in obj)||("parameters" in obj)||("input" in obj)||obj.type==="tool_call"||obj.type==="function_call";
+          if(hasArgs&&isKnownToolName(toolName)){
+            return {kind:"wrong_json_wrapper",toolName:String(toolName).trim(),snippet:cand.slice(0,120)};
+          }
         }
       }catch{}
     }
@@ -1160,9 +1164,11 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       immersiveTitle:imm.immersiveTitle,
       immersiveLen:imm.immersiveText.length,
       lastReplyLen:quotaExhausted?(quotaMessage.length+14):lastAssistantReply.length,
-      lastReplyTail:quotaExhausted?(quotaMessage+" [daily limit]"):lastAssistantReply.slice(-300)
+      lastReplyTail:quotaExhausted?(quotaMessage+" [daily limit]"):lastAssistantReply.slice(-300),
+      fullReplyAvailable:!!(lastAssistantReply&&lastAssistantReply.length>0),
+      network:(()=>{try{const r=document.documentElement&&document.documentElement.dataset&&document.documentElement.dataset.mcpNetSignal;if(!r)return null;const o=JSON.parse(r);return o&&typeof o==="object"?o:null;}catch{return null;}})()
     };
-    if(!(opts&&opts.summaryOnly)){
+    if(!(opts&&opts.summaryOnly)||!!(opts&&opts.includeFullReply)){
       out.recentTurns=recentTurns;
       out.lastAssistantReply=lastAssistantReply;
       if(imm.hasImmersivePanel){
@@ -1176,6 +1182,11 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
   };
   if(action==="inspect"){
     return await inspectNow(pl);
+  }
+  if(action==="read_full_reply"){
+    const snap=await inspectNow({recentTurns:1,includeFullReply:!0});
+    const txt=String(snap.lastAssistantReply||"");
+    return {ok:!0,source:"extension_dom_full",text:txt,length:txt.length,sentinel:snap.sentinel,network:snap.network||null};
   }
   if(action==="dispatch"){
     const adapter=await getAdapter();
@@ -2213,7 +2224,25 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     return {ok:!0,channelMode:mode,count:items.length,items,warnings};
   }
   return {ok:!1,error:"unknown_supervisor_action:"+action};
-};`;
+};
+try{
+  if(!window.__mcpNetRelayInstalled){
+    window.__mcpNetRelayInstalled=!0;
+    let _lastNetRelayAt=0;
+    window.addEventListener("mcp-net-event",(ev)=>{
+      try{
+        const d=(ev&&ev.detail&&typeof ev.detail==="object")?ev.detail:null;
+        if(!d||!d.signal)return;
+        const ph=String(d.signal.phase||"");
+        const now=Date.now();
+        if(ph==="streaming"&&now-_lastNetRelayAt<450)return;
+        _lastNetRelayAt=now;
+        Promise.resolve(chrome.runtime.sendMessage({type:"supervisor:net_event",signal:d.signal,fullReplyText:d.fullReplyText||""})).catch(()=>{});
+      }catch{}
+    });
+  }
+}catch{}
+`;
 
 const ATP_CONTENT_TARGET = 'else if(o.type==="browser-bridge:insert-capture")kC(o.payload),e({success:!0});';
 const ATP_CONTENT_REPLACEMENT = `else if(o.type==="browser-bridge:insert-capture")kC(o.payload),e({success:!0});else if(o.type==="supervisor:cmd"){return __mcpSupervisorHandleCmd(o.action,o.payload).then(_res=>e(_res),_err=>e({ok:!1,error:_err instanceof Error?_err.message:String(_err)})),!0;}else if(o.type==="atp:inject"){return(async()=>{try{const _pl=o.payload||{};const _ad=Rn.getState().getActiveAdapter();const _p=(_ad&&(_ad.plugin||_ad.instance))||null;if(!_p||typeof _p.insertText!=="function"){e({ok:!1,error:"no_active_adapter"});return}const _txt=String(_pl.text||"");let _ins=!1;const _pf=typeof ve<"u"?ve.flushing:void 0;if(typeof ve<"u")ve.flushing=!0;try{_ins=await _p.insertText(_txt)!==!1}finally{if(typeof ve<"u")ve.flushing=_pf}let _att=0;if(Array.isArray(_pl.images)&&_pl.images.length>0){const _files=[];for(const _im of _pl.images){if(!_im||!_im.dataBase64)continue;try{const _bin=atob(String(_im.dataBase64).replace(/\\s+/g,"")),_b=new Uint8Array(_bin.length);for(let _k=0;_k<_bin.length;_k++)_b[_k]=_bin.charCodeAt(_k);_files.push(new File([_b],_im.fileName||"atp_pick.png",{type:_im.mimeType||"image/png",lastModified:Date.now()}))}catch{}}if(_files.length>0){if(typeof _p.attachMediaFiles==="function"){if(await _p.attachMediaFiles(_files))_att=_files.length}else if(typeof _p.attachFile==="function"){for(const _f of _files){if(await _p.attachFile(_f))_att++}}}}let _sub=!1;if(_pl.autoSubmit&&_ins&&typeof _p.submitForm==="function"){await new Promise(_r=>setTimeout(_r,180));try{_sub=await _p.submitForm({submissionKind:"user",canProceed:()=>!0})!==!1}catch{}}if(_sub){try{if(window.__atpTurnWatchTimer)clearInterval(window.__atpTurnWatchTimer);const _isBusy=()=>{try{if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.getStatus==="function"&&window.__mcpWatchdog.getStatus().busy)return!0}catch{}const _st=document.querySelectorAll('button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i], [data-test-id*="stop"]');for(const _b of _st){if(_b&&_b.isConnected){const _r=_b.getBoundingClientRect();if(_r.width>0&&_r.height>0)return!0}}return!1};let _saw=!1,_idle=0,_t0=Date.now();window.__atpTurnWatchTimer=setInterval(()=>{const _b=_isBusy();if(_b){_saw=!0;_idle=0}else if(_saw||Date.now()-_t0>8000){_idle++;if(_idle>=2){clearInterval(window.__atpTurnWatchTimer);window.__atpTurnWatchTimer=0;try{chrome.runtime.sendMessage({type:"atp:turn_done"})}catch{}}}if(Date.now()-_t0>180000){clearInterval(window.__atpTurnWatchTimer);window.__atpTurnWatchTimer=0}},500)}catch{}}e({ok:!!_ins,site:_p.name||"",inserted:!!_ins,attachedCount:_att,submitted:_sub})}catch(_err){e({ok:!1,error:_err instanceof Error?_err.message:String(_err)})}})(),!0;}`;
@@ -2581,7 +2610,7 @@ if (fs.existsSync(BG_BACKUP)) {
         return;
       }
 
-      if (action === "inspect" || action === "dispatch" || action === "intervene" || action === "custom_instructions" || action === "extract_media") {
+      if (action === "inspect" || action === "dispatch" || action === "intervene" || action === "custom_instructions" || action === "extract_media" || action === "read_full_reply") {
         const tabId = Number(cmd.tabId);
         if (!Number.isFinite(tabId) || tabId <= 0) {
           await postSupAck({ requestId: reqId, ok: false, error: "invalid_tab_id" });
@@ -2665,13 +2694,58 @@ if (fs.existsSync(BG_BACKUP)) {
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const _netSeqByTab = new Map();
+  const _netChainByTab = new Map();
+  function enqueueNetEvent(tabId, signal, fullReplyText) {
+    const prev = _netChainByTab.get(tabId) || Promise.resolve();
+    const nextTask = prev.then(async () => {
+      const key = "mcp.netSeq." + tabId;
+      let cur = _netSeqByTab.get(tabId);
+      if (typeof cur !== "number") {
+        try {
+          const stored = chrome.storage && chrome.storage.session ? await chrome.storage.session.get(key) : null;
+          cur = stored && typeof stored[key] === "number" ? stored[key] : 0;
+        } catch {
+          cur = 0;
+        }
+      }
+      const seq = cur + 1;
+      _netSeqByTab.set(tabId, seq);
+      try {
+        if (chrome.storage && chrome.storage.session) {
+          chrome.storage.session.set({ [key]: seq }).catch(() => {});
+        }
+      } catch {}
+      const sig = { ...signal, eventSeq: seq };
+      await fetch(ATP_BASE + "/supervisor/net_event", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tabId,
+          eventSeq: seq,
+          signal: sig,
+          fullReplyText: typeof fullReplyText === "string" ? fullReplyText : "",
+        }),
+      }).catch(() => {});
+    }).catch(() => {});
+    _netChainByTab.set(tabId, nextTask);
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg && msg.type === "atp:turn_done") {
       fetch(ATP_BASE + "/atp/turn_done", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ts: Date.now() }),
       }).catch(() => {});
+      try { sendResponse({ ok: true }); } catch {}
+      return false;
+    }
+    if (msg && msg.type === "supervisor:net_event") {
+      const tid = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : 0;
+      if (tid > 0 && msg.signal && typeof msg.signal === "object") {
+        enqueueNetEvent(tid, msg.signal, msg.fullReplyText || "");
+      }
       try { sendResponse({ ok: true }); } catch {}
       return false;
     }
@@ -2714,14 +2788,18 @@ if (fs.existsSync(BG_BACKUP)) {
   const tapPath = path.join(extRootDir, 'content', 'token_tap_main.js');
   const manifestPath = path.join(extRootDir, 'manifest.json');
 
-  const TOKEN_TAP_MAIN_JS = `/* MCP SuperAssistant G — MAIN-world read-only AI Studio Build token usage tap */
+  const TOKEN_TAP_MAIN_JS = `/* MCP SuperAssistant G — MAIN-world read-only NetworkStreamTap + Token Usage Tap (AI Studio Build & Gemini Web) */
 (() => {
   if (window.__mcpTokenTapInstalled) return;
   window.__mcpTokenTapInstalled = true;
 
+  // Set window.__mcpNetTapMode = "token_only" to instantly roll back to Patch-9 token-only behavior.
+  const isNetTapEnabled = () => String(window.__mcpNetTapMode || 'full').toLowerCase() !== 'token_only';
+
   const HISTORY_RE = /alkalimakersuite.*LoadCodeAssistantInteractionHistory/i;
-  const STREAM_RE = /alkalimakersuite.*(?:StreamRunAgentTask|GenerateContent)/i;
-  const RPC_RE = /alkalimakersuite.*(?:LoadCodeAssistantInteractionHistory|StreamRunAgentTask|GenerateContent)/i;
+  // Track ONLY generation/creation RPCs for stream lifecycle (exclude generic UI batchexecute & history reads)
+  const STREAM_RE = /(?:alkalimakersuite.*(?:StreamRunAgentTask|CodeAssistantOffline|CreateApplet|GenerateContent)|BardFrontendService\\/StreamGenerate)/i;
+  const RPC_RE = /(?:alkalimakersuite.*(?:LoadCodeAssistantInteractionHistory|StreamRunAgentTask|CodeAssistantOffline|CreateApplet|GenerateContent)|BardFrontendService\\/StreamGenerate)/i;
   // Verified live against MakerSuiteService/LoadCodeAssistantInteractionHistory:
   //   Turn 1: "models/gemini-4-hydrogen",null,["16141","133"]           -> uncached=16141, out=133, cached=0   (total=16141)
   //   Turn 2: "models/gemini-4-hydrogen",null,["13871","23","2597"]     -> uncached=13871, out=23,  cached=2597 (total=16468)
@@ -2734,7 +2812,54 @@ if (fs.existsSync(BG_BACKUP)) {
   let lastHistoryReq = null;
   let lastRefreshAt = 0;
   let latestAuthHeaders = {};
+  let localNetSeq = 0;
   const MODEL_NAME_RE = /"(models\\/gemini-[a-z0-9._-]+)"/gi;
+
+  const extractRpcName = (url) => {
+    const m = String(url || '').match(/\\/([A-Za-z0-9_]+)(?:\\?|$)/);
+    return m ? m[1] : 'ai_rpc';
+  };
+
+  const detectQuotaHint = (status, bodyText) => {
+    const txt = String(bodyText || '');
+    const low = txt.toLowerCase();
+    if (status === 429 || /quota|rate[_\\s-]?limit|resource_exhausted|reached your (?:daily|usage) limit|每日限额|配额已用完/i.test(txt)) {
+      let kind = 'short';
+      if (/daily|per_day|perday|try again tomorrow|每日限额/i.test(low)) kind = 'daily';
+      else if (/per_min|perminute|rpm|tpm/i.test(low)) kind = 'minute';
+      else if (/resets?\\s+in|reached your usage limit/i.test(low)) kind = 'plan';
+      else if (/limit:\\s*0\\b/i.test(low)) kind = 'zero_limit';
+      return { quotaKind: kind, quotaDetail: txt.slice(0, 280) };
+    }
+    return { quotaKind: '', quotaDetail: '' };
+  };
+
+  const publishNetSignal = (sig, fullReplyText = '') => {
+    if (!isNetTapEnabled()) return;
+    try {
+      localNetSeq += 1;
+      const payload = {
+        source: 'main_tap',
+        rpcMethod: sig.rpcMethod || '',
+        phase: sig.phase || 'unknown',
+        httpStatus: typeof sig.httpStatus === 'number' ? sig.httpStatus : null,
+        retryAfterSec: typeof sig.retryAfterSec === 'number' ? sig.retryAfterSec : null,
+        quotaKind: sig.quotaKind || '',
+        quotaDetail: sig.quotaDetail || '',
+        bytesReceived: Math.max(0, Number(sig.bytesReceived || 0)),
+        lastChunkAt: Number(sig.lastChunkAt || 0),
+        streamCompletedAt: Number(sig.streamCompletedAt || 0),
+        fullReplyLen: fullReplyText ? fullReplyText.length : Math.max(0, Number(sig.fullReplyLen || 0)),
+        eventSeq: localNetSeq,
+        requestSizeBytes: Math.max(0, Number(sig.requestSizeBytes || 0)),
+        errorMessage: sig.errorMessage || '',
+      };
+      if (document.documentElement) {
+        document.documentElement.dataset.mcpNetSignal = JSON.stringify(payload);
+      }
+      window.dispatchEvent(new CustomEvent('mcp-net-event', { detail: { signal: payload, fullReplyText: fullReplyText || '' } }));
+    } catch {}
+  };
 
   const isFreshAuthHeader = (k) => /^(?:authorization|x-goog-|x-browser-|x-client-|x-origin|x-referer)/i.test(String(k || ''));
 
@@ -2788,7 +2913,9 @@ if (fs.existsSync(BG_BACKUP)) {
       if (document.documentElement) {
         document.documentElement.removeAttribute('data-mcp-token-usage');
         document.documentElement.removeAttribute('data-mcp-stream-model');
+        document.documentElement.removeAttribute('data-mcp-net-signal');
       }
+      publishNetSignal({ rpcMethod: 'reset', phase: 'idle', httpStatus: null });
     } catch {}
   });
 
@@ -2821,11 +2948,10 @@ if (fs.existsSync(BG_BACKUP)) {
       }
     }
     if (lastProto) {
-      const rpcMatch = String(url || '').match(/\\/([A-Za-z0-9_]+)(?:\\?|$)/);
       return {
         ...lastProto,
         appletId: currentAppletId(),
-        rpc: rpcMatch ? rpcMatch[1] : 'MakerSuiteService',
+        rpc: extractRpcName(url),
         ts: Date.now(),
       };
     }
@@ -2842,7 +2968,6 @@ if (fs.existsSync(BG_BACKUP)) {
       while ((m = JSON_CAND_RE.exec(scan)) !== null) lastCand = Number(m[1]);
       JSON_CACHED_RE.lastIndex = 0;
       while ((m = JSON_CACHED_RE.exec(scan)) !== null) lastCached = Number(m[1]);
-      const rpcMatch = String(url || '').match(/\\/([A-Za-z0-9_]+)(?:\\?|$)/);
       return {
         model: '',
         promptTokens: lastPrompt,
@@ -2850,7 +2975,7 @@ if (fs.existsSync(BG_BACKUP)) {
         cachedInputTokens: lastCached,
         outputTokens: lastCand,
         appletId: currentAppletId(),
-        rpc: rpcMatch ? rpcMatch[1] : 'MakerSuiteService',
+        rpc: extractRpcName(url),
         ts: Date.now(),
       };
     }
@@ -2925,8 +3050,10 @@ if (fs.existsSync(BG_BACKUP)) {
     try {
       if (!this.__mcpInternalRefresh && this.__mcpTapUrl && RPC_RE.test(this.__mcpTapUrl)) {
         const tapUrl = this.__mcpTapUrl;
+        const rpcName = extractRpcName(tapUrl);
         const isHistory = HISTORY_RE.test(tapUrl);
         const isStream = STREAM_RE.test(tapUrl);
+        const reqBytes = typeof body === 'string' ? body.length : 0;
         absorbFreshHeaders(this.__mcpTapHeaders);
         if (isStream && typeof body === 'string') publishStreamModelFromRequest(body);
         if (isHistory && typeof body === 'string' && body.length > 0 && body.length < 4096) {
@@ -2939,10 +3066,24 @@ if (fs.existsSync(BG_BACKUP)) {
             appletId: currentAppletId(),
           };
         }
+        let lastProgressEmit = 0;
+        if (isStream) {
+          publishNetSignal({ rpcMethod: rpcName, phase: 'request_sent', lastChunkAt: Date.now() / 1000, requestSizeBytes: reqBytes });
+          this.addEventListener('progress', () => {
+            try {
+              const nowMs = Date.now();
+              if (nowMs - lastProgressEmit < 500) return;
+              lastProgressEmit = nowMs;
+              const sz = typeof this.responseText === 'string' ? this.responseText.length : 0;
+              publishNetSignal({ rpcMethod: rpcName, phase: 'streaming', httpStatus: this.status || 200, bytesReceived: sz, lastChunkAt: nowMs / 1000, requestSizeBytes: reqBytes });
+            } catch {}
+          });
+        }
         let capturedInResp = false;
         const onDone = () => {
           try {
             if (this.readyState !== 4) return;
+            const status = Number(this.status || 0);
             const txt = typeof this.responseText === 'string' ? this.responseText : '';
             if (txt) {
               const usage = parseUsageFromText(txt, tapUrl);
@@ -2952,8 +3093,24 @@ if (fs.existsSync(BG_BACKUP)) {
                 publishUsage(usage);
               }
             }
-            if (isStream && !capturedInResp) {
-              setTimeout(refreshHistoryReadOnly, 800);
+            if (isStream) {
+              const nowSec = Date.now() / 1000;
+              let retryAfter = null;
+              try {
+                const ra = this.getResponseHeader && this.getResponseHeader('retry-after');
+                if (ra && !Number.isNaN(Number(ra))) retryAfter = Number(ra);
+              } catch {}
+              const qh = detectQuotaHint(status, status >= 400 ? txt : '');
+              if (status === 0) {
+                publishNetSignal({ rpcMethod: rpcName, phase: 'network_failed', bytesReceived: txt.length, lastChunkAt: nowSec, requestSizeBytes: reqBytes, errorMessage: 'XHR status 0 / network error' });
+              } else if (status >= 400 || qh.quotaKind) {
+                publishNetSignal({ rpcMethod: rpcName, phase: 'http_error', httpStatus: status || 429, retryAfterSec: retryAfter, quotaKind: qh.quotaKind, quotaDetail: qh.quotaDetail, bytesReceived: txt.length, lastChunkAt: nowSec, requestSizeBytes: reqBytes, errorMessage: 'XHR HTTP ' + status });
+              } else {
+                publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: txt.length, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes });
+              }
+              if (!capturedInResp) {
+                setTimeout(refreshHistoryReadOnly, 800);
+              }
             }
           } catch {}
         };
@@ -2967,24 +3124,94 @@ if (fs.existsSync(BG_BACKUP)) {
   if (typeof origFetch === 'function') {
     window.fetch = function(input, init) {
       const reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      const isStream = !!(reqUrl && STREAM_RE.test(reqUrl));
+      const rpcName = extractRpcName(reqUrl);
+      const reqBytes = (init && typeof init.body === 'string') ? init.body.length : 0;
+      if (isStream) {
+        publishNetSignal({ rpcMethod: rpcName, phase: 'request_sent', lastChunkAt: Date.now() / 1000, requestSizeBytes: reqBytes });
+      }
       const p = origFetch.apply(this, arguments);
       if (reqUrl && RPC_RE.test(reqUrl)) {
         if (init && init.headers) absorbFreshHeaders(init.headers);
-        if (STREAM_RE.test(reqUrl) && init && typeof init.body === 'string') publishStreamModelFromRequest(init.body);
+        if (isStream && init && typeof init.body === 'string') publishStreamModelFromRequest(init.body);
         p.then((res) => {
           try {
-            if (!res || !res.ok || typeof res.clone !== 'function') return;
-            res.clone().text().then((txt) => {
+            if (!res || typeof res.clone !== 'function') return;
+            const status = Number(res.status || 0);
+            let retryAfter = null;
+            try {
+              const ra = res.headers && res.headers.get && res.headers.get('retry-after');
+              if (ra && !Number.isNaN(Number(ra))) retryAfter = Number(ra);
+            } catch {}
+            const cloned = res.clone();
+            if (isStream && cloned.body && typeof cloned.body.getReader === 'function' && status >= 200 && status < 400) {
+              const reader = cloned.body.getReader();
+              const dec = new TextDecoder();
+              let totalBytes = 0;
+              let lastEmit = 0;
+              let tailChunks = '';
+              const pump = () => reader.read().then(({ done, value }) => {
+                if (done) {
+                  const nowSec = Date.now() / 1000;
+                  const usage = parseUsageFromText(tailChunks, reqUrl);
+                  if (usage) { usage.stale = false; publishUsage(usage); }
+                  else { setTimeout(refreshHistoryReadOnly, 800); }
+                  publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: totalBytes, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes });
+                  return;
+                }
+                if (value) {
+                  totalBytes += value.byteLength || value.length || 0;
+                  tailChunks += dec.decode(value, { stream: true });
+                  if (tailChunks.length > 220000) tailChunks = tailChunks.slice(-200000);
+                  const nowMs = Date.now();
+                  if (nowMs - lastEmit >= 500) {
+                    lastEmit = nowMs;
+                    publishNetSignal({ rpcMethod: rpcName, phase: 'streaming', httpStatus: status, bytesReceived: totalBytes, lastChunkAt: nowMs / 1000, requestSizeBytes: reqBytes });
+                  }
+                }
+                return pump();
+              }).catch((err) => {
+                const nowSec = Date.now() / 1000;
+                const isAbort = !!(err && (err.name === 'AbortError' || /abort/i.test(String(err.message || ''))));
+                publishNetSignal({
+                  rpcMethod: rpcName,
+                  phase: isAbort ? 'idle' : 'network_failed',
+                  httpStatus: status,
+                  bytesReceived: totalBytes,
+                  lastChunkAt: nowSec,
+                  requestSizeBytes: reqBytes,
+                  errorMessage: isAbort ? 'stream_aborted' : (err && err.message ? String(err.message) : 'stream_read_error'),
+                });
+              });
+              pump();
+              return;
+            }
+            cloned.text().then((txt) => {
+              const nowSec = Date.now() / 1000;
+              if (status >= 400) {
+                const qh = detectQuotaHint(status, txt);
+                if (isStream) {
+                  publishNetSignal({ rpcMethod: rpcName, phase: 'http_error', httpStatus: status, retryAfterSec: retryAfter, quotaKind: qh.quotaKind, quotaDetail: qh.quotaDetail, bytesReceived: txt.length, lastChunkAt: nowSec, requestSizeBytes: reqBytes, errorMessage: 'fetch HTTP ' + status });
+                }
+                return;
+              }
               const usage = parseUsageFromText(txt, reqUrl);
               if (usage) {
                 usage.stale = false;
                 publishUsage(usage);
-              } else if (STREAM_RE.test(reqUrl)) {
+              } else if (isStream) {
                 setTimeout(refreshHistoryReadOnly, 800);
+              }
+              if (isStream) {
+                publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: txt.length, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes });
               }
             }).catch(() => {});
           } catch {}
-        }).catch(() => {});
+        }).catch((err) => {
+          if (isStream) {
+            publishNetSignal({ rpcMethod: rpcName, phase: 'network_failed', lastChunkAt: Date.now() / 1000, requestSizeBytes: reqBytes, errorMessage: err && err.message ? String(err.message) : 'fetch_failed' });
+          }
+        });
       }
       return p;
     };
@@ -2994,25 +3221,35 @@ if (fs.existsSync(BG_BACKUP)) {
 
   fs.writeFileSync(tapPath, TOKEN_TAP_MAIN_JS, 'utf8');
   execFileSync(process.execPath, ['--check', tapPath], { stdio: 'inherit' });
-  console.log('Wrote & syntax-checked Patch 9 MAIN-world token tap:', tapPath);
+  console.log('Wrote & syntax-checked Patch 9 MAIN-world NetworkStreamTap + token tap:', tapPath);
 
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
     if (Array.isArray(manifest.content_scripts)) {
-      const hasTap = manifest.content_scripts.some(
+      const existingTap = manifest.content_scripts.find(
         (cs) => Array.isArray(cs.js) && cs.js.includes('content/token_tap_main.js')
       );
-      if (!hasTap) {
+      if (!existingTap) {
         manifest.content_scripts.push({
-          matches: ['*://*.aistudio.google.com/*'],
+          matches: ['*://*.aistudio.google.com/*', '*://gemini.google.com/*'],
           js: ['content/token_tap_main.js'],
           run_at: 'document_start',
           world: 'MAIN',
         });
         fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-        console.log('Patched manifest.json with MAIN-world token_tap_main.js:', manifestPath);
+        console.log('Patched manifest.json with MAIN-world NetworkStreamTap:', manifestPath);
       } else {
-        console.log('manifest.json already contains content/token_tap_main.js');
+        let changed = false;
+        if (Array.isArray(existingTap.matches) && !existingTap.matches.includes('*://gemini.google.com/*')) {
+          existingTap.matches.push('*://gemini.google.com/*');
+          changed = true;
+        }
+        if (changed) {
+          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+          console.log('Updated manifest.json NetworkStreamTap matches with gemini.google.com:', manifestPath);
+        } else {
+          console.log('manifest.json already contains content/token_tap_main.js for AI Studio + Gemini');
+        }
       }
     }
   }

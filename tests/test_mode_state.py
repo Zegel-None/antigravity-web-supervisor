@@ -252,7 +252,28 @@ def main() -> int:
                 sup_res = sup._handle_tool_call("web_supervise_worker", {"tab_id": 202})
                 assert isinstance(sup_res["orchestrationMode"], dict) and sup_res["orchestrationMode"]["mode"] == "direct", sup_res
 
-    print("ALL MODE STATE & GUARD TESTS PASSED (12/12)!")
+        # 13. Governance missionId binding & browser least-privilege guard (no tab_id required for web_governance)
+        gov_state_file = Path(tmp) / "gov-mode.json"
+        st_no_mid = mode_state.update_mode_state(mode="direct", director_tab_id=101, worker_tab_id=202, path=gov_state_file)
+        no_mid_perm = mode_state.check_caller_permission("web_governance", {"action": "get_status"}, caller="browser", state=st_no_mid)
+        assert no_mid_perm["allowed"] is False and no_mid_perm["error"] == "mission_not_bound_for_browser_caller", no_mid_perm
+
+        st_with_mid = mode_state.update_mode_state(mission_id="m-alpha", path=gov_state_file)
+        assert st_with_mid["missionId"] == "m-alpha"
+        for ok_act in ("get_status", "claim_done", "submit_cr", "rebut_alert"):
+            p_ok = mode_state.check_caller_permission("web_governance", {"action": ok_act}, caller="browser", state=st_with_mid)
+            assert p_ok["allowed"] is True, (ok_act, p_ok)
+        for bad_act in ("init_mission", "run_verifier", "run_check", "approve_cr", "render_status"):
+            p_bad = mode_state.check_caller_permission("web_governance", {"action": bad_act}, caller="browser", state=st_with_mid)
+            assert p_bad["allowed"] is False and p_bad["error"] == "governance_action_forbidden_for_browser_caller", (bad_act, p_bad)
+        p_wrong_mid = mode_state.check_caller_permission(
+            "web_governance", {"action": "get_status", "mission_id": "other-mission"}, caller="browser", state=st_with_mid
+        )
+        assert p_wrong_mid["allowed"] is False and p_wrong_mid["error"] == "mission_mismatch_for_browser_caller", p_wrong_mid
+        # Host caller can run host-only governance actions
+        assert mode_state.check_caller_permission("web_governance", {"action": "approve_cr"}, caller="host", state=st_with_mid)["allowed"] is True
+
+    print("ALL MODE STATE & GUARD TESTS PASSED (13/13)!")
     return 0
 
 

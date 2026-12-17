@@ -16,6 +16,7 @@ import contextlib
 import datetime
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -24,7 +25,10 @@ from typing import Any, Iterator
 
 VALID_MODES = ("direct", "host")
 VALID_MODELS = ("neon", "carbon", "hydrogen")
+VALID_POOL_STRATEGIES = ("priority_least_busy", "round_robin", "priority")
+VALID_SLOT_ADAPTERS = ("browser_ext", "openai_compat_api")
 DEFAULT_MODE = "direct"
+SCHEMA_VERSION = 2
 
 # Note: web_wait_until_settled is intentionally excluded from browser callers to prevent
 # two web tabs from deadlocking each other in 140s blocking waits.
@@ -34,6 +38,7 @@ BROWSER_ALLOWED_TOOLS = frozenset(
         "web_dispatch_task",
         "web_supervise_worker",
         "web_intervene",
+        "web_governance",
     }
 )
 
@@ -51,6 +56,15 @@ BROWSER_ALLOWED_INTERVENE_ACTIONS = frozenset(
     }
 )
 
+BROWSER_ALLOWED_GOVERNANCE_ACTIONS = frozenset(
+    {
+        "get_status",
+        "claim_done",
+        "submit_cr",
+        "rebut_alert",
+    }
+)
+
 
 def get_base_dir() -> Path:
     custom = os.environ.get("MCP_SUPERASSISTANT_DIR", "").strip()
@@ -64,6 +78,24 @@ def get_mode_state_path() -> Path:
     if override:
         return Path(override).expanduser()
     return get_base_dir() / "supervisor-mode.json"
+
+
+_SAFE_MISSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+
+
+def sanitize_mission_id(mission_id: str) -> str:
+    raw = str(mission_id or "").strip()
+    if not raw or not _SAFE_MISSION_ID_RE.match(raw) or ".." in raw:
+        raise ValueError(f"invalid missionId: {mission_id!r} (allowed: [A-Za-z0-9._-], no '..')")
+    return raw
+
+
+def get_governance_dir(mission_id: str) -> Path:
+    safe_id = sanitize_mission_id(mission_id)
+    override_root = os.environ.get("WEB_SUPERVISOR_GOVERNANCE_ROOT", "").strip()
+    if override_root:
+        return Path(override_root).expanduser() / safe_id
+    return get_base_dir() / "governance" / safe_id
 
 
 def get_caller_role() -> str:
@@ -85,15 +117,118 @@ def parse_opt_tab_id(val: Any) -> int | None:
         return None
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _default_pool() -> dict[str, Any]:
+    return {
+        "strategy": "priority_least_busy",
+        "roles": {
+            "director": [],
+            "worker": [],
+        },
+        "slots": {},
+        "cooldowns": {},
+    }
+
+
+def _normalize_pool(raw: Any) -> dict[str, Any]:
+    pool = _default_pool()
+    if not isinstance(raw, dict):
+        return pool
+    strat = str(raw.get("strategy") or "priority_least_busy").strip().lower()
+    pool["strategy"] = strat if strat in VALID_POOL_STRATEGIES else "priority_least_busy"
+
+    raw_roles = raw.get("roles") if isinstance(raw.get("roles"), dict) else {}
+    roles: dict[str, list[str]] = {"director": [], "worker": []}
+    for rname, rlist in raw_roles.items():
+        rk = str(rname or "").strip().lower()
+        if not rk or not isinstance(rlist, list):
+            continue
+        cleaned: list[str] = []
+        for item in rlist:
+            sid = str(item or "").strip()
+            if sid and sid not in cleaned:
+                cleaned.append(sid)
+        roles[rk] = cleaned
+    pool["roles"] = roles
+
+    raw_slots = raw.get("slots") if isinstance(raw.get("slots"), dict) else {}
+    slots: dict[str, dict[str, Any]] = {}
+    for sid_raw, cfg in raw_slots.items():
+        sid = str(sid_raw or "").strip()
+        if not sid or not isinstance(cfg, dict):
+            continue
+        adapter = str(cfg.get("adapter") or "browser_ext").strip().lower()
+        if adapter not in VALID_SLOT_ADAPTERS:
+            continue
+        entry: dict[str, Any] = {
+            "adapter": adapter,
+            "accountKey": str(cfg.get("accountKey") or "edge-default").strip() or "edge-default",
+            "channelMode": str(cfg.get("channelMode") or "").strip(),
+            "tabId": parse_opt_tab_id(cfg.get("tabId")),
+            "priority": int(cfg.get("priority")) if isinstance(cfg.get("priority"), (int, float)) and not isinstance(cfg.get("priority"), bool) else 10,
+            "allowBrowserCaller": bool(cfg.get("allowBrowserCaller", adapter == "browser_ext")),
+            "enabled": bool(cfg.get("enabled", True)),
+        }
+        # Optional API slot fields (never contain raw secrets if apiKeyEnv is used)
+        if adapter == "openai_compat_api":
+            entry["baseUrl"] = str(cfg.get("baseUrl") or "").strip()
+            entry["model"] = str(cfg.get("model") or "").strip()
+            entry["apiKeyEnv"] = str(cfg.get("apiKeyEnv") or "").strip()
+            entry["allowBrowserCaller"] = False  # Hard safety invariant: API slots are host-only
+        slots[sid] = entry
+    pool["slots"] = slots
+
+    raw_cds = raw.get("cooldowns") if isinstance(raw.get("cooldowns"), dict) else {}
+    cooldowns: dict[str, dict[str, Any]] = {}
+    for key_raw, cd in raw_cds.items():
+        ck = str(key_raw or "").strip()
+        if not ck or not isinstance(cd, dict):
+            continue
+        until = str(cd.get("until") or "").strip()
+        kind = str(cd.get("kind") or "").strip().lower()
+        if not until or not kind:
+            continue
+        cd_clean: dict[str, Any] = {
+            "until": until,
+            "kind": kind,
+            "reason": str(cd.get("reason") or "").strip()[:240],
+            "level": _safe_nonneg_int(cd.get("level")),
+            "globalScope": bool(cd.get("globalScope", False)),
+        }
+        rej_sz = _safe_nonneg_int(cd.get("rejectedSizeBytes"))
+        if rej_sz > 0:
+            cd_clean["rejectedSizeBytes"] = rej_sz
+        rej_until = str(cd.get("rejectedUntil") or "").strip()
+        if rej_until:
+            cd_clean["rejectedUntil"] = rej_until
+        rej_lvl = _safe_nonneg_int(cd.get("rejectedLevel"))
+        if rej_lvl > 0:
+            cd_clean["rejectedLevel"] = rej_lvl
+        cooldowns[ck] = cd_clean
+    pool["cooldowns"] = cooldowns
+    return pool
+
+
 def _default_state(mode: str = DEFAULT_MODE) -> dict[str, Any]:
     return {
+        "schemaVersion": SCHEMA_VERSION,
         "mode": mode,
         "boundTabs": {
             "directorTabId": None,
             "workerTabId": None,
         },
         "handoffPath": "",
+        "missionId": "",
         "buildQuotaExhaustedAt": "",
+        "pool": _default_pool(),
         "updatedAt": "",
         "updatedBy": "default",
     }
@@ -111,14 +246,26 @@ def normalize_state(raw: Any) -> dict[str, Any]:
         "workerTabId": parse_opt_tab_id(bt.get("workerTabId")),
     }
     state["handoffPath"] = str(raw.get("handoffPath") or "").strip()
+    raw_mid = str(raw.get("missionId") or "").strip()
+    if raw_mid and _SAFE_MISSION_ID_RE.match(raw_mid) and ".." not in raw_mid:
+        state["missionId"] = raw_mid
+    else:
+        state["missionId"] = ""
     state["buildQuotaExhaustedAt"] = str(raw.get("buildQuotaExhaustedAt") or "").strip()
+    state["pool"] = _normalize_pool(raw.get("pool"))
     state["updatedAt"] = str(raw.get("updatedAt") or "").strip()
     state["updatedBy"] = str(raw.get("updatedBy") or "default").strip()
     return state
 
 
 @contextlib.contextmanager
-def _state_file_lock(target: Path, timeout_sec: float = 2.0) -> Iterator[None]:
+def advisory_file_lock(
+    target: Path,
+    timeout_sec: float = 2.0,
+    stale_sec: float = 15.0,
+    *,
+    fail_on_timeout: bool = False,
+) -> Iterator[None]:
     """Cross-process lightweight advisory lockfile for read-modify-write safety on Windows/POSIX."""
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(f".{target.name}.lock")
@@ -135,8 +282,7 @@ def _state_file_lock(target: Path, timeout_sec: float = 2.0) -> Iterator[None]:
             break
         except FileExistsError:
             try:
-                # Reap stale lock older than 5 seconds (e.g. crashed process)
-                if time.time() - lock_path.stat().st_mtime > 5.0:
+                if time.time() - lock_path.stat().st_mtime > stale_sec:
                     lock_path.unlink(missing_ok=True)
                     continue
             except OSError:
@@ -144,6 +290,8 @@ def _state_file_lock(target: Path, timeout_sec: float = 2.0) -> Iterator[None]:
             time.sleep(0.02)
         except OSError:
             break
+    if not acquired and fail_on_timeout:
+        raise TimeoutError(f"lock_acquisition_timeout:{lock_path}")
     try:
         yield
     finally:
@@ -152,6 +300,46 @@ def _state_file_lock(target: Path, timeout_sec: float = 2.0) -> Iterator[None]:
                 lock_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+_state_file_lock = advisory_file_lock
+
+
+def atomic_write_text(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            handle.write(text)
+            tmp_path = Path(handle.name)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def atomic_write_json(target: Path, data: Any, *, sort_keys: bool = False) -> None:
+    text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n"
+    atomic_write_text(target, text)
 
 
 def load_mode_state(path: Path | None = None) -> dict[str, Any]:
@@ -181,36 +369,7 @@ def load_mode_state(path: Path | None = None) -> dict[str, Any]:
 def save_mode_state(state: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     target = path or get_mode_state_path()
     normalized = normalize_state(state)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            newline="\n",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            json.dump(normalized, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            tmp_path = Path(handle.name)
-        for attempt in range(5):
-            try:
-                os.replace(tmp_path, target)
-                tmp_path = None
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.025 * (attempt + 1))
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    atomic_write_json(target, normalized)
     return normalized
 
 
@@ -220,6 +379,7 @@ def update_mode_state(
     director_tab_id: Any = ...,
     worker_tab_id: Any = ...,
     handoff_path: str | None = None,
+    mission_id: str | None = None,
     build_quota_exhausted_at: str | None = None,
     clear_bound_tabs: bool = False,
     updated_by: str = "host",
@@ -244,11 +404,184 @@ def update_mode_state(
             state["boundTabs"]["workerTabId"] = parse_opt_tab_id(worker_tab_id)
         if handoff_path is not None:
             state["handoffPath"] = str(handoff_path).strip()
+        if mission_id is not None:
+            raw_mid = str(mission_id).strip()
+            state["missionId"] = sanitize_mission_id(raw_mid) if raw_mid else ""
         if build_quota_exhausted_at is not None:
             state["buildQuotaExhaustedAt"] = str(build_quota_exhausted_at).strip()
         state["updatedAt"] = _utc_now_iso()
         state["updatedBy"] = updated_by
         return save_mode_state(state, target)
+
+
+def get_effective_pool(state: dict[str, Any]) -> dict[str, Any]:
+    """Return pool config, synthesizing default director/worker slots from boundTabs when empty."""
+    norm = normalize_state(state)
+    pool = _normalize_pool(norm.get("pool"))
+    if pool["slots"]:
+        pool["synthesizedFromBoundTabs"] = False
+        return pool
+
+    bt = norm.get("boundTabs") or {}
+    d_tid = parse_opt_tab_id(bt.get("directorTabId"))
+    w_tid = parse_opt_tab_id(bt.get("workerTabId"))
+    synth_slots: dict[str, dict[str, Any]] = {}
+    roles: dict[str, list[str]] = {"director": [], "worker": []}
+
+    if d_tid is not None:
+        sid = f"slot-director-tab-{d_tid}"
+        synth_slots[sid] = {
+            "adapter": "browser_ext",
+            "accountKey": "edge-default",
+            "channelMode": "gemini",
+            "tabId": d_tid,
+            "priority": 10,
+            "allowBrowserCaller": True,
+            "enabled": True,
+        }
+        roles["director"].append(sid)
+
+    if w_tid is not None:
+        sid = f"slot-worker-tab-{w_tid}"
+        synth_slots[sid] = {
+            "adapter": "browser_ext",
+            "accountKey": "edge-default",
+            "channelMode": "aistudio_build",
+            "tabId": w_tid,
+            "priority": 10,
+            "allowBrowserCaller": True,
+            "enabled": True,
+        }
+        roles["worker"].append(sid)
+
+    pool["slots"] = synth_slots
+    pool["roles"] = roles
+    pool["synthesizedFromBoundTabs"] = True
+    return pool
+
+
+def register_pool_slot(
+    slot_id: str,
+    slot_cfg: dict[str, Any],
+    *,
+    roles: list[str] | None = None,
+    updated_by: str = "host",
+    path: Path | None = None,
+) -> dict[str, Any]:
+    sid = str(slot_id or "").strip()
+    if not sid or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$", sid):
+        raise ValueError(f"invalid slot_id: {slot_id!r}")
+    adapter = str(slot_cfg.get("adapter") or "browser_ext").strip().lower()
+    if adapter not in VALID_SLOT_ADAPTERS:
+        raise ValueError(f"invalid adapter: {adapter!r} (allowed: {VALID_SLOT_ADAPTERS})")
+    if adapter == "openai_compat_api":
+        burl = str(slot_cfg.get("baseUrl") or "").strip()
+        if not burl.startswith(("http://", "https://")):
+            raise ValueError(f"openai_compat_api slot requires http(s):// baseUrl, got: {burl!r}")
+
+    target = path or get_mode_state_path()
+    with _state_file_lock(target):
+        state = load_mode_state(target)
+        state.pop("corrupted", None)
+        state.pop("loadError", None)
+        pool = _normalize_pool(state.get("pool"))
+        pool["slots"][sid] = dict(slot_cfg, adapter=adapter)
+        if roles is not None:
+            norm_roles = [str(r or "").strip().lower() for r in roles if str(r or "").strip()]
+            norm_role_set = set(norm_roles)
+            for rname, rlist in list(pool["roles"].items()):
+                if sid in rlist and rname not in norm_role_set:
+                    rlist.remove(sid)
+            for rk in norm_roles:
+                pool["roles"].setdefault(rk, [])
+                if sid not in pool["roles"][rk]:
+                    pool["roles"][rk].append(sid)
+        state["pool"] = _normalize_pool(pool)
+        state["updatedAt"] = _utc_now_iso()
+        state["updatedBy"] = updated_by
+        return save_mode_state(state, target)
+
+
+def remove_pool_slot(
+    slot_id: str,
+    *,
+    updated_by: str = "host",
+    path: Path | None = None,
+) -> dict[str, Any]:
+    sid = str(slot_id or "").strip()
+    target = path or get_mode_state_path()
+    with _state_file_lock(target):
+        state = load_mode_state(target)
+        state.pop("corrupted", None)
+        state.pop("loadError", None)
+        pool = _normalize_pool(state.get("pool"))
+        pool["slots"].pop(sid, None)
+        pool["cooldowns"].pop(sid, None)
+        for rlist in pool["roles"].values():
+            while sid in rlist:
+                rlist.remove(sid)
+        state["pool"] = pool
+        state["updatedAt"] = _utc_now_iso()
+        state["updatedBy"] = updated_by
+        return save_mode_state(state, target)
+
+
+def set_slot_cooldown(
+    target_key: str,
+    cooldown: dict[str, Any],
+    *,
+    updated_by: str = "pool",
+    path: Path | None = None,
+) -> dict[str, Any]:
+    ck = str(target_key or "").strip()
+    if not ck:
+        raise ValueError("missing cooldown target_key")
+    target = path or get_mode_state_path()
+    with _state_file_lock(target):
+        state = load_mode_state(target)
+        # Fail-closed invariant: never let background cooldown updates overwrite a corrupted state file
+        if state.get("corrupted"):
+            return state
+        pool = _normalize_pool(state.get("pool"))
+        pool["cooldowns"][ck] = dict(cooldown)
+        state["pool"] = _normalize_pool(pool)
+        state["updatedAt"] = _utc_now_iso()
+        state["updatedBy"] = updated_by
+        return save_mode_state(state, target)
+
+
+def clear_slot_cooldown(
+    target_key: str | None = None,
+    *,
+    updated_by: str = "host",
+    path: Path | None = None,
+) -> dict[str, Any]:
+    target = path or get_mode_state_path()
+    with _state_file_lock(target):
+        state = load_mode_state(target)
+        if state.get("corrupted"):
+            return state
+        pool = _normalize_pool(state.get("pool"))
+        if target_key:
+            pool["cooldowns"].pop(str(target_key).strip(), None)
+        else:
+            pool["cooldowns"] = {}
+        state["pool"] = pool
+        state["updatedAt"] = _utc_now_iso()
+        state["updatedBy"] = updated_by
+        return save_mode_state(state, target)
+
+
+def resolve_slot_id_for_tab(state: dict[str, Any], tab_id: int | None) -> str:
+    """Resolve the canonical pool slotId owning `tab_id`, falling back to `tab:<id>`."""
+    tid = parse_opt_tab_id(tab_id)
+    if tid is None:
+        return ""
+    eff = get_effective_pool(state)
+    for sid, cfg in (eff.get("slots") or {}).items():
+        if isinstance(cfg, dict) and parse_opt_tab_id(cfg.get("tabId")) == tid:
+            return sid
+    return f"tab:{tid}"
 
 
 def get_bound_tab_ids(state: dict[str, Any]) -> set[int]:
@@ -258,6 +591,19 @@ def get_bound_tab_ids(state: dict[str, Any]) -> set[int]:
         tid = parse_opt_tab_id(bt.get(key))
         if tid is not None:
             ids.add(tid)
+    pool = state.get("pool") if isinstance(state.get("pool"), dict) else {}
+    slots = pool.get("slots") if isinstance(pool.get("slots"), dict) else {}
+    for cfg in slots.values():
+        if not isinstance(cfg, dict):
+            continue
+        if (
+            cfg.get("adapter") == "browser_ext"
+            and cfg.get("enabled", True)
+            and cfg.get("allowBrowserCaller", False)
+        ):
+            tid = parse_opt_tab_id(cfg.get("tabId"))
+            if tid is not None:
+                ids.add(tid)
     return ids
 
 
@@ -302,13 +648,10 @@ def has_passed_next_daily_reset(
 
     if eff_hour is None:
         try:
-            from zoneinfo import ZoneInfo
+            from transport.quota_policy import next_pacific_midnight_utc
 
-            pt_tz = ZoneInfo("America/Los_Angeles")
-            ex_pt = parsed.astimezone(pt_tz)
-            cur_pt = cur.astimezone(pt_tz)
-            next_midnight_pt = (ex_pt + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-            return cur_pt >= next_midnight_pt
+            next_reset_utc = next_pacific_midnight_utc(parsed.astimezone(datetime.timezone.utc))
+            return cur.astimezone(datetime.timezone.utc) >= next_reset_utc
         except Exception:
             eff_hour = 16
 
@@ -377,6 +720,49 @@ def check_caller_permission(
         if action == "get_mode":
             return {"allowed": True, "caller": "browser", "mode": mode}
 
+    if tool_name == "web_governance":
+        action = str(args.get("action") or "").strip().lower()
+        if action not in BROWSER_ALLOWED_GOVERNANCE_ACTIONS:
+            return {
+                "allowed": False,
+                "error": "governance_action_forbidden_for_browser_caller",
+                "action": action,
+                "caller": "browser",
+                "mode": mode,
+                "allowedActions": sorted(BROWSER_ALLOWED_GOVERNANCE_ACTIONS),
+                "hint": f"直连模式下网页端无权执行治理动作 '{action}'（初始化锁、独立验收与 CR 审批仅归本地宿主）。",
+            }
+        bound_ids = get_bound_tab_ids(eff_state)
+        if not bound_ids:
+            return {
+                "allowed": False,
+                "error": "bound_tabs_not_configured",
+                "caller": "browser",
+                "mode": mode,
+                "hint": "尚未绑定直连工作标签页白名单，网页端暂时无法调用治理接口。",
+            }
+        bound_mission = str(eff_state.get("missionId") or "").strip()
+        if not bound_mission:
+            return {
+                "allowed": False,
+                "error": "mission_not_bound_for_browser_caller",
+                "caller": "browser",
+                "mode": mode,
+                "hint": "尚未绑定当前任务契约 missionId；请由本地宿主先执行 init_mission 并通过 set_mode 绑定 mission_id。",
+            }
+        req_mid = str(args.get("mission_id") or "").strip()
+        if req_mid and req_mid != bound_mission:
+            return {
+                "allowed": False,
+                "error": "mission_mismatch_for_browser_caller",
+                "requestedMissionId": req_mid,
+                "boundMissionId": bound_mission,
+                "caller": "browser",
+                "mode": mode,
+                "hint": f"网页端仅可操作当前已绑定的任务契约 '{bound_mission}'。",
+            }
+        return {"allowed": True, "caller": "browser", "mode": mode}
+
     if tool_name == "web_dispatch_task":
         image_paths = args.get("image_paths") if isinstance(args.get("image_paths"), list) else []
         file_paths = args.get("file_paths") if isinstance(args.get("file_paths"), list) else []
@@ -428,6 +814,7 @@ def main(argv: list[str] | None = None) -> int:
     p_set.add_argument("--worker-tab", type=int, default=None, help="Bind AI Studio Build worker tabId.")
     p_set.add_argument("--clear-tabs", action="store_true", help="Clear bound tab whitelist.")
     p_set.add_argument("--handoff", type=str, default=None, help="Project HANDOFF.md path.")
+    p_set.add_argument("--mission-id", type=str, default=None, help="Bind active governance missionId (or '' to clear).")
     p_set.add_argument("--build-exhausted-at", type=str, default=None, help="ISO timestamp when Build quota exhausted (or '' to clear).")
 
     args = parser.parse_args(argv)
@@ -443,6 +830,7 @@ def main(argv: list[str] | None = None) -> int:
             director_tab_id=args.director_tab if args.director_tab is not None else ...,
             worker_tab_id=args.worker_tab if args.worker_tab is not None else ...,
             handoff_path=args.handoff,
+            mission_id=args.mission_id,
             build_quota_exhausted_at=args.build_exhausted_at,
             clear_bound_tabs=args.clear_tabs,
             updated_by="cli",

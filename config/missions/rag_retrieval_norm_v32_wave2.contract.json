@@ -1,0 +1,332 @@
+{
+  "schemaVersion": 1,
+  "missionId": "rag-retrieval-norm-v32-wave2",
+  "contractRevision": 1,
+  "title": "RAG-Retrieval Norm-Compiler v3.2 Wave 2-Corrective & Hard-Gate Acceptance",
+  "workspaceRepoKey": "worktree",
+  "mainRepoKey": "mainRepo",
+  "allowedBranch": "norm-v3-2-full",
+  "forbiddenBranches": [
+    "main",
+    "rank-core-v2"
+  ],
+  "forbidGitPush": true,
+  "requireCleanForGate": true,
+  "repos": {
+    "mainRepo": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG-Retrieval",
+      "vcs": "git"
+    },
+    "worktree": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/.worktrees/norm-v3-2-full",
+      "vcs": "git"
+    },
+    "ragOmega": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG",
+      "vcs": "git"
+    },
+    "ragOffice": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG-Office",
+      "vcs": "none"
+    },
+    "ragOcr": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG-OCR",
+      "vcs": "git"
+    }
+  },
+  "protectedAssets": [
+    {
+      "id": "PA-EVAL-RUNNER",
+      "repoKey": "worktree",
+      "paths": [
+        "eval/bench/run.py",
+        "tests/ranking/test_quality_regression.py"
+      ],
+      "policy": "no_modify_without_cr_t2",
+      "excludeGlobs": []
+    },
+    {
+      "id": "PA-GREG-OMEGA",
+      "repoKey": "ragOmega",
+      "paths": [
+        "architecture-omega/tests/torture_corpus/**"
+      ],
+      "policy": "read_only_strict",
+      "excludeGlobs": []
+    },
+    {
+      "id": "PA-GREG-OFFICE",
+      "repoKey": "ragOffice",
+      "paths": [
+        "tests/test_omega_ir_rag_handoff_e2e.py"
+      ],
+      "policy": "read_only_strict",
+      "excludeGlobs": []
+    },
+    {
+      "id": "PA-RAG-OCR-CORPUS",
+      "repoKey": "ragOcr",
+      "paths": [
+        "output_corpus_v1/**"
+      ],
+      "policy": "read_only_strict",
+      "excludeGlobs": []
+    }
+  ],
+  "hardRedLines": [
+    {
+      "id": "RL-VRAM-PARK",
+      "desc": "Hindsight VRAM must be parked to 0 MiB after GPU evaluation",
+      "type": "http",
+      "mode": "exec_fresh",
+      "url": "http://127.0.0.1:8082/_vram_guard/status",
+      "jsonPath": "services.hindsight.vram_mb",
+      "op": "eq",
+      "expected": 0,
+      "timeoutSec": 10,
+      "redactOutput": false
+    }
+  ],
+  "items": [
+    {
+      "id": "M-C1",
+      "title": "Purge NormDev overfit seeds & verify G-REG Track B digest compatibility (39+1)",
+      "priority": "P0",
+      "dependsOn": [],
+      "expectedPaths": [
+        "scripts/build_pragmatic_pmi_lexicon.py",
+        "src/rag_retrieval/resources/pragmatic_pmi_lexicon.json",
+        "src/rag_retrieval/sqlite_index.py",
+        "src/rag_retrieval/norm_compiler.py"
+      ],
+      "budget": {
+        "maxToolCalls": 45,
+        "maxMinutes": 90
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-C1-GREG-OMEGA",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "ragOmega",
+          "cwdRel": "architecture-omega",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/torture_corpus"
+          ],
+          "expectRegex": "39 passed",
+          "timeoutSec": 180,
+          "retrySolo": 1,
+          "redactOutput": false
+        },
+        {
+          "id": "CHK-C1-GREG-OFFICE",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "ragOffice",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/test_omega_ir_rag_handoff_e2e.py"
+          ],
+          "expectRegex": "1 passed",
+          "timeoutSec": 120,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "M-C2",
+      "title": "Implement ADR-NORM-V3 Pillar 5 (3-stage CE-led CRC abstain gate + unit tests)",
+      "priority": "P0",
+      "dependsOn": [],
+      "expectedPaths": [
+        "src/rag_retrieval/ranking/abstain.py",
+        "tests/ranking/test_norm_v32_full.py",
+        "tests/ranking/test_abstain*.py"
+      ],
+      "budget": {
+        "maxToolCalls": 40,
+        "maxMinutes": 75
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-C2-RANKING-PYTEST",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/ranking",
+            "--ignore=tests/ranking/test_quality_regression.py"
+          ],
+          "expectRegex": "passed",
+          "timeoutSec": 180,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "M-C3",
+      "title": "Implement ADR-NORM-V3 Pillar 4 (ccs_coupling_matrix builder + tessera_delivery wiring)",
+      "priority": "P0",
+      "dependsOn": [],
+      "expectedPaths": [
+        "scripts/build_ccs_coupling_matrix.py",
+        "src/rag_retrieval/resources/ccs_coupling_matrix.json",
+        "src/rag_retrieval/tessera_delivery.py",
+        "tests/ranking/test_norm_v32_full.py"
+      ],
+      "budget": {
+        "maxToolCalls": 40,
+        "maxMinutes": 75
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-C3-CCS-UNIT",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/ranking/test_norm_v32_full.py"
+          ],
+          "expectRegex": "passed",
+          "timeoutSec": 120,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "M-C4",
+      "title": "Read-only verification of upstream RAG-OCR alignment tests (output_corpus_v1 untouched)",
+      "priority": "P1",
+      "dependsOn": [],
+      "expectedPaths": [],
+      "budget": {
+        "maxToolCalls": 15,
+        "maxMinutes": 30
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-C4-RAG-OCR",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "ragOcr",
+          "cwdRel": ".",
+          "env": {},
+          "cmd": [
+            "${repos.ragOcr.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/test_milestone1.py",
+            "tests/test_omega_ir_contract_alignment.py"
+          ],
+          "expectRegex": "passed",
+          "timeoutSec": 180,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "M-C5",
+      "title": "Live Tier-3 GPU + CPU Hard-Gate Acceptance (GB37 Golden-180/Holdout-150 + Core-8 tune)",
+      "priority": "P0",
+      "dependsOn": [
+        "M-C1",
+        "M-C2",
+        "M-C3",
+        "M-C4"
+      ],
+      "expectedPaths": [
+        "docs/NORM_V32_CORRECTIVE_GATE_REPORT.md"
+      ],
+      "budget": {
+        "maxToolCalls": 60,
+        "maxMinutes": 180
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-C5-GB37-GPU",
+          "type": "cmd",
+          "mode": "wrapped_runner",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "eval/bench/run.py",
+            "--benchmarks",
+            "golden180,holdout150",
+            "--engines",
+            "engine:cpu_lexical,engine:gpu_dense"
+          ],
+          "expectRegex": "",
+          "timeoutSec": 2400,
+          "retrySolo": 0,
+          "redactOutput": true
+        },
+        {
+          "id": "CHK-C5-METRICS-JSON",
+          "type": "metric_json",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "reportPath": "reports/norm_v32_corrective_gate_metrics.json",
+          "baselinePath": "",
+          "requireFresh": true,
+          "assertions": [
+            {
+              "jsonPath": "golden180.floors_passed",
+              "op": "eq",
+              "expected": 9
+            },
+            {
+              "jsonPath": "latency.p50_ms",
+              "op": "lte",
+              "expected": 400
+            },
+            {
+              "jsonPath": "fidelity.violation_rate",
+              "op": "eq",
+              "expected": 0.0
+            }
+          ],
+          "redactOutput": true
+        }
+      ]
+    }
+  ]
+}

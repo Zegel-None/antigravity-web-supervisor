@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import collections
 import concurrent.futures
 import hashlib
 import io
@@ -19,6 +20,7 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -76,6 +78,12 @@ _atp_turn_done_seq: int = 0
 _atp_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 _sup_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 _sup_heartbeats: dict[int, dict[str, Any]] = {}
+_sup_net_signals: dict[int, dict[str, Any]] = {}
+_sup_net_events: dict[int, collections.deque[dict[str, Any]]] = {}
+_sup_net_seq: dict[int, int] = {}
+_sup_full_replies: dict[int, dict[str, Any]] = {}
+_SUP_NET_EVENTS_MAX = 100
+_SUP_FULL_REPLY_MAX_CHARS = 512 * 1024
 
 
 def _atp_is_extension_connected() -> bool:
@@ -233,16 +241,22 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         for k, v in _sup_heartbeats.items()
                         if now_ts - float(v.get("updatedAt", 0.0)) < 180.0
                     }
+                    net_sigs = {
+                        str(k): v
+                        for k, v in _sup_net_signals.items()
+                        if now_ts - float(v.get("updatedAt", 0.0)) < 600.0
+                    }
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "bridgeVersion": "supervisor-v1",
+                        "bridgeVersion": "supervisor-v2",
                         "extensionConnected": _atp_is_extension_connected(),
                         "clientCount": client_count,
                         "tabCount": len(tabs),
                         "tabs": tabs,
                         "heartbeats": hbs,
+                        "netSignals": net_sigs,
                         "activePendingCount": pending_count,
                     },
                 )
@@ -259,6 +273,11 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         for k, v in _sup_heartbeats.items()
                         if now_ts - float(v.get("updatedAt", 0.0)) < 180.0
                     }
+                    net_sigs = {
+                        str(k): v
+                        for k, v in _sup_net_signals.items()
+                        if now_ts - float(v.get("updatedAt", 0.0)) < 600.0
+                    }
                 self._send_json(
                     200,
                     {
@@ -266,8 +285,58 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         "extensionConnected": _atp_is_extension_connected(),
                         "tabs": tabs,
                         "heartbeats": hbs,
+                        "netSignals": net_sigs,
                     },
                 )
+                return
+
+            if path_only == "/supervisor/net_events":
+                if not self._check_supervisor_auth(require_token=False):
+                    return
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                raw_tid = (qs.get("tabId") or [""])[0].strip()
+                raw_since = (qs.get("sinceSeq") or ["0"])[0].strip()
+                try:
+                    since_seq = max(0, int(raw_since))
+                except ValueError:
+                    since_seq = 0
+                with _atp_lock:
+                    if raw_tid.isdigit():
+                        tid = int(raw_tid)
+                        ring = _sup_net_events.get(tid)
+                        events = [ev for ev in (ring or []) if int(ev.get("eventSeq") or 0) > since_seq]
+                        latest_sig = dict(_sup_net_signals.get(tid) or {})
+                        cur_seq = int(_sup_net_seq.get(tid, 0))
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "tabId": tid,
+                                "currentSeq": cur_seq,
+                                "latestSignal": latest_sig or None,
+                                "events": events,
+                            },
+                        )
+                        return
+                    all_sigs = {str(k): dict(v) for k, v in _sup_net_signals.items()}
+                self._send_json(200, {"ok": True, "signals": all_sigs})
+                return
+
+            if path_only == "/supervisor/full_reply":
+                if not self._check_supervisor_auth(require_token=False):
+                    return
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                raw_tid = (qs.get("tabId") or [""])[0].strip()
+                if not raw_tid.isdigit():
+                    self._send_json(400, {"ok": False, "error": "missing_or_invalid_tab_id"})
+                    return
+                tid = int(raw_tid)
+                with _atp_lock:
+                    rec = dict(_sup_full_replies.get(tid) or {})
+                if not rec:
+                    self._send_json(200, {"ok": False, "tabId": tid, "error": "no_cached_reply"})
+                    return
+                self._send_json(200, {"ok": True, "tabId": tid, **rec})
                 return
 
             self._send_json(404, {"ok": False, "error": "not_found"})
@@ -403,10 +472,70 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         snap = dict(body)
                         snap["updatedAt"] = now_ts
                         _sup_heartbeats[tab_id] = snap
+                        net = body.get("network")
+                        if isinstance(net, dict) and net:
+                            net_copy = dict(net)
+                            net_copy["updatedAt"] = now_ts
+                            _sup_net_signals[tab_id] = net_copy
                     stale = [k for k, v in _sup_heartbeats.items() if now_ts - float(v.get("updatedAt", 0.0)) > 300.0]
                     for k in stale:
                         _sup_heartbeats.pop(k, None)
                 self._send_json(200, {"ok": True})
+                return
+
+            if path_only == "/supervisor/net_event":
+                if not self._check_supervisor_auth(require_token=False):
+                    return
+                tab_id = body.get("tabId")
+                if not isinstance(tab_id, int) or isinstance(tab_id, bool) or tab_id <= 0:
+                    self._send_json(400, {"ok": False, "error": "invalid_tab_id"})
+                    return
+                now_ts = time.time()
+                sig = body.get("signal") if isinstance(body.get("signal"), dict) else {}
+                full_reply = body.get("fullReplyText")
+                with _atp_lock:
+                    _atp_ext_last_seen = now_ts
+                    prev_seq = int(_sup_net_seq.get(tab_id, 0))
+                    raw_seq = sig.get("eventSeq") if sig.get("eventSeq") is not None else body.get("eventSeq")
+                    inc_seq = 0
+                    if raw_seq is not None and not isinstance(raw_seq, bool):
+                        try:
+                            inc_seq = max(0, int(raw_seq))
+                        except (TypeError, ValueError):
+                            inc_seq = 0
+                    next_seq = max(prev_seq + 1, inc_seq)
+                    _sup_net_seq[tab_id] = next_seq
+
+                    norm_sig = dict(sig)
+                    norm_sig["eventSeq"] = next_seq
+                    norm_sig["updatedAt"] = now_ts
+                    _sup_net_signals[tab_id] = norm_sig
+
+                    ring = _sup_net_events.get(tab_id)
+                    if ring is None:
+                        ring = collections.deque(maxlen=_SUP_NET_EVENTS_MAX)
+                        _sup_net_events[tab_id] = ring
+                    ring.append(norm_sig)
+
+                    if isinstance(full_reply, str) and full_reply.strip():
+                        trimmed = full_reply[-_SUP_FULL_REPLY_MAX_CHARS:]
+                        _sup_full_replies[tab_id] = {
+                            "text": trimmed,
+                            "length": len(trimmed),
+                            "truncated": len(full_reply) > _SUP_FULL_REPLY_MAX_CHARS,
+                            "source": str(body.get("replySource") or sig.get("source") or "main_tap"),
+                            "rpcMethod": str(sig.get("rpcMethod") or ""),
+                            "eventSeq": next_seq,
+                            "updatedAt": now_ts,
+                        }
+                    # Prune dead-tab caches older than 1 hour to keep bridge memory strictly bounded
+                    stale_tabs = [k for k, v in _sup_net_signals.items() if now_ts - float(v.get("updatedAt", 0.0)) > 3600.0]
+                    for k in stale_tabs:
+                        _sup_net_signals.pop(k, None)
+                        _sup_net_events.pop(k, None)
+                        _sup_net_seq.pop(k, None)
+                        _sup_full_replies.pop(k, None)
+                self._send_json(200, {"ok": True, "tabId": tab_id, "eventSeq": next_seq})
                 return
 
             if path_only == "/supervisor/ack":
@@ -430,6 +559,14 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 if not action:
                     self._send_json(400, {"ok": False, "error": "missing_action"})
                     return
+                # Clear stale error signals & previous turn reply cache on reload / session reset / new dispatch
+                rpc_tid = body.get("tabId")
+                if action in ("reload_worker", "new_session", "new_app", "dispatch") and isinstance(rpc_tid, int) and not isinstance(rpc_tid, bool) and rpc_tid > 0:
+                    with _atp_lock:
+                        cur_sig = _sup_net_signals.get(rpc_tid)
+                        if cur_sig and cur_sig.get("phase") in ("http_error", "network_failed"):
+                            _sup_net_signals.pop(rpc_tid, None)
+                        _sup_full_replies.pop(rpc_tid, None)
                 with _atp_lock:
                     clients = list(_atp_sse_clients)
                 if not clients:
