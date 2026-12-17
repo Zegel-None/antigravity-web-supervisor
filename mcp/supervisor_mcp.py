@@ -71,8 +71,8 @@ DIRECTOR_FIRST_TURN_PREFLIGHT = (
 
 DEFAULT_UNIVERSAL_BUILD_RULES = """[BUILD WORKER RULES — LOCAL WEBCODEX]
 1. Local-Only Tools: Read/edit/test ONLY via WebCodex MCP tools. NEVER call AI Studio's built-in remote workspace tools (write_to_file/run_command/compile_applet).
-2. Autonomous & Lean: Execute end-to-end; batch reads/tests into single calls and use search_project_texts + line ranges on large files (>40KB); verify with real test output.
-3. Sentinel: End final verified summary with plain [[SUPERVISOR_DONE]] (or [[SUPERVISOR_BLOCKED: reason]])."""
+2. Lean & Surgical: Batch parallel read/search calls in ONE turn. On >40KB files, call read_code_outline (or `ripwire . --for=...`) before read_files(start_line, end_line). Edit with patch_file (not 10KB run_script). Use `rtk pytest`/`rtk git status` only for noisy logs (never `rtk git show`).
+3. Autonomous, YAGNI & Verified: Minimal clean code, crisp prose, real test outputs. End final summary with plain [[SUPERVISOR_DONE]] (or [[SUPERVISOR_BLOCKED: reason]])."""
 
 CLOUD_PUBLISH_APP_RULES = """[BUILD WORKER RULES — CLOUD PUBLISH APP]
 1. Native App Workspace: Build and verify the web app directly in AI Studio Build's native workspace for one-click Publish.
@@ -2039,6 +2039,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         else:
             _BROWSER_SUPERVISE_BUSY_STREAK.pop(tab_id, None)
 
+        out_telem = telem
+        if caller == "browser" and isinstance(telem, dict) and int(telem.get("consecutiveTailErrors") or 0) == 0 and diag != "error_loop":
+            # Trim verbose recentCalls array on healthy browser checks (keep full details when errors exist)
+            out_telem = {k: v for k, v in telem.items() if k != "recentCalls"}
         out_sup: dict[str, Any] = {
             "ok": bool(inspect_res.get("ok")),
             "tabId": tab_id,
@@ -2056,7 +2060,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 )
             ),
             "worker": inspect_res,
-            "telemetry": telem,
+            "telemetry": out_telem,
         }
         if not inspect_res.get("ok") and caller != "browser":
             # Surface live tabs & rebind hint when a stale/closed tabId was inspected
@@ -3007,7 +3011,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(result, ensure_ascii=False, indent=2),
+                                "text": json.dumps(result, ensure_ascii=False, separators=(",", ":")),
                             }
                         ],
                         "isError": is_err,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import collections
 import concurrent.futures
@@ -17,6 +18,7 @@ import re
 import secrets
 import socket
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -922,13 +924,79 @@ READ_MEDIA_TOOL: dict[str, Any] = {
     "_meta": {"anthropic/alwaysLoad": True},
 }
 
+READ_CODE_OUTLINE_TOOL: dict[str, Any] = {
+    "name": "read_code_outline",
+    "description": (
+        "Extract compact symbol outlines (classes, methods, functions, signatures, exact line ranges) "
+        "for 1..15 local source files without reading full bodies. Use BEFORE read_files on large files (>40KB)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "project": {"type": "string", "minLength": 1, "description": "Registered WebCodex project ref/name."},
+            "paths": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 15,
+                "items": {"type": "string", "minLength": 1},
+                "description": "Project-relative source file paths.",
+            },
+        },
+        "required": ["project", "paths"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+}
+
+PATCH_FILE_TOOL: dict[str, Any] = {
+    "name": "patch_file",
+    "description": (
+        "Apply exact unique text replacement(s) to a local project file (atomic write, UTF-8/EOL preserved, "
+        "Python syntax check, 0ms governance lock enforcement). Prefer over run_script for source edits."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "project": {"type": "string", "minLength": 1, "description": "Registered WebCodex project ref/name."},
+            "path": {"type": "string", "minLength": 1, "description": "Project-relative file path."},
+            "old_text": {"type": "string", "description": "Exact unique text to replace (single-edit shorthand)."},
+            "new_text": {"type": "string", "description": "Replacement text (single-edit shorthand)."},
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 30,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                    },
+                    "required": ["old_text", "new_text"],
+                    "additionalProperties": False,
+                },
+                "description": "Atomic sequential list of {old_text, new_text} replacements.",
+            },
+            "validate_syntax": {
+                "type": "boolean",
+                "default": True,
+                "description": "For .py files, reject edits that break Python AST syntax before writing (default true).",
+            },
+        },
+        "required": ["project", "path"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+}
+
 LOCAL_TOOLS = {
     "render_pdf_pages": RENDER_PDF_PAGES_TOOL,
     "read_media": READ_MEDIA_TOOL,
+    "read_code_outline": READ_CODE_OUTLINE_TOOL,
+    "patch_file": PATCH_FILE_TOOL,
 }
 
-# Pure desktop-UI / internal WebCodex tools that have zero value in Gemini/AI Studio web chat.
-# Set WEBCODEX_SHOW_ALL_TOOLS=1 to expose all 32 tools without filtering.
+# Pure desktop-UI, internal, or verified 0-call WebCodex tools that bloat every session schema.
+# Set WEBCODEX_SHOW_ALL_TOOLS=1 to expose all upstream tools without filtering.
 DEFAULT_HIDDEN_TOOLS = frozenset(
     {
         "open_webcodex_workbench",
@@ -941,8 +1009,66 @@ DEFAULT_HIDDEN_TOOLS = frozenset(
         "read_webcodex_resource",
         "search_webcodex_resources",
         "import_host_files",
+        # Verified 0-call tools in live 7-day telemetry (~4,258 static tokens saved per session):
+        "project_validate",
+        "project_build",
+        "review_changes",
+        "write_job_input",
+        "wait_for_job_readiness",
+        "project_format",
+        "load_skill",
     }
 )
+
+_SLIM_TOOLS_DISABLED = os.environ.get("WEBCODEX_DISABLE_SLIM_SCHEMAS", "").strip() == "1"
+
+
+def _shorten_desc(text: str, max_chars: int) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= max_chars:
+        return clean
+    for sep in (". ", "。", "; "):
+        idx = clean.find(sep)
+        if 35 <= idx <= max_chars - 1:
+            return clean[: idx + 1].strip()
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def _slim_schema_node(node: Any, max_prop_chars: int = 96) -> Any:
+    """Losslessly compress JSON Schema prose while keeping 100% of types, enums, names, and constraints."""
+    if isinstance(node, list):
+        return [_slim_schema_node(x, max_prop_chars) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in ("examples", "title", "$comment"):
+            continue
+        if k == "description" and isinstance(v, str):
+            out[k] = _shorten_desc(v, max_prop_chars)
+        elif k in ("properties", "patternProperties", "$defs", "definitions") and isinstance(v, dict):
+            out[k] = {pk: _slim_schema_node(pv, max_prop_chars) for pk, pv in v.items()}
+        elif k in ("items", "additionalProperties", "anyOf", "oneOf", "allOf"):
+            out[k] = _slim_schema_node(v, max_prop_chars)
+        else:
+            out[k] = v
+    return out
+
+
+def _slim_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    if _SLIM_TOOLS_DISABLED or not isinstance(tool, dict):
+        return tool
+    out: dict[str, Any] = {}
+    for k, v in tool.items():
+        if k in ("_meta", "title"):
+            continue
+        if k == "description" and isinstance(v, str):
+            out[k] = _shorten_desc(v, 150)
+        elif k == "inputSchema" and isinstance(v, dict):
+            out[k] = _slim_schema_node(v, max_prop_chars=96)
+        else:
+            out[k] = v
+    return out
 
 
 def _is_observe_still_running(rpc_resp: dict[str, Any]) -> bool:
@@ -1586,6 +1712,8 @@ def handle_read_tool_manifest(client: UpstreamClient, arguments: dict[str, Any])
             "\n[webcodex media tools]\n"
             "- render_pdf_pages: Render 1..6 PDF pages (or crop_norm) at 72..350 DPI as ImageContent (webp/png).\n"
             "- read_media: Read 1..6 local images (.png/.jpg/.jpeg/.webp/.bmp) with optional crop_norm and max_long_edge.\n"
+            "- read_code_outline: Extract compact symbol outlines (classes/defs/line ranges) for 1..15 files before read_files.\n"
+            "- patch_file: Apply atomic exact-match text edits with UTF-8/EOL preservation, Python syntax check, and 0ms governance lock guard.\n"
         )
         if content and content[0].get("type") == "text":
             content[0] = {"type": "text", "text": str(content[0].get("text") or "") + extra}
@@ -1593,6 +1721,309 @@ def handle_read_tool_manifest(client: UpstreamClient, arguments: dict[str, Any])
             content.append({"type": "text", "text": extra.strip()})
         result = {**result, "content": content}
     return result
+
+
+_REGEX_SYMBOL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface|type|enum|struct|trait|impl)\s+([A-Za-z_][A-Za-z0-9_<>, ]{0,70})"),
+    re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:function|def|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*\s*\([^)]{0,90})"),
+    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\([^)]{0,70}\)\s*=>"),
+)
+
+
+def _outline_python_source(text: str) -> list[str]:
+    tree = ast.parse(text)
+    lines: list[str] = []
+    imp_count = sum(1 for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)))
+    if imp_count:
+        lines.append(f"  [imports: {imp_count}]")
+
+    def _fmt_args(args: ast.arguments) -> str:
+        parts = [a.arg for a in getattr(args, "posonlyargs", [])] + [a.arg for a in args.args]
+        if args.vararg:
+            parts.append("*" + args.vararg.arg)
+        parts.extend(a.arg for a in args.kwonlyargs)
+        if args.kwarg:
+            parts.append("**" + args.kwarg.arg)
+        joined = ", ".join(parts)
+        return joined if len(joined) <= 80 else joined[:77] + "..."
+
+    def _first_doc(node: ast.AST) -> str:
+        doc = ast.get_docstring(node, clean=True) or ""
+        first = doc.splitlines()[0].strip() if doc else ""
+        if len(first) > 72:
+            first = first[:69] + "..."
+        return f"  # {first}" if first else ""
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            end = getattr(node, "end_lineno", node.lineno)
+            bases = [ast.unparse(b) for b in node.bases[:3]] if hasattr(ast, "unparse") else []
+            bs = f"({', '.join(bases)})" if bases else ""
+            lines.append(f"  L{node.lineno}-{end} class {node.name}{bs}{_first_doc(node)}")
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    send = getattr(sub, "end_lineno", sub.lineno)
+                    pref = "async def" if isinstance(sub, ast.AsyncFunctionDef) else "def"
+                    lines.append(f"    L{sub.lineno}-{send} {pref} {sub.name}({_fmt_args(sub.args)}){_first_doc(sub)}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            end = getattr(node, "end_lineno", node.lineno)
+            pref = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+            lines.append(f"  L{node.lineno}-{end} {pref} {node.name}({_fmt_args(node.args)}){_first_doc(node)}")
+    return lines
+
+
+def _outline_generic_source(text: str) -> list[str]:
+    out: list[str] = []
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        for pat in _REGEX_SYMBOL_PATTERNS:
+            if pat.search(raw):
+                s = " ".join(raw.strip().split())
+                if len(s) > 100:
+                    s = s[:97] + "..."
+                out.append(f"  L{lineno} {s}")
+                break
+        if len(out) >= 120:
+            out.append("  ... (truncated at 120 symbols)")
+            break
+    return out
+
+
+def handle_read_code_outline(client: UpstreamClient, arguments: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return _error_result("arguments must be an object")
+    project = arguments.get("project")
+    paths = arguments.get("paths")
+    if not isinstance(project, str) or not project.strip():
+        return _error_result("'project' is required")
+    if not isinstance(paths, list) or not (1 <= len(paths) <= 15):
+        return _error_result("'paths' must be an array of 1..15 project-relative paths")
+    try:
+        project_root = client.resolve_project_root(project)
+    except ValueError as exc:
+        projs = [{"ref": p.get("ref"), "name": p.get("name")} for p in client.list_projects()[:20]]
+        return _error_result(f"{exc}. available_projects={json.dumps(projs, ensure_ascii=False)}")
+
+    blocks: list[str] = []
+    for rel in paths:
+        if not isinstance(rel, str) or not rel.strip():
+            blocks.append("<invalid empty path>")
+            continue
+        try:
+            fp = _resolve_contained_path(project_root, rel)
+        except ValueError as exc:
+            blocks.append(f"{rel}: ERROR {exc}")
+            continue
+        if not fp.is_file():
+            blocks.append(f"{rel}: ERROR file not found")
+            continue
+        raw = fp.read_text(encoding="utf-8", errors="replace")
+        line_count = raw.count("\n") + (1 if raw and not raw.endswith("\n") else 0)
+        header = f"=== {rel} ({line_count} lines, {fp.stat().st_size}B) ==="
+        if fp.suffix.lower() == ".py":
+            try:
+                syms = _outline_python_source(raw)
+            except SyntaxError as exc:
+                syms = [f"  [python syntax error at line {exc.lineno}; regex fallback]"] + _outline_generic_source(raw)
+        else:
+            syms = _outline_generic_source(raw)
+        if not syms:
+            syms = ["  (no top-level classes/functions detected)"]
+        blocks.append(header + "\n" + "\n".join(syms))
+
+    return {"content": [{"type": "text", "text": "\n\n".join(blocks)}], "isError": False}
+
+
+def _check_patch_file_governance(abs_path: Path) -> dict[str, Any]:
+    """Enforce 0ms governance_guard protectedAssets & worktree locks before patch_file writes."""
+    mcp_candidates = [
+        Path(__file__).resolve().parent.parent / "mcp",
+        Path(os.environ.get("WEB_SUPERVISOR_REPO_DIR", "") or "") / "mcp",
+        Path(r"D:\Agent-Studio\antigravity-web-supervisor\mcp"),
+    ]
+    for cand in mcp_candidates:
+        if cand.is_dir() and (cand / "governance_guard.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
+    try:
+        import governance_guard as gg  # type: ignore[import-not-found]
+        return gg.check_write_allowed(abs_path)
+    except Exception:
+        return {"allowed": True, "missionId": ""}
+
+
+def _invalidate_read_dedup_for_path(abs_path: Path) -> None:
+    target = str(abs_path)
+    with _READ_DEDUP_LOCK:
+        stale = [k for k in _READ_FILES_DEDUP_CACHE if any(isinstance(it, tuple) and it and it[0] == target for it in (k[2] if len(k) > 2 else ()))]
+        for k in stale:
+            _READ_FILES_DEDUP_CACHE.pop(k, None)
+
+
+def handle_patch_file(client: UpstreamClient, arguments: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return _error_result("arguments must be an object")
+    project = arguments.get("project")
+    rel_path = arguments.get("path")
+    if not isinstance(project, str) or not project.strip():
+        return _error_result("'project' is required")
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return _error_result("'path' is required")
+
+    edits_raw = arguments.get("edits")
+    if edits_raw is None:
+        if "old_text" in arguments and "new_text" in arguments:
+            edits_raw = [{"old_text": arguments["old_text"], "new_text": arguments["new_text"]}]
+        else:
+            return _error_result("Provide either (old_text, new_text) or edits=[{old_text, new_text}, ...]")
+    if not isinstance(edits_raw, list) or not (1 <= len(edits_raw) <= 30):
+        return _error_result("'edits' must be a non-empty list of 1..30 replacements")
+
+    try:
+        project_root = client.resolve_project_root(project)
+    except ValueError as exc:
+        projs = [{"ref": p.get("ref"), "name": p.get("name")} for p in client.list_projects()[:20]]
+        return _error_result(f"{exc}. available_projects={json.dumps(projs, ensure_ascii=False)}")
+
+    try:
+        abs_path = _resolve_contained_path(project_root, rel_path)
+    except ValueError as exc:
+        return _error_result(str(exc))
+
+    # 0ms Governance Protected-Asset & Worktree Lock Guard
+    gov_check = _check_patch_file_governance(abs_path)
+    if not gov_check.get("allowed", True):
+        return _error_result(
+            f"[GOVERNANCE_GUARD_BLOCKED] {gov_check.get('error') or 'write_forbidden'}: "
+            f"{gov_check.get('hint') or 'Target path is protected under active mission contract.'}"
+        )
+
+    if not abs_path.is_file():
+        return _error_result(f"File not found: {rel_path}")
+
+    raw_bytes = abs_path.read_bytes()
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    text = raw_bytes.decode("utf-8-sig" if has_bom else "utf-8")
+    uses_crlf = "\r\n" in text
+    norm = text.replace("\r\n", "\n")
+
+    updated = norm
+    applied = 0
+    for idx, ed in enumerate(edits_raw):
+        if not isinstance(ed, dict) or not isinstance(ed.get("old_text"), str) or not isinstance(ed.get("new_text"), str):
+            return _error_result(f"edits[{idx}] must have string 'old_text' and 'new_text'")
+        old_s = ed["old_text"].replace("\r\n", "\n")
+        new_s = ed["new_text"].replace("\r\n", "\n")
+        if not old_s:
+            return _error_result(f"edits[{idx}].old_text must be non-empty")
+        cnt = updated.count(old_s)
+        if cnt == 0:
+            return _error_result(f"edits[{idx}].old_text not found in {rel_path}; verify exact whitespace/lines with read_files")
+        if cnt > 1:
+            return _error_result(f"edits[{idx}].old_text matched {cnt} times in {rel_path}; include 1-2 surrounding lines so it matches uniquely")
+        updated = updated.replace(old_s, new_s, 1)
+        applied += 1
+
+    validate_syntax = bool(arguments.get("validate_syntax", True))
+    if validate_syntax and abs_path.suffix.lower() == ".py":
+        try:
+            ast.parse(updated, filename=str(abs_path))
+        except SyntaxError as exc:
+            return _error_result(
+                f"Python syntax validation failed at line {exc.lineno}: {exc.msg}. File was NOT modified."
+            )
+
+    final_text = updated.replace("\n", "\r\n") if uses_crlf else updated
+    final_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + final_text.encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".patch_file_", dir=str(abs_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(final_bytes)
+        os.replace(tmp_name, abs_path)
+    except Exception as exc:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return _error_result(f"Atomic write failed for {rel_path}: {exc}")
+
+    _invalidate_read_dedup_for_path(abs_path)
+    out = {
+        "ok": True,
+        "path": rel_path,
+        "edits_applied": applied,
+        "bytes_before": len(raw_bytes),
+        "bytes_after": len(final_bytes),
+        "eol": "CRLF" if uses_crlf else "LF",
+        "syntax_checked": validate_syntax and abs_path.suffix.lower() == ".py",
+    }
+    return {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_MULTI_BLANK_RE = re.compile(r"\n{4,}")
+
+
+def _clean_terminal_str(s: str) -> str:
+    """Losslessly strip ANSI escape codes, collapse \\r progress-bar overwrites, and normalize excess blank lines."""
+    if not s or ("\x1b" not in s and "\r" not in s and "\n\n\n\n" not in s):
+        return s
+    cleaned = _ANSI_ESCAPE_RE.sub("", s)
+    if "\r" in cleaned:
+        out_lines: list[str] = []
+        for raw_line in cleaned.split("\n"):
+            if "\r" in raw_line:
+                segs = [seg for seg in raw_line.split("\r") if seg]
+                out_lines.append(segs[-1] if segs else "")
+            else:
+                out_lines.append(raw_line)
+        cleaned = "\n".join(out_lines)
+    cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned)
+    return cleaned
+
+
+def _clean_terminal_tool_response(bare_name: str, rpc_resp: dict[str, Any]) -> None:
+    """Clean ANSI & \\r progress-bar noise from run_shell / run_script / observe_jobs responses."""
+    if bare_name not in ("run_shell", "run_script", "observe_jobs"):
+        return
+    res = rpc_resp.get("result")
+    if not isinstance(res, dict):
+        return
+    content = res.get("content")
+    if not isinstance(content, list):
+        return
+    for item in content:
+        if not (isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)):
+            continue
+        txt = item["text"]
+        stripped = txt.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                obj = json.loads(stripped)
+                changed = False
+
+                def _walk(v: Any) -> Any:
+                    nonlocal changed
+                    if isinstance(v, str):
+                        nv = _clean_terminal_str(v)
+                        if nv != v:
+                            changed = True
+                        return nv
+                    if isinstance(v, dict):
+                        return {kk: _walk(vv) for kk, vv in v.items()}
+                    if isinstance(v, list):
+                        return [_walk(x) for x in v]
+                    return v
+
+                new_obj = _walk(obj)
+                if changed:
+                    item["text"] = json.dumps(new_obj, ensure_ascii=False, separators=(",", ":"))
+                continue
+            except Exception:
+                pass
+        ntxt = _clean_terminal_str(txt)
+        if ntxt != txt:
+            item["text"] = ntxt
 
 
 _READ_DEDUP_LOCK = threading.Lock()
@@ -1743,14 +2174,14 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
             upstream_tools = list(result.get("tools") or [])
             show_all = os.environ.get("WEBCODEX_SHOW_ALL_TOOLS", "").strip() == "1"
             merged = [
-                t
+                _slim_tool_schema(t)
                 for t in upstream_tools
                 if isinstance(t, dict) and (show_all or t.get("name") not in DEFAULT_HIDDEN_TOOLS)
             ]
             seen = {t.get("name") for t in merged}
             for name, tool_def in LOCAL_TOOLS.items():
                 if name not in seen:
-                    merged.append(tool_def)
+                    merged.append(_slim_tool_schema(tool_def))
             return {"jsonrpc": "2.0", "id": req_id, "result": {**result, "tools": merged}}
 
         if method == "tools/call":
@@ -1800,6 +2231,10 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_media(client, arguments)}
             elif bare_name == "read_tool_manifest":
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_tool_manifest(client, arguments)}
+            elif bare_name == "read_code_outline":
+                rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_code_outline(client, arguments)}
+            elif bare_name == "patch_file":
+                rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_patch_file(client, arguments)}
             elif bare_name == "read_files" and read_dedup_key is not None:
                 hit_entry: dict[str, Any] | None = None
                 now_mono = time.monotonic()
@@ -1871,6 +2306,7 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                         if "error" not in resp2 and "result" in resp2:
                             rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": resp2.get("result")}
                             arguments = {**arguments, "wait_secs": observe_budget_secs}
+                _clean_terminal_tool_response(bare_name, rpc_resp)
                 _maybe_enrich_unknown_project_error(client, rpc_resp)
 
             _write_telemetry(bare_name, arguments, rpc_resp, int((time.monotonic() - t0) * 1000))

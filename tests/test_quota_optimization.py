@@ -324,12 +324,215 @@ def test_p1_1_and_p1_3_slim_browser_schemas_cost_tier_and_thinking_default() -> 
         sup._rpc = prev_rpc
 
 
+def test_v2_1_tools_list_slim_and_hide_zero_call_tools() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        client = _FakeUpstreamClient(Path(tmp))
+        fake_upstream_tools = [
+            {
+                "name": "project_validate",
+                "description": "Long unused tool " * 40,
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "project_build",
+                "description": "Long unused build " * 40,
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "read_files",
+                "description": "Read files from disk. " + ("Very verbose prose explanation. " * 20),
+                "_meta": {"noise": "drop"},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string", "description": "Project handle. " + ("Extra prose " * 20)},
+                        "mode": {"type": "string", "enum": ["a", "b"], "description": "Mode."},
+                    },
+                    "required": ["project"],
+                },
+            },
+        ]
+        client.next_responses = [{"result": {"tools": fake_upstream_tools}}]
+        res = bridge_srv.handle_rpc_request(client, {"jsonrpc": "2.0", "id": 20, "method": "tools/list", "params": {}})
+        tools = res["result"]["tools"]
+        names = {t["name"] for t in tools}
+        assert "project_validate" not in names and "project_build" not in names
+        assert {"read_files", "read_code_outline", "patch_file", "read_media", "render_pdf_pages"}.issubset(names)
+        rf = next(t for t in tools if t["name"] == "read_files")
+        assert "_meta" not in rf
+        assert len(rf["description"]) <= 150
+        assert rf["inputSchema"]["required"] == ["project"]
+        assert rf["inputSchema"]["properties"]["mode"]["enum"] == ["a", "b"]
+
+
+def test_v2_2_read_code_outline_and_patch_file_with_governance_guard() -> None:
+    import governance_store as gs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        py_file = root / "sample_mod.py"
+        py_src = (
+            "import os\nimport sys\n\n"
+            "class Engine:\n"
+            '    """Core ranking engine."""\n'
+            "    def run(self, x: int) -> int:\n"
+            "        return x + 1\n\n"
+            "def helper(a, b=2):\n"
+            '    """Compute sum."""\n'
+            "    return a + b\n"
+        )
+        py_file.write_text(py_src, encoding="utf-8")
+        ts_file = root / "ui.ts"
+        ts_file.write_text("export interface Config { id: string }\nexport async function boot(x: number) { return x; }\n", encoding="utf-8")
+
+        client = _FakeUpstreamClient(root)
+        # 1. read_code_outline extracts exact Python AST & TS symbols + line ranges
+        out = bridge_srv.handle_rpc_request(
+            client,
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "webcodex.read_code_outline", "arguments": {"project": "RAG-Retrieval", "paths": ["sample_mod.py", "ui.ts"]}},
+            },
+        )
+        assert out["result"]["isError"] is False
+        txt = out["result"]["content"][0]["text"]
+        assert "class Engine" in txt and "def run(self, x)" in txt and "def helper(a, b)" in txt
+        assert "export interface Config" in txt and "export async function boot" in txt
+
+        # 2. patch_file rejects broken Python syntax BEFORE touching disk!
+        bad = bridge_srv.handle_rpc_request(
+            client,
+            {
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "webcodex.patch_file",
+                    "arguments": {
+                        "project": "RAG-Retrieval",
+                        "path": "sample_mod.py",
+                        "old_text": "return x + 1",
+                        "new_text": "return (x +",
+                    },
+                },
+            },
+        )
+        assert bad["result"]["isError"] is True and "syntax validation failed" in bad["result"]["content"][0]["text"].lower()
+        assert "return x + 1" in py_file.read_text(encoding="utf-8")
+
+        # 3. patch_file applies clean atomic edit & preserves LF!
+        ok_p = bridge_srv.handle_rpc_request(
+            client,
+            {
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "webcodex.patch_file",
+                    "arguments": {
+                        "project": "RAG-Retrieval",
+                        "path": "sample_mod.py",
+                        "edits": [
+                            {"old_text": "return x + 1", "new_text": "return x + 2"},
+                            {"old_text": "return a + b", "new_text": "return a * b"},
+                        ],
+                    },
+                },
+            },
+        )
+        assert ok_p["result"]["isError"] is False
+        p_json = json.loads(ok_p["result"]["content"][0]["text"])
+        assert p_json["ok"] is True and p_json["edits_applied"] == 2 and p_json["syntax_checked"] is True
+        new_txt = py_file.read_text(encoding="utf-8")
+        assert "return x + 2" in new_txt and "return a * b" in new_txt
+
+        # 4. patch_file enforces 0ms governance_guard protectedAssets lock!
+        locked = root / "locked_eval.py"
+        locked.write_text("SCORE = 1\n", encoding="utf-8")
+        gov_root = root / "_gov_store"
+        mode_file = root / "_mode.json"
+        contract_file = root / "_contract.json"
+        contract_file.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "missionId": "m-patch-guard",
+                    "repos": {"wt": {"path": str(root), "vcs": "none"}},
+                    "workspaceRepoKey": "wt",
+                    "protectedAssets": [
+                        {"id": "PA-1", "repoKey": "wt", "paths": ["locked_eval.py"], "policy": "read_only_strict"}
+                    ],
+                    "planItems": [{"id": "I-1", "title": "x", "expectedPaths": ["sample_mod.py"]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        prev_mf = os.environ.get("WEB_SUPERVISOR_MODE_FILE")
+        prev_gd = os.environ.get("WEB_SUPERVISOR_GOVERNANCE_DIR")
+        os.environ["WEB_SUPERVISOR_MODE_FILE"] = str(mode_file)
+        os.environ["WEB_SUPERVISOR_GOVERNANCE_DIR"] = str(gov_root)
+        try:
+            gs.init_mission(str(contract_file))
+            mode_state.update_mode_state(mode="direct", mission_id="m-patch-guard", path=mode_file)
+            blk = bridge_srv.handle_rpc_request(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 24,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "webcodex.patch_file",
+                        "arguments": {"project": "RAG-Retrieval", "path": "locked_eval.py", "old_text": "SCORE = 1", "new_text": "SCORE = 999"},
+                    },
+                },
+            )
+            assert blk["result"]["isError"] is True and "GOVERNANCE_GUARD_BLOCKED" in blk["result"]["content"][0]["text"]
+            assert locked.read_text(encoding="utf-8") == "SCORE = 1\n"
+        finally:
+            if prev_mf is None:
+                os.environ.pop("WEB_SUPERVISOR_MODE_FILE", None)
+            else:
+                os.environ["WEB_SUPERVISOR_MODE_FILE"] = prev_mf
+            if prev_gd is None:
+                os.environ.pop("WEB_SUPERVISOR_GOVERNANCE_DIR", None)
+            else:
+                os.environ["WEB_SUPERVISOR_GOVERNANCE_DIR"] = prev_gd
+
+
+def test_v2_3_terminal_ansi_progress_cleaner_and_compact_json() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        client = _FakeUpstreamClient(Path(tmp))
+        noisy_stdout = "\x1b[32mPASS\x1b[0m\n10%|#  |\r50%|#####|\r100%|##########| done\n\n\n\n\nAssertionError: x != 2"
+        client.next_responses = [
+            {
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"success": False, "output": {"stdout_tail": noisy_stdout}})}],
+                    "isError": False,
+                }
+            }
+        ]
+        res = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": "webcodex.run_shell", "arguments": {"project": "RAG-Retrieval", "command": "pytest"}}},
+        )
+        cleaned_txt = res["result"]["content"][0]["text"]
+        assert "\x1b[" not in cleaned_txt
+        assert "10%|#  |" not in cleaned_txt and "50%|#####|" not in cleaned_txt
+        assert "100%|##########| done" in cleaned_txt
+        assert "AssertionError: x != 2" in cleaned_txt
+
+
 def main() -> int:
     test_p0_1_browser_supervise_long_poll_and_compact_circuit_breaker()
     test_p0_2_observe_jobs_and_run_shell_wait_floors()
     test_p0_3_read_files_safe_session_dedup_and_p1_2_unknown_project_hint()
     test_p1_1_and_p1_3_slim_browser_schemas_cost_tier_and_thinking_default()
-    print("ALL QUOTA OPTIMIZATION TESTS PASSED (4/4)!")
+    test_v2_1_tools_list_slim_and_hide_zero_call_tools()
+    test_v2_2_read_code_outline_and_patch_file_with_governance_guard()
+    test_v2_3_terminal_ansi_progress_cleaner_and_compact_json()
+    print("ALL QUOTA OPTIMIZATION TESTS PASSED (7/7)!")
     return 0
 
 
