@@ -464,7 +464,7 @@ def test_v2_2_read_code_outline_and_patch_file_with_governance_guard() -> None:
                     "protectedAssets": [
                         {"id": "PA-1", "repoKey": "wt", "paths": ["locked_eval.py"], "policy": "read_only_strict"}
                     ],
-                    "planItems": [{"id": "I-1", "title": "x", "expectedPaths": ["sample_mod.py"]}],
+                    "items": [{"id": "I-1", "title": "x", "expectedPaths": ["sample_mod.py"]}],
                 }
             ),
             encoding="utf-8",
