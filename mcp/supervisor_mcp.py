@@ -34,6 +34,7 @@ import governance_probe as gprobe  # noqa: E402
 import governance_store as gs  # noqa: E402
 import governance_verifier as gver  # noqa: E402
 import mode_state  # noqa: E402
+import token_ledger  # noqa: E402
 from transport import (  # noqa: E402
     BrowserExtAdapter,
     OpenAICompatApiAdapter,
@@ -42,7 +43,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
-SERVER_VERSION = "1.4.2"
+SERVER_VERSION = "1.4.3"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -71,7 +72,7 @@ DIRECTOR_FIRST_TURN_PREFLIGHT = (
 
 DEFAULT_UNIVERSAL_BUILD_RULES = """[BUILD WORKER RULES — LOCAL WEBCODEX]
 1. Local-Only Tools: Read/edit/test ONLY via WebCodex MCP tools. NEVER call AI Studio's built-in remote workspace tools (write_to_file/run_command/compile_applet).
-2. Lean & Surgical: Batch parallel read/search calls in ONE turn. On >40KB files, call read_code_outline (or `ripwire . --for=...`) before read_files(start_line, end_line). Edit with patch_file (not 10KB run_script). Use `rtk pytest`/`rtk git status` only for noisy logs (never `rtk git show`).
+2. Lean & Surgical: Batch parallel read/search calls in ONE turn. On >350-line files, call read_code_outline (or `ripwire --defs`) before read_files(start_line, limit). Edit with patch_file (single file) or edit_project_files (multi-file/create/rename); use run_script (not giant PowerShell inline-Python run_shell) for multi-line Python probes. Use `rtk pytest`/`rtk git status` only for noisy logs (never `rtk git show`).
 3. Autonomous, YAGNI & Verified: Minimal clean code, crisp prose, real test outputs. End final summary with plain [[SUPERVISOR_DONE]] (or [[SUPERVISOR_BLOCKED: reason]])."""
 
 CLOUD_PUBLISH_APP_RULES = """[BUILD WORKER RULES — CLOUD PUBLISH APP]
@@ -314,6 +315,7 @@ TOOLS: list[dict[str, Any]] = [
             "'register_slot' / 'remove_slot' / 'clear_cooldown' (host-only: manage ChannelPool slots & 429 cooldowns), "
             "'read_full_reply' (host-only: fetch un-truncated latest reply from bridge/extension buffer), "
             "'cdp_status' (host-only: inspect optional Tier-2 read-only CDP observer status), "
+            "'token_stats' (host-only: inspect live per-turn/per-tool token consumption & estimated USD ledger), "
             "'dismiss_alert' (clear Plan B-4 idle banner), or "
             "'focus' (bring the Edge tab to foreground for human takeover)."
         ),
@@ -345,6 +347,7 @@ TOOLS: list[dict[str, Any]] = [
                         "clear_cooldown",
                         "read_full_reply",
                         "cdp_status",
+                        "token_stats",
                         "dismiss_alert",
                         "focus",
                     ],
@@ -367,6 +370,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Host-only for action='cdp_status': force an immediate loopback CDP target discovery probe.",
+                },
+                "since_min": {
+                    "type": "number",
+                    "description": "Host-only for action='token_stats': rolling window in minutes (e.g. 60).",
                 },
                 "model": {
                     "type": "string",
@@ -772,9 +779,10 @@ TOOLS: list[dict[str, Any]] = [
 
 def _log(msg: str) -> None:
     try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        base = mode_state.get_base_dir()
+        base.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with SUPERVISOR_LOG.open("a", encoding="utf-8") as fh:
+        with (base / "web-supervisor-mcp.log").open("a", encoding="utf-8") as fh:
             fh.write(f"[{ts}] {msg}\n")
     except Exception:
         pass
@@ -782,8 +790,9 @@ def _log(msg: str) -> None:
 
 def _read_bridge_token() -> str:
     try:
-        if SUPERVISOR_TOKEN_FILE.exists():
-            return SUPERVISOR_TOKEN_FILE.read_text(encoding="utf-8", errors="replace").strip()
+        tok_file = mode_state.get_base_dir() / "supervisor-bridge.token"
+        if tok_file.exists():
+            return tok_file.read_text(encoding="utf-8", errors="replace").strip()
     except Exception:
         pass
     return ""
@@ -900,7 +909,8 @@ def _parse_iso_ts(raw_ts: Any) -> float | None:
 
 
 def _read_telemetry_summary(minutes: int = 10) -> dict[str, Any]:
-    if not TELEMETRY_FILE.exists():
+    telem_file = mode_state.get_base_dir() / "tool-telemetry.jsonl"
+    if not telem_file.exists():
         return {
             "available": False,
             "windowMinutes": minutes,
@@ -914,9 +924,9 @@ def _read_telemetry_summary(minutes: int = 10) -> dict[str, Any]:
     cutoff = time.time() - max(1, minutes) * 60.0
     rows: list[dict[str, Any]] = []
     try:
-        size = TELEMETRY_FILE.stat().st_size
+        size = telem_file.stat().st_size
         read_bytes = min(size, 512 * 1024)
-        with TELEMETRY_FILE.open("rb") as fh:
+        with telem_file.open("rb") as fh:
             if size > read_bytes:
                 fh.seek(size - read_bytes)
             chunk = fh.read().decode("utf-8", errors="replace")
@@ -1020,6 +1030,7 @@ ROTATE_NOW_THRESHOLD = 350_000
 _SUPERVISE_LONG_POLL_DEFAULT_SEC = 85
 _SUPERVISE_LONG_POLL_MAX_SEC = 95
 _SUPERVISE_LONG_POLL_STEP_SEC = 6.0
+_busy_streak_lock = threading.Lock()
 _BROWSER_SUPERVISE_BUSY_STREAK: dict[int, dict[str, Any]] = {}
 _token_lock = threading.Lock()
 _CONTEXT_TOKEN_CACHE: dict[tuple[int, str, str], tuple[int, str]] = {}
@@ -1189,10 +1200,21 @@ def _enrich_context_tokens(
         val = inspect_data.get("contextTokens")
         if isinstance(val, (int, float)) and int(val) > 0:
             rpc_val = int(val)
-            # Detect obviously stale RPC values (e.g. 317k DOM chars while RPC stuck at 23k after new_session or auth expiry)
-            if not rpc_stale and text_chars >= 48000 and rpc_val < int(text_chars / 6):
+            # Detect stale RPC token counts:
+            # 1) DOM text grew well past cached RPC count (1 token ~= 3-4 chars, safe floor 4.2 chars/tok)
+            if not rpc_stale and text_chars >= 48000 and rpc_val < int(text_chars / 4.2):
                 rpc_stale = True
                 inspect_data["contextRpcStale"] = True
+            # 2) Live generation stream completed strictly AFTER contextTokenTs (e.g. turn 66 -> 102
+            #    while LoadCodeAssistantInteractionHistory stopped refreshing due to auth/size drift)
+            if not rpc_stale:
+                rpc_ts_raw = inspect_data.get("contextTokenTs")
+                rpc_ts_sec = float(rpc_ts_raw) / 1000.0 if isinstance(rpc_ts_raw, (int, float)) and rpc_ts_raw > 1e11 else float(rpc_ts_raw or 0.0)
+                net_sig = parse_network_signal(inspect_data.get("network"))
+                latest_stream_ts = max(net_sig.stream_completed_at, net_sig.last_chunk_at)
+                if rpc_ts_sec > 0 and latest_stream_ts > (rpc_ts_sec + 15.0):
+                    rpc_stale = True
+                    inspect_data["contextRpcStale"] = True
             if not rpc_stale:
                 inspect_data["contextTokens"] = rpc_val
                 inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
@@ -1723,11 +1745,16 @@ def _sync_build_quota_marker(item: dict[str, Any], diag: str, mstate: dict[str, 
     tab_id = mode_state.parse_opt_tab_id(item.get("tabId"))
     resolved_sid = mode_state.resolve_slot_id_for_tab(mstate, tab_id) if tab_id else ""
     slot_key = str(item.get("slotId") or resolved_sid or str(item.get("channelMode") or "unknown"))
+    eff_slots = mode_state.get_effective_pool(mstate).get("slots") or {}
+    acct_key = str((eff_slots.get(slot_key) or {}).get("accountKey") or "").strip()
+    acct_cd_key = f"account:{acct_key}" if acct_key else ""
     if diag == "quota_exhausted":
         try:
             net = parse_network_signal(item.get("network"))
             existing_cds = (mstate.get("pool") or {}).get("cooldowns") or {}
-            prev_cd = CooldownState.from_dict(existing_cds.get(slot_key))
+            prev_cd = CooldownState.from_dict(existing_cds.get(slot_key)) or (
+                CooldownState.from_dict(existing_cds.get(acct_cd_key)) if acct_cd_key else None
+            )
             cd = classify_quota_cooldown(
                 http_status=net.http_status or 429,
                 message=str(item.get("quotaMessage") or net.quota_detail or net.error_message or "daily limit"),
@@ -1737,15 +1764,17 @@ def _sync_build_quota_marker(item: dict[str, Any], diag: str, mstate: dict[str, 
                 previous=prev_cd,
             )
             if cd is not None:
+                target_cd_key = acct_cd_key if (cd.global_scope and acct_cd_key) else slot_key
+                prev_target_cd = CooldownState.from_dict(existing_cds.get(target_cd_key))
                 unchanged = (
-                    prev_cd is not None
-                    and prev_cd.active()
-                    and prev_cd.kind == cd.kind
-                    and prev_cd.until == cd.until
-                    and prev_cd.rejected_size_bytes == cd.rejected_size_bytes
+                    prev_target_cd is not None
+                    and prev_target_cd.active()
+                    and prev_target_cd.kind == cd.kind
+                    and prev_target_cd.until == cd.until
+                    and prev_target_cd.rejected_size_bytes == cd.rejected_size_bytes
                 )
                 if not unchanged:
-                    mstate = mode_state.set_slot_cooldown(slot_key, cd.to_dict(), updated_by="auto_quota_detector")
+                    mstate = mode_state.set_slot_cooldown(target_cd_key, cd.to_dict(), updated_by="auto_quota_detector")
         except Exception:
             pass
     elif diag in ("working", "done_sentinel", "done_oom_warning", "done_context_200k_warning"):
@@ -1753,6 +1782,8 @@ def _sync_build_quota_marker(item: dict[str, Any], diag: str, mstate: dict[str, 
             existing_cds = (mstate.get("pool") or {}).get("cooldowns") or {}
             if slot_key in existing_cds:
                 mstate = mode_state.clear_slot_cooldown(slot_key, updated_by="auto_quota_recovered")
+            if acct_cd_key and acct_cd_key in existing_cds:
+                mstate = mode_state.clear_slot_cooldown(acct_cd_key, updated_by="auto_quota_recovered")
         except Exception:
             pass
 
@@ -1806,8 +1837,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         for w in visible_workers:
             item = dict(w)
             if item.get("responsive") and isinstance(item.get("tabId"), int):
-                item = _enrich_context_tokens(item["tabId"], item, fetch_if_missing=True)
                 item = _enrich_network_signals(item["tabId"], item)
+                item = _enrich_context_tokens(item["tabId"], item, fetch_if_missing=True)
             peer_active = (
                 _is_director_waiting_for_active_peer(int(item["tabId"]), item, visible_workers, mstate)
                 if item.get("responsive") and isinstance(item.get("tabId"), int)
@@ -1942,8 +1973,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         recent_turns = int(args.get("recent_turns") or 3)
         telemetry_minutes = int(args.get("telemetry_minutes") or 10)
         inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
-        inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
         inspect_res = _enrich_network_signals(tab_id, inspect_res)
+        inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
         telem = _read_telemetry_summary(telemetry_minutes)
         peer_active = False
         if mstate.get("mode") == "direct" and inspect_res.get("ok") and not _is_effective_active(inspect_res):
@@ -1965,7 +1996,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if caller == "browser" and inspect_res.get("ok") and diag.startswith("working") and _is_effective_active(inspect_res):
             now_mono = time.monotonic()
             sig_key = (int(inspect_res.get("turnCount") or 0), int(inspect_res.get("lastReplyLen") or 0))
-            prev = _BROWSER_SUPERVISE_BUSY_STREAK.get(tab_id)
+            with _busy_streak_lock:
+                prev = _BROWSER_SUPERVISE_BUSY_STREAK.get(tab_id)
             if prev and prev.get("sig") == sig_key and (now_mono - float(prev.get("ts") or 0.0)) < 600.0:
                 streak = int(prev.get("count") or 1) + 1
             else:
@@ -2003,15 +2035,17 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 waited_sec = round(time.monotonic() - t_start, 1)
 
             if finished_during_wait:
-                _BROWSER_SUPERVISE_BUSY_STREAK.pop(tab_id, None)
+                with _busy_streak_lock:
+                    _BROWSER_SUPERVISE_BUSY_STREAK.pop(tab_id, None)
                 inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
-                inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
                 inspect_res = _enrich_network_signals(tab_id, inspect_res)
+                inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
                 telem = _read_telemetry_summary(telemetry_minutes)
                 diag, rec = _classify_health(inspect_res, telem, peer_active_in_direct=False)
                 mstate = _sync_build_quota_marker(inspect_res, diag, mstate)
             else:
-                _BROWSER_SUPERVISE_BUSY_STREAK[tab_id] = {"sig": sig_key, "count": streak, "ts": time.monotonic()}
+                with _busy_streak_lock:
+                    _BROWSER_SUPERVISE_BUSY_STREAK[tab_id] = {"sig": sig_key, "count": streak, "ts": time.monotonic()}
                 net_obj = inspect_res.get("network") if isinstance(inspect_res.get("network"), dict) else {}
                 compact_status = "still_busy_stop_polling" if streak >= 2 else "still_busy"
                 return {
@@ -2037,7 +2071,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     ),
                 }
         else:
-            _BROWSER_SUPERVISE_BUSY_STREAK.pop(tab_id, None)
+            with _busy_streak_lock:
+                _BROWSER_SUPERVISE_BUSY_STREAK.pop(tab_id, None)
 
         out_telem = telem
         if caller == "browser" and isinstance(telem, dict) and int(telem.get("consecutiveTailErrors") or 0) == 0 and diag != "error_loop":
@@ -2315,6 +2350,19 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "caller": caller,
                 "pool": _get_channel_pool().status_summary(state=cur),
             }
+        if action == "token_stats":
+            raw_sm = args.get("since_min")
+            since_min_v = (
+                float(raw_sm)
+                if isinstance(raw_sm, (int, float))
+                and not isinstance(raw_sm, bool)
+                and math.isfinite(float(raw_sm))
+                and raw_sm > 0
+                else None
+            )
+            raw_tid = args.get("tab_id")
+            tid_v = int(raw_tid) if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0 else None
+            return token_ledger.summarize_ledger(since_min=since_min_v, tab_id=tid_v, recent=20)
         if action == "register_slot":
             sid = str(args.get("slot_id") or "").strip()
             scfg = args.get("slot_config") if isinstance(args.get("slot_config"), dict) else {}
@@ -2880,6 +2928,7 @@ _BROWSER_INTERVENE_HOST_ONLY_PROPS = frozenset(
         "slot_config",
         "roles",
         "probe_cdp",
+        "since_min",
     }
 )
 _BROWSER_DISPATCH_HOST_ONLY_PROPS = frozenset({"image_paths", "file_paths"})
@@ -2901,8 +2950,8 @@ _BROWSER_SLIM_PROP_DESC: dict[str, str] = {
     "profile": "Execution profile ('auto', 'aistudio_autonomous', 'gemini_iterative').",
     "inject_instructions": "'auto' (first turn only), 'always', or 'never'.",
     "append_sentinel": "Append [[SUPERVISOR_DONE]] completion convention.",
-    "gemini_tool": "Optional Gemini tool ('none', 'deep_research', 'search', 'canvas', 'thinking').",
-    "thinking_level": "Thinking budget ('auto', 'low', 'medium', 'high', 'max').",
+    "gemini_tool": "Optional Gemini tool (must match schema enum).",
+    "thinking_level": "Generation/thinking mode (must match schema enum).",
     "force_overwrite_draft": "Overwrite non-empty composer draft.",
     "recent_turns": "Recent turns to inspect (default 3).",
     "telemetry_minutes": "Telemetry lookback window in minutes (default 10).",

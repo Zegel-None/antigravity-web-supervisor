@@ -12,6 +12,7 @@ Zero third-party dependencies. Key invariants enforced:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -45,13 +46,21 @@ def _extract_json_path(obj: Any, dotted_path: str) -> tuple[bool, Any]:
 
 def _compare_op(actual: Any, op: str, expected: Any) -> bool:
     if op == "eq":
+        if isinstance(actual, bool) != isinstance(expected, bool):
+            return False
         return actual == expected
     if op == "ne":
+        if isinstance(actual, bool) != isinstance(expected, bool):
+            return True
         return actual != expected
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return False
     try:
         a = float(actual)
         e = float(expected)
     except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(a) and math.isfinite(e)):
         return False
     if op == "lte":
         return a <= e
@@ -349,15 +358,40 @@ def _execute_metric_json_check(chk: dict[str, Any], contract: dict[str, Any]) ->
                 "stdoutExcerpt": "",
                 "stderrExcerpt": "",
             }
-        baseline_data = json.loads(base_path.read_text(encoding="utf-8-sig"))
+        try:
+            baseline_data = json.loads(base_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            return {
+                "passed": False,
+                "exitCode": 1,
+                "attempts": 1,
+                "durationSec": round(time.monotonic() - t0, 3),
+                "failReason": f"metric_baseline_parse_error:{exc}",
+                "envPreconditionFailed": False,
+                "redactOutput": True,
+                "metricResults": [],
+                "stdoutExcerpt": "",
+                "stderrExcerpt": "",
+            }
 
-    assertions = list(chk.get("assertions") or [])
+    assertions = [r for r in (chk.get("assertions") or []) if isinstance(r, dict)]
+    if not assertions:
+        return {
+            "passed": False,
+            "exitCode": 1,
+            "attempts": 1,
+            "durationSec": round(time.monotonic() - t0, 3),
+            "failReason": "metric_assertions_empty",
+            "envPreconditionFailed": False,
+            "redactOutput": True,
+            "metricResults": [],
+            "stdoutExcerpt": "",
+            "stderrExcerpt": "",
+        }
     metric_results: list[dict[str, Any]] = []
     failed_msgs: list[str] = []
 
     for rule in assertions:
-        if not isinstance(rule, dict):
-            continue
         jp = str(rule.get("jsonPath") or "").strip()
         found, actual = _extract_json_path(report_data, jp)
         ok_rule = found
@@ -374,14 +408,20 @@ def _execute_metric_json_check(chk: dict[str, Any], contract: dict[str, Any]) ->
             if not bfound:
                 ok_rule = False
                 reason = f"missing_baseline_metric:{jp}"
+            elif isinstance(actual, bool) or isinstance(base_val, bool):
+                ok_rule = False
+                reason = f"bool_not_numeric_baseline_compare:{jp}"
             else:
                 try:
                     a_f = float(actual)
                     b_f = float(base_val)
-                    if "maxDrop" in rule and a_f < (b_f - float(rule["maxDrop"])):
+                    if not (math.isfinite(a_f) and math.isfinite(b_f)):
+                        ok_rule = False
+                        reason = f"non_finite_metric_value:{jp}={actual!r},baseline={base_val!r}"
+                    elif "maxDrop" in rule and a_f < (b_f - float(rule["maxDrop"])):
                         ok_rule = False
                         reason = f"{jp}={a_f} dropped > {rule['maxDrop']} vs baseline {b_f}"
-                    if ok_rule and "maxIncrease" in rule and a_f > (b_f + float(rule["maxIncrease"])):
+                    elif "maxIncrease" in rule and a_f > (b_f + float(rule["maxIncrease"])):
                         ok_rule = False
                         reason = f"{jp}={a_f} increased > {rule['maxIncrease']} vs baseline {b_f}"
                 except (TypeError, ValueError):
@@ -692,6 +732,19 @@ def verify_mission(
                             **res,
                         },
                     )
+                    gs.append_ledger_event(
+                        mission_id,
+                        actor=actor,
+                        event_type="CHECK_EXECUTED",
+                        item_id="",
+                        evidence_id=ev_id,
+                        payload={
+                            "kind": "redline",
+                            "checkId": rl_id,
+                            "passed": receipt["passed"],
+                            "failReason": receipt["failReason"],
+                        },
+                    )
                 redline_outcomes[rl_id] = {
                     "passed": bool(receipt["passed"]),
                     "evidenceId": receipt["evidenceId"],
@@ -710,18 +763,31 @@ def verify_mission(
                         }
                     )
 
-            # Enforce clean worktree invariant for final GATE_PASSED
-            if contract.get("requireCleanForGate", True) and not ws_fp["clean"]:
-                failures.append(
-                    {
-                        "ownerId": "MISSION",
-                        "checkId": "WORKTREE_CLEAN",
-                        "reason": f"worktree_not_clean:{len(ws_fp['changedPaths'])}_uncommitted_paths",
-                        "evidenceId": "",
-                    }
-                )
+        # Re-compute worktree fingerprint AFTER checks finish to prevent TOCTOU dirty/mutated worktree bypass (H6c)
+        ws_fp_after = gs.compute_worktree_fingerprint(ws_root, vcs=contract["repos"][ws_key]["vcs"])
+        worktree_mutated = ws_fp_after["fingerprint"] != ws_fp["fingerprint"]
+        if worktree_mutated:
+            failures.append(
+                {
+                    "ownerId": "MISSION",
+                    "checkId": "WORKTREE_MUTATED_DURING_VERIFY",
+                    "reason": f"worktree_fingerprint_changed_during_verification:{ws_fp['fingerprint'][:10]}->{ws_fp_after['fingerprint'][:10]}",
+                    "evidenceId": "",
+                }
+            )
+        if enforce_full_gate and contract.get("requireCleanForGate", True) and not ws_fp_after["clean"]:
+            failures.append(
+                {
+                    "ownerId": "MISSION",
+                    "checkId": "WORKTREE_CLEAN",
+                    "reason": f"worktree_not_clean:{len(ws_fp_after['changedPaths'])}_uncommitted_paths",
+                    "evidenceId": "",
+                }
+            )
+        ws_fp = ws_fp_after
 
         # Merge verification transitions onto fresh state under strict state advisory lock (zero lost updates)
+        contract_items_by_id = {it["id"]: it for it in contract["items"]}
         with gs.state_lock(mission_id):
             state = gs.load_state(mission_id)
             for iid, outc in item_outcomes.items():
@@ -730,7 +796,7 @@ def verify_mission(
                 ist = state["items"][iid]
                 ist["lastCheckResults"].update(outc["checkResults"])
                 prev_status = ist["status"]
-                if outc["allPassed"] and probe_res["severity"] != "critical":
+                if outc["allPassed"] and probe_res["severity"] != "critical" and not worktree_mutated:
                     ist["status"] = "VERIFIED"
                     ist["evidenceIds"] = sorted(set([*(ist.get("evidenceIds") or []), *outc["evs"]]))
                     ist["verifiedFingerprint"] = ws_fp["fingerprint"]
@@ -770,16 +836,23 @@ def verify_mission(
                         }
                     )
                 for iid, ist in state["items"].items():
-                    if ist["status"] not in ("VERIFIED", "SUPERSEDED"):
-                        if not any(f["ownerId"] == iid for f in failures):
-                            failures.append(
-                                {
-                                    "ownerId": iid,
-                                    "checkId": "ITEM_STATUS",
-                                    "reason": f"item_not_verified:{ist['status']}",
-                                    "evidenceId": "",
-                                }
-                            )
+                    if ist["status"] in ("VERIFIED", "SUPERSEDED"):
+                        continue
+                    # Non-P0 items without acceptanceChecks are valid per validate_contract;
+                    # accept SELF_REPORTED_DONE so GATE_PASSED remains reachable (H6a).
+                    c_item = contract_items_by_id.get(iid) or {}
+                    has_checks = bool(c_item.get("acceptanceChecks"))
+                    if not has_checks and str(c_item.get("priority") or "P1") != "P0" and ist["status"] == "SELF_REPORTED_DONE":
+                        continue
+                    if not any(f["ownerId"] == iid for f in failures):
+                        failures.append(
+                            {
+                                "ownerId": iid,
+                                "checkId": "ITEM_STATUS",
+                                "reason": f"item_not_verified:{ist['status']}",
+                                "evidenceId": "",
+                            }
+                        )
 
             passed_gate = len(failures) == 0
             if enforce_full_gate:

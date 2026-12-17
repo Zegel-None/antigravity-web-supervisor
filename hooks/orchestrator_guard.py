@@ -108,6 +108,11 @@ MCP_CODE_WRITE_TOOLS = {
     "insert_before_symbol",
     "rename_symbol",
     "safe_delete_symbol",
+    "patch_file",
+    "edit_project_files",
+    "write_file",
+    "create_file",
+    "delete_file",
 }
 
 
@@ -363,6 +368,43 @@ def _load_governance_guard() -> Any:
         return None
 
 
+def _extract_mcp_write_targets(sub_args: dict[str, Any]) -> list[str]:
+    targets: list[str] = []
+    for key in ("relative_path", "path", "file_path", "target_path", "AbsolutePath"):
+        val = sub_args.get(key)
+        if isinstance(val, str) and val.strip():
+            targets.append(val.strip())
+    for list_key in ("changes", "items"):
+        raw_list = sub_args.get(list_key)
+        if isinstance(raw_list, list):
+            for it in raw_list:
+                if isinstance(it, dict):
+                    p = str(it.get("path") or it.get("relative_path") or "").strip()
+                    if p:
+                        targets.append(p)
+    return targets
+
+
+def _check_gov_write_target(gguard: Any, target: str) -> dict[str, Any]:
+    """Check both raw path and contract-workspace-relative path so relative MCP args cannot bypass 0ms locks."""
+    chk = gguard.check_write_allowed(target)
+    if not chk.get("allowed", True):
+        return chk
+    try:
+        p = Path(target).expanduser()
+        if not p.is_absolute():
+            active = gguard._resolve_active_mission()
+            if active is not None and active[1] is not None:
+                mid, contract = active
+                ws_root = gguard.gs.get_repo_path(contract, contract["workspaceRepoKey"])
+                chk_ws = gguard.check_write_allowed(ws_root / target, mission_id=mid)
+                if not chk_ws.get("allowed", True):
+                    return chk_ws
+    except Exception:
+        pass
+    return chk
+
+
 def _handle_pre_tool_use(payload: dict[str, Any], spath: Path | None) -> dict[str, Any]:
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(tool_call.get("name") or "").strip().lower()
@@ -374,16 +416,16 @@ def _handle_pre_tool_use(payload: dict[str, Any], spath: Path | None) -> dict[st
         if tool_name in FILE_WRITE_TOOLS:
             target = _extract_target_path(args)
             if target:
-                chk = gguard.check_write_allowed(target)
+                chk = _check_gov_write_target(gguard, target)
                 if not chk.get("allowed", True):
                     return {"decision": "deny", "reason": f"[治理契约 0ms 拦截] {chk.get('hint') or chk.get('error')}"}
         elif tool_name == "call_mcp_tool":
             sub_tool = str(args.get("ToolName") or "").strip().lower()
+            bare_sub = sub_tool.split(".")[-1] if "." in sub_tool else sub_tool
             sub_args = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else {}
-            if sub_tool in MCP_CODE_WRITE_TOOLS:
-                target = str(sub_args.get("relative_path") or sub_args.get("path") or sub_args.get("file_path") or "").strip()
-                if target:
-                    chk = gguard.check_write_allowed(target)
+            if bare_sub in MCP_CODE_WRITE_TOOLS:
+                for target in _extract_mcp_write_targets(sub_args):
+                    chk = _check_gov_write_target(gguard, target)
                     if not chk.get("allowed", True):
                         return {"decision": "deny", "reason": f"[治理契约 0ms 拦截] {chk.get('hint') or chk.get('error')}"}
         elif tool_name == "run_command":
@@ -414,18 +456,20 @@ def _handle_pre_tool_use(payload: dict[str, Any], spath: Path | None) -> dict[st
 
     if tool_name == "call_mcp_tool":
         sub_tool = str(args.get("ToolName") or "").strip().lower()
+        bare_sub = sub_tool.split(".")[-1] if "." in sub_tool else sub_tool
         sub_args = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else {}
-        if sub_tool in MCP_CODE_WRITE_TOOLS:
-            target = str(sub_args.get("relative_path") or sub_args.get("path") or sub_args.get("file_path") or "").strip()
-            if target and _is_allowed_doc_path(target, payload):
+        if bare_sub in MCP_CODE_WRITE_TOOLS:
+            targets = _extract_mcp_write_targets(sub_args)
+            if targets and all(_is_allowed_doc_path(t, payload) for t in targets):
                 return {"decision": "allow"}
+            first_t = targets[0] if targets else ""
             state["deniedThisTurn"] = True
-            state["lastDeniedFile"] = Path(target).name if target else sub_tool
+            state["lastDeniedFile"] = Path(first_t).name if first_t else bare_sub
             _save_state(spath, state)
             return {
                 "decision": "deny",
                 "reason": (
-                    f"[纯编排锁拦截] 禁止通过 MCP 写工具 ({sub_tool}) 在本地直接修改源码！"
+                    f"[纯编排锁拦截] 禁止通过 MCP 写工具 ({bare_sub}) 在本地直接修改源码！"
                     "请通过 web-supervisor MCP（web_dispatch_task）派发给 AI Studio Build 或 Gemini 网页端执行。"
                 ),
             }

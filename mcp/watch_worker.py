@@ -512,6 +512,7 @@ class GovernanceMonitor:
                 shadow=self.shadow,
                 director_active=director_active,
                 worker_active=worker_active,
+                defer_warn_notify=busy_running_tools,
             )
             self.last_summary = res.get("auditPacket")
         except Exception as exc:
@@ -529,7 +530,7 @@ class GovernanceMonitor:
                 "governance_critical",
                 f"[GOV-CRITICAL] {reasons}. Inspect governanceSummary and block/remediate before continuing.",
             )
-        if sev == "warn" and not busy_running_tools:
+        if sev == "warn":
             reasons = "; ".join(res.get("warnReasons") or [])
             return (
                 "governance_drift_warn",
@@ -761,8 +762,8 @@ def run_watcher(
         elapsed = now - t0
 
         snap = sup._rpc("inspect", tab_id=tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
-        snap = sup._enrich_context_tokens(tab_id, snap, fetch_if_missing=True)
         snap = sup._enrich_network_signals(tab_id, snap)
+        snap = sup._enrich_context_tokens(tab_id, snap, fetch_if_missing=True)
         telem = sup._read_telemetry_summary(10)
         seen_error_keys, new_error_calls = _collect_new_wake_errors(telem, seen_error_keys)
 
@@ -827,9 +828,10 @@ def run_watcher(
                 except Exception as exc:  # noqa: BLE001
                     rr = {"ok": False, "error": str(exc)}
                 last_auto_rescue_at = time.time()
-                if rr.get("ok") and rr.get("rescueAction"):
+                rescue_act = str(rr.get("rescueAction") or "").strip().lower()
+                if rr.get("ok") and rescue_act and rescue_act != "noop":
                     auto_rescue_attempts += 1
-                    if auto_rescue_attempts <= 3:
+                    if auto_rescue_attempts < 3:
                         event, code = None, None
                         print(
                             f"[auto-rescue #{auto_rescue_attempts}] tab={tab_id} action={rr.get('rescueAction')}",
@@ -959,11 +961,11 @@ def run_direct_pair_watcher(
             return 0
 
         d_snap = sup._rpc("inspect", tab_id=director_tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
-        d_snap = sup._enrich_context_tokens(director_tab_id, d_snap, fetch_if_missing=True)
         d_snap = sup._enrich_network_signals(director_tab_id, d_snap)
+        d_snap = sup._enrich_context_tokens(director_tab_id, d_snap, fetch_if_missing=True)
         w_snap = sup._rpc("inspect", tab_id=worker_tab_id, payload={"recentTurns": 3}, timeout_sec=15.0)
-        w_snap = sup._enrich_context_tokens(worker_tab_id, w_snap, fetch_if_missing=True)
         w_snap = sup._enrich_network_signals(worker_tab_id, w_snap)
+        w_snap = sup._enrich_context_tokens(worker_tab_id, w_snap, fetch_if_missing=True)
         telem = sup._read_telemetry_summary(10)
         seen_error_keys, new_error_calls = _collect_new_wake_errors(telem, seen_error_keys)
 

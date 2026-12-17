@@ -33,6 +33,7 @@ if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
 import mode_state  # noqa: E402
+import token_ledger  # noqa: E402
 from .base import NetworkSignal, TransportSnapshot  # noqa: E402
 from .quota_policy import CooldownState, classify_quota_cooldown  # noqa: E402
 
@@ -50,8 +51,11 @@ def _append_telemetry_record(
     error: str,
     duration_ms: int,
     telemetry_path: Path | None = None,
+    resp_text_bytes: int = 0,
 ) -> None:
     """Append one standard telemetry JSONL line matching bridge/server.py & governance_probe.py schema."""
+    if os.environ.get("WEBCODEX_DISABLE_TELEMETRY", "").strip() == "1":
+        return
     target = telemetry_path or (mode_state.get_base_dir() / "tool-telemetry.jsonl")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -68,13 +72,20 @@ def _append_telemetry_record(
             for ch in arguments["changes"]:
                 if isinstance(ch, dict) and isinstance(ch.get("path"), str):
                     target_paths.append(ch["path"])
+        arg_bytes = len(json.dumps(arguments, ensure_ascii=False).encode("utf-8")) if isinstance(arguments, dict) else 0
         entry: dict[str, Any] = {
             "ts": mode_state._utc_now_iso(),
             "tool": tool_name,
             "duration_ms": int(duration_ms),
+            "gap_since_prev_ms": None,
             "status": status,
             "ok": ok,
+            "rpc_error_code": None,
             "error_summary": error[:240] if error else "",
+            "resp_text_bytes": int(resp_text_bytes),
+            "resp_image_count": 0,
+            "resp_image_bytes": 0,
+            "arg_bytes": arg_bytes,
             "target_paths": target_paths[:20],
             "arg_keys": sorted(arguments.keys()) if isinstance(arguments, dict) else [],
             "source": "openai_compat_api",
@@ -272,12 +283,14 @@ class OpenAICompatApiAdapter:
             check_fn = self._guard_write or (gguard_mod.check_write_allowed if gguard_mod else None)
             if check_fn is not None:
                 targets: list[str] = []
-                if isinstance(arguments.get("path"), str):
-                    targets.append(arguments["path"])
-                if isinstance(arguments.get("changes"), list):
-                    for ch in arguments["changes"]:
-                        if isinstance(ch, dict) and isinstance(ch.get("path"), str):
-                            targets.append(ch["path"])
+                for k in ("path", "file_path", "target_path", "relative_path"):
+                    if isinstance(arguments.get(k), str) and arguments[k].strip():
+                        targets.append(arguments[k])
+                for list_k in ("changes", "items"):
+                    if isinstance(arguments.get(list_k), list):
+                        for ch in arguments[list_k]:
+                            if isinstance(ch, dict) and isinstance(ch.get("path"), str):
+                                targets.append(ch["path"])
                 for t in targets:
                     res = check_fn(t)
                     if not res.get("allowed", True):
@@ -384,6 +397,7 @@ class OpenAICompatApiAdapter:
                 req_payload["tools"] = tools
             req_bytes = len(json.dumps(req_payload, ensure_ascii=False).encode("utf-8"))
 
+            api_t0 = time.monotonic()
             try:
                 status, resp_headers, raw_body = self._post_chat_completions(
                     base_url=base_url,
@@ -473,6 +487,23 @@ class OpenAICompatApiAdapter:
             usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
             if isinstance(usage.get("prompt_tokens"), int):
                 prompt_tokens = int(usage["prompt_tokens"])
+            if usage and os.environ.get("WEBCODEX_DISABLE_TELEMETRY", "").strip() != "1":
+                try:
+                    p_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+                    c_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+                    ledger_p = self._telemetry_path.parent / "token-ledger.jsonl" if self._telemetry_path else None
+                    token_ledger.record_api_turn(
+                        model=model,
+                        prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                        completion_tokens=int(usage.get("completion_tokens") or 0),
+                        cached_input_tokens=int(p_details.get("cached_tokens") or usage.get("cached_tokens") or 0),
+                        thoughts_tokens=int(c_details.get("reasoning_tokens") or usage.get("reasoning_tokens") or 0),
+                        duration_ms=int((time.monotonic() - api_t0) * 1000),
+                        channel_id=sid,
+                        ledger_path=ledger_p,
+                    )
+                except Exception:
+                    pass
 
             tool_calls = assistant_msg.get("tool_calls")
             content_text = str(assistant_msg.get("content") or "")
@@ -484,53 +515,75 @@ class OpenAICompatApiAdapter:
                     fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                     fn_name = str(fn_obj.get("name") or "").strip()
                     raw_args = fn_obj.get("arguments")
+                    args_parse_err = ""
                     try:
                         fn_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, dict) else {})
-                    except Exception:
+                        if not isinstance(fn_args, dict):
+                            args_parse_err = "tool_arguments_must_be_json_object"
+                            fn_args = {}
+                    except Exception as exc:
+                        args_parse_err = f"invalid_tool_arguments_json:{exc}"
                         fn_args = {}
 
                     t_start = time.monotonic()
-                    guard_res = self._run_governance_check(fn_name, fn_args)
-                    if not guard_res.get("allowed", True):
+                    if args_parse_err:
                         dur_ms = int((time.monotonic() - t_start) * 1000)
-                        err_msg = str(guard_res.get("error") or "governance_blocked")
+                        tool_out = {"ok": False, "error": args_parse_err}
                         _append_telemetry_record(
                             tool_name=fn_name,
                             arguments=fn_args,
                             ok=False,
-                            status="governance_blocked",
-                            error=err_msg,
+                            status="rpc_error",
+                            error=args_parse_err,
                             duration_ms=dur_ms,
                             telemetry_path=self._telemetry_path,
+                            resp_text_bytes=len(json.dumps(tool_out, ensure_ascii=False).encode("utf-8")),
                         )
-                        tool_out = {"ok": False, **guard_res}
                     else:
-                        try:
-                            tool_out = tool_executor(fn_name, fn_args)
+                        guard_res = self._run_governance_check(fn_name, fn_args)
+                        if not guard_res.get("allowed", True):
                             dur_ms = int((time.monotonic() - t_start) * 1000)
-                            ok_flag = bool(tool_out.get("ok", True)) if isinstance(tool_out, dict) else True
-                            err_msg = str(tool_out.get("error") or "") if isinstance(tool_out, dict) else ""
-                            _append_telemetry_record(
-                                tool_name=fn_name,
-                                arguments=fn_args,
-                                ok=ok_flag,
-                                status="ok" if ok_flag else "tool_error",
-                                error=err_msg,
-                                duration_ms=dur_ms,
-                                telemetry_path=self._telemetry_path,
-                            )
-                        except Exception as exc:
-                            dur_ms = int((time.monotonic() - t_start) * 1000)
+                            err_msg = str(guard_res.get("error") or "governance_blocked")
+                            tool_out = {"ok": False, **guard_res}
                             _append_telemetry_record(
                                 tool_name=fn_name,
                                 arguments=fn_args,
                                 ok=False,
-                                status="rpc_error",
-                                error=str(exc),
+                                status="governance_blocked",
+                                error=err_msg,
                                 duration_ms=dur_ms,
                                 telemetry_path=self._telemetry_path,
+                                resp_text_bytes=len(json.dumps(tool_out, ensure_ascii=False).encode("utf-8")),
                             )
-                            tool_out = {"ok": False, "error": str(exc)}
+                        else:
+                            try:
+                                tool_out = tool_executor(fn_name, fn_args)
+                                dur_ms = int((time.monotonic() - t_start) * 1000)
+                                ok_flag = bool(tool_out.get("ok", True)) if isinstance(tool_out, dict) else True
+                                err_msg = str(tool_out.get("error") or "") if isinstance(tool_out, dict) else ""
+                                _append_telemetry_record(
+                                    tool_name=fn_name,
+                                    arguments=fn_args,
+                                    ok=ok_flag,
+                                    status="ok" if ok_flag else "tool_error",
+                                    error=err_msg,
+                                    duration_ms=dur_ms,
+                                    telemetry_path=self._telemetry_path,
+                                    resp_text_bytes=len(json.dumps(tool_out, ensure_ascii=False).encode("utf-8")),
+                                )
+                            except Exception as exc:
+                                dur_ms = int((time.monotonic() - t_start) * 1000)
+                                tool_out = {"ok": False, "error": str(exc)}
+                                _append_telemetry_record(
+                                    tool_name=fn_name,
+                                    arguments=fn_args,
+                                    ok=False,
+                                    status="rpc_error",
+                                    error=str(exc),
+                                    duration_ms=dur_ms,
+                                    telemetry_path=self._telemetry_path,
+                                    resp_text_bytes=len(json.dumps(tool_out, ensure_ascii=False).encode("utf-8")),
+                                )
 
                     executed_tools.append({"id": tc_id, "name": fn_name, "result": tool_out})
                     messages.append(
@@ -577,9 +630,17 @@ class OpenAICompatApiAdapter:
         with self._lock:
             if len(messages) > MAX_SESSION_MESSAGES:
                 if messages and messages[0].get("role") == "system":
-                    messages = [messages[0], *messages[-(MAX_SESSION_MESSAGES - 1) :]]
+                    sys_msg = messages[0]
+                    tail = messages[-(MAX_SESSION_MESSAGES - 1) :]
+                    # Never leave orphaned role="tool" messages after system (prevents OpenAI HTTP 400)
+                    while tail and tail[0].get("role") == "tool":
+                        tail.pop(0)
+                    messages = [sys_msg, *tail]
                 else:
-                    messages = messages[-MAX_SESSION_MESSAGES:]
+                    tail = messages[-MAX_SESSION_MESSAGES:]
+                    while tail and tail[0].get("role") == "tool":
+                        tail.pop(0)
+                    messages = tail
             sess["messages"] = messages
             sess["turnCount"] = int(sess.get("turnCount") or 0) + 1
             sess["lastReply"] = final_reply

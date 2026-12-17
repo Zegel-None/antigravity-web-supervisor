@@ -72,12 +72,14 @@ class NetworkSignal:
     stream_completed_at: float = 0.0
     full_reply_len: int = 0
     event_seq: int = 0
+    page_seq: int = 0
+    bridge_seq: int = 0
     request_size_bytes: int = 0
     error_message: str = ""
     crashed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "source": self.source,
             "rpcMethod": self.rpc_method,
             "phase": self.phase,
@@ -94,6 +96,11 @@ class NetworkSignal:
             "errorMessage": self.error_message,
             "crashed": self.crashed,
         }
+        if self.page_seq > 0:
+            out["pageSeq"] = self.page_seq
+        if self.bridge_seq > 0:
+            out["bridgeSeq"] = self.bridge_seq
+        return out
 
 
 def _opt_epoch_sec(val: Any) -> float:
@@ -140,6 +147,8 @@ def parse_network_signal(raw: Any) -> NetworkSignal:
         stream_completed_at=_opt_epoch_sec(_pick("streamCompletedAt", "stream_completed_at")),
         full_reply_len=max(0, int(_opt_float(_pick("fullReplyLen", "full_reply_len"), 0.0))),
         event_seq=max(0, int(_opt_float(_pick("eventSeq", "event_seq"), 0.0))),
+        page_seq=max(0, int(_opt_float(_pick("pageSeq", "page_seq"), 0.0))),
+        bridge_seq=max(0, int(_opt_float(_pick("bridgeSeq", "bridge_seq"), 0.0))),
         request_size_bytes=max(0, int(_opt_float(_pick("requestSizeBytes", "request_size_bytes"), 0.0))),
         error_message=str(_pick("errorMessage", "error_message") or "").strip()[:320],
         crashed=bool(_pick("crashed") or False),
@@ -188,6 +197,8 @@ def merge_network_signals(primary: NetworkSignal, secondary: NetworkSignal) -> N
         stream_completed_at=max(primary.stream_completed_at, secondary.stream_completed_at),
         full_reply_len=max(primary.full_reply_len, secondary.full_reply_len),
         event_seq=max(primary.event_seq, secondary.event_seq),
+        page_seq=max(primary.page_seq, secondary.page_seq),
+        bridge_seq=max(primary.bridge_seq, secondary.bridge_seq),
         request_size_bytes=max(primary.request_size_bytes, secondary.request_size_bytes),
         error_message=error_message or secondary.error_message,
         crashed=crashed,

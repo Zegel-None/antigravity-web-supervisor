@@ -163,6 +163,9 @@ def test_native_tool_calling_with_governance_guard_and_telemetry() -> None:
             assert "git push" in lines[1].get("cmd_head", "")
             assert lines[2]["status"] == "ok"
             assert lines[2]["target_paths"] == ["src/app.py"]
+            # RT1: Canonical bridge-compatible numeric fields must be present (never missing/None)
+            for req_k in ("arg_bytes", "resp_text_bytes", "resp_image_count", "resp_image_bytes"):
+                assert isinstance(lines[2].get(req_k), int), (req_k, lines[2])
             # Verify governance_probe reads these telemetry rows identically to bridge/server.py
             import governance_probe as gprobe
 
@@ -310,21 +313,54 @@ def test_pending_tool_calls_returned_when_no_executor() -> None:
 
     srv, base_url = _start_mock_openai_server(_responder)
     try:
-        ad = OpenAICompatApiAdapter(
-            slot_configs={"api-noexec": {"adapter": "openai_compat_api", "baseUrl": base_url, "model": "m", "enabled": True}}
-        )
-        res = ad.dispatch("api-noexec", "inspect")
-        assert res["ok"] is True
-        assert len(res.get("pendingToolCalls") or []) == 1
-        assert res["pendingToolCalls"][0]["id"] == "tc-9"
+        with tempfile.TemporaryDirectory() as tmp:
+            telem_file = Path(tmp) / "tool-telemetry.jsonl"
+            ad = OpenAICompatApiAdapter(
+                slot_configs={"api-noexec": {"adapter": "openai_compat_api", "baseUrl": base_url, "model": "m", "enabled": True}},
+                telemetry_path=telem_file,
+            )
+            res = ad.dispatch("api-noexec", "inspect")
+            assert res["ok"] is True
+            assert len(res.get("pendingToolCalls") or []) == 1
+            assert res["pendingToolCalls"][0]["id"] == "tc-9"
 
-        # Regression Audit-B5: exhausting max_tool_rounds returns ok=False (max_tool_rounds_exceeded), not ok=True with empty reply
-        res_max = ad.dispatch(
-            "api-noexec",
-            "loop forever",
-            options={"maxToolRounds": 2, "toolExecutor": lambda _n, _a: {"ok": True}},
-        )
-        assert res_max["ok"] is False and "max_tool_rounds_exceeded" in res_max["error"]
+            # Regression Audit-B5: exhausting max_tool_rounds returns ok=False (max_tool_rounds_exceeded), not ok=True with empty reply
+            res_max = ad.dispatch(
+                "api-noexec",
+                "loop forever",
+                options={"maxToolRounds": 2, "toolExecutor": lambda _n, _a: {"ok": True}},
+            )
+            assert res_max["ok"] is False and "max_tool_rounds_exceeded" in res_max["error"]
+            assert telem_file.exists(), "Isolated telemetry file must capture tool calls without touching user home"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_session_trim_never_orphans_tool_message() -> None:
+    """Regression H18: MAX_SESSION_MESSAGES trimming never leaves role='tool' immediately after system."""
+    def _responder(_body: dict[str, Any]) -> tuple[int, dict[str, str], dict[str, Any]]:
+        return 200, {}, {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+    srv, base_url = _start_mock_openai_server(_responder)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            ad = OpenAICompatApiAdapter(
+                slot_configs={"api-trim": {"adapter": "openai_compat_api", "baseUrl": base_url, "model": "m", "enabled": True}},
+                telemetry_path=Path(tmp) / "t.jsonl",
+            )
+            # Pre-seed 180 messages so after adding user+assistant (182), naive slice -(119:) lands on role='tool'
+            msgs: list[dict[str, Any]] = [{"role": "system", "content": "sys"}]
+            for i in range(60):
+                msgs.append({"role": "user", "content": f"u{i}"})
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "f", "arguments": "{}"}}]})
+                msgs.append({"role": "tool", "tool_call_id": f"c{i}", "name": "f", "content": "ok"})
+            ad._sessions["api-trim"]["messages"] = msgs
+            res = ad.dispatch("api-trim", "final_q")
+            assert res["ok"] is True
+            kept = ad._sessions["api-trim"]["messages"]
+            assert kept[0]["role"] == "system"
+            assert kept[1]["role"] != "tool", f"Orphaned tool message after system: {kept[1]}"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -336,6 +372,7 @@ if __name__ == "__main__":
         test_429_and_two_strike_403_circuit_breaker_failover,
         test_pool_failover_from_broken_api_slot_back_to_browser_ext,
         test_pending_tool_calls_returned_when_no_executor,
+        test_session_trim_never_orphans_tool_message,
     ]
     for fn in tests:
         fn()

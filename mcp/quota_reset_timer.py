@@ -104,6 +104,7 @@ def _probe_once(tab_id: int, probe_timeout_sec: float, poll_sec: float) -> tuple
 
     before_turn = int(disp.get("beforeTurnCount") or before.get("turnCount") or 0)
     before_len = int(disp.get("beforeReplyLen") or before.get("lastReplyLen") or 0)
+    before_reply = str(before.get("lastAssistantReply") or before.get("lastReplyTail") or "").strip()
     deadline = time.time() + probe_timeout_sec
     last: dict[str, Any] = {}
     while time.time() < deadline:
@@ -117,8 +118,13 @@ def _probe_once(tab_id: int, probe_timeout_sec: float, poll_sec: float) -> tuple
             continue
         turn_now = int(last.get("turnCount") or 0)
         len_now = int(last.get("lastReplyLen") or 0)
+        last_role = str(last.get("lastTurnRole") or "").strip().lower()
         reply = str(last.get("lastAssistantReply") or last.get("lastReplyTail") or "")
-        if turn_now > before_turn or len_now != before_len:
+        # Never treat an unanswered user turn or whitespace jitter on an old reply as quota recovery (H15b)
+        if last_role == "user":
+            continue
+        reply_changed = bool(reply.strip()) and (reply.strip() != before_reply)
+        if turn_now > before_turn or (len_now != before_len and reply_changed):
             if _looks_like_quota_text(reply):
                 return "blocked", {"reason": "quota_reply_to_probe", "inspect": last}
             if reply.strip():
@@ -179,7 +185,8 @@ def main() -> int:
             return 2
         if start_dt.tzinfo is None:
             start_dt = start_dt.astimezone()
-        next_check = max(next_check, start_dt.timestamp())
+        # Honor explicit --start-at even when it falls within poll_sec (H15a)
+        next_check = max(t0, start_dt.timestamp())
     polls = 0
     while True:
         now = time.time()

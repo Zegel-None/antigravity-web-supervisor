@@ -24,32 +24,45 @@ if str(_THIS_DIR) not in sys.path:
 import governance_store as gs  # noqa: E402
 import mode_state  # noqa: E402
 
-# Match git global options including value-taking flags like `-C <path>`, `-c key=val`, `--git-dir <dir>`
-_GIT_GLOBAL_OPTS = r"(?:(?:-[Cc]\s+(?:\"[^\"]+\"|'[^']+'|\S+)|--(?:git-dir|work-tree|namespace)(?:=|\s+)(?:\"[^\"]+\"|'[^']+'|\S+)|-[^\s]+)\s+)*"
-_GIT_PUSH_RE = re.compile(rf"(?:^|[;&|]\s*)git(?:\.exe)?\s+{_GIT_GLOBAL_OPTS}push\b", re.IGNORECASE)
+# Match git global options including value-taking flags like `-C <path>`, `-c key="a b"`, `--git-dir <dir>`
+_GIT_GLOBAL_OPTS = (
+    r"(?:(?:"
+    r"-[Cc]\s+(?:[A-Za-z0-9._-]+=(?:\"[^\"]+\"|'[^']+'|\S+)|\"[^\"]+\"|'[^']+'|\S+)"
+    r"|--(?:git-dir|work-tree|namespace)(?:=|\s+)(?:\"[^\"]+\"|'[^']+'|\S+)"
+    r"|-[^\s]+"
+    r")\s+)*"
+)
+_GIT_BIN = r"""(?:"[^"\n;&|]*[/\\]git(?:\.exe)?"|'[^'\n;&|]*[/\\]git(?:\.exe)?'|(?:[^\s;&|"']*[/\\])?git(?:\.exe)?)"""
+_GIT_PUSH_RE = re.compile(
+    rf"(?:^|[;&|`(]\s*|\$\(\s*){_GIT_BIN}\s+{_GIT_GLOBAL_OPTS}push\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 _GIT_BRANCH_SWITCH_RE = re.compile(
-    rf"(?:^|[;&|]\s*)git(?:\.exe)?\s+{_GIT_GLOBAL_OPTS}(?:checkout|switch|merge)\b([^\n;&|]*)",
-    re.IGNORECASE,
+    rf"(?:^|[;&|`(]\s*|\$\(\s*){_GIT_BIN}\s+{_GIT_GLOBAL_OPTS}(?:checkout|switch|merge)\b([^\n;&|)]*)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 HOOK_MARKER_BEGIN = "# >>> WEB-SUPERVISOR-GOVERNANCE-GUARD >>>"
 HOOK_MARKER_END = "# <<< WEB-SUPERVISOR-GOVERNANCE-GUARD <<<"
 
 
-def _resolve_active_mission(mission_id: str | None = None) -> tuple[str, dict[str, Any]] | None:
+def _resolve_active_mission(mission_id: str | None = None) -> tuple[str, dict[str, Any] | None] | None:
     mid = str(mission_id or "").strip()
     if not mid:
         try:
-            mid = str(mode_state.load_mode_state().get("missionId") or "").strip()
+            st = mode_state.load_mode_state()
+            if st.get("corrupted"):
+                return ("__corrupted__", None)
+            mid = str(st.get("missionId") or "").strip()
         except Exception:
-            return None
+            return ("__corrupted__", None)
     if not mid:
         return None
     try:
         contract = gs.load_contract(mid)
         return mid, contract
     except Exception:
-        return None
+        return (mid, None)
 
 
 def check_write_allowed(target_path: str | Path, *, mission_id: str | None = None) -> dict[str, Any]:
@@ -58,6 +71,13 @@ def check_write_allowed(target_path: str | Path, *, mission_id: str | None = Non
     if active is None:
         return {"allowed": True, "missionId": ""}
     mid, contract = active
+    if contract is None:
+        return {
+            "allowed": False,
+            "missionId": "" if mid == "__corrupted__" else mid,
+            "error": "governance_state_corrupted_fail_closed",
+            "hint": "治理模式状态或任务契约无法读取，按 Fail-Closed 原则拒绝写入；请检查 supervisor-mode.json 与 contract.locked.json。",
+        }
 
     try:
         cand = Path(target_path).expanduser().resolve()
@@ -134,7 +154,16 @@ def check_shell_command_allowed(cmd_text: str, *, mission_id: str | None = None)
     mid, contract = active
     cmd = str(cmd_text or "").strip()
     if not cmd:
-        return {"allowed": True, "missionId": mid}
+        return {"allowed": True, "missionId": "" if mid == "__corrupted__" else mid}
+    if contract is None:
+        if _GIT_PUSH_RE.search(cmd):
+            return {
+                "allowed": False,
+                "missionId": "" if mid == "__corrupted__" else mid,
+                "error": "governance_state_corrupted_fail_closed",
+                "hint": "治理模式状态或任务契约无法读取，按 Fail-Closed 原则拦截 git push。",
+            }
+        return {"allowed": True, "missionId": "" if mid == "__corrupted__" else mid}
 
     if contract.get("forbidGitPush", True) and _GIT_PUSH_RE.search(cmd):
         return {

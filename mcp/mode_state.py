@@ -297,13 +297,15 @@ def advisory_file_lock(
     """Cross-process lightweight advisory lockfile for read-modify-write safety on Windows/POSIX."""
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(f".{target.name}.lock")
+    owner_token = f"{os.getpid()}:{time.time():.6f}:{os.urandom(4).hex()}".encode("ascii", errors="ignore")
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
     deadline = time.monotonic() + timeout_sec
     acquired = False
     while time.monotonic() < deadline:
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(str(lock_path), open_flags)
             try:
-                os.write(fd, f"{os.getpid()} {time.time():.3f}\n".encode("ascii", errors="ignore"))
+                os.write(fd, owner_token)
             finally:
                 os.close(fd)
             acquired = True
@@ -316,6 +318,9 @@ def advisory_file_lock(
             except OSError:
                 pass
             time.sleep(0.02)
+        except PermissionError:
+            # Transient Windows AV/unlink race; retry until deadline instead of breaking unlocked
+            time.sleep(0.02)
         except OSError:
             break
     if not acquired and fail_on_timeout:
@@ -325,7 +330,9 @@ def advisory_file_lock(
     finally:
         if acquired:
             try:
-                lock_path.unlink(missing_ok=True)
+                # Only unlink if we still own the lockfile (prevents deleting a newer holder's lock after stale steal)
+                if lock_path.exists() and lock_path.read_bytes().strip() == owner_token:
+                    lock_path.unlink(missing_ok=True)
             except OSError:
                 pass
 

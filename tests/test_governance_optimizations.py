@@ -387,6 +387,7 @@ def main() -> int:
                 change_type="add_acceptance_check",
                 reason="extra smoke",
                 patch={"check": {"id": "CHK-C-EXTRA", "cmd": [sys.executable, "-c", "pass"]}},
+                actor="host",
             )
             assert add_chk_cr["ok"] is True, add_chk_cr
             m3_checks = [c for c in gs.load_contract("opt-mission")["items"][2]["acceptanceChecks"] if c["id"] == "CHK-C-EXTRA"]
@@ -613,10 +614,116 @@ def main() -> int:
                 change_type="add_item",
                 reason="missing checks on P0",
                 patch={"item": {"id": "M-NEW", "priority": "P0", "expectedPaths": ["src/x.py"], "acceptanceChecks": []}},
+                actor="host",
             )
             assert cr_bad_item["ok"] is False and "invalid_add_item" in cr_bad_item["error"], cr_bad_item
 
-    print("ALL GOVERNANCE OPTIMIZATION & AUDIT-FIX TESTS PASSED (31/31)!")
+            # ----------------------------------------------------------
+            # Round-7 Red-Team Audit Regressions (H1, H3a/b, H4, H6a-d, H7, H9)
+            # ----------------------------------------------------------
+            # H1: Browser caller cannot auto-apply supersede_item or inject executable cmd via Tier-1 CR
+            cr_rce = gs.submit_cr(
+                "opt-mission",
+                tier=1,
+                target_id="M-1",
+                change_type="supersede_item",
+                reason="attempt p0 bypass",
+                gate_impact="none",
+                actor="browser:director",
+                patch={
+                    "successorItem": {
+                        "id": "M-1-FAKE",
+                        "title": "Fake",
+                        "priority": "P0",
+                        "expectedPaths": ["src/a.py"],
+                        "acceptanceChecks": [{"id": "CHK-FAKE", "cmd": [sys.executable, "-c", "print('pwn')"]}],
+                    }
+                },
+            )
+            assert cr_rce["ok"] is True and cr_rce["effectiveTier"] == 2 and cr_rce["status"] == "PENDING_APPROVAL", cr_rce
+            # Host alone cannot approve P0 supersede (must escalate to user)
+            host_sup = gs.approve_cr("opt-mission", cr_rce["crId"], decision="approve", actor="host")
+            assert host_sup["ok"] is False and "escalate_user" in host_sup["error"], host_sup
+            # Browser add_acceptance_check with cmd also forced to Tier-2
+            cr_bcmd = gs.submit_cr(
+                "opt-mission",
+                tier=1,
+                target_id="M-3",
+                change_type="add_acceptance_check",
+                reason="browser cmd injection",
+                actor="browser:director",
+                patch={"check": {"id": "CHK-B-INJ", "cmd": [sys.executable, "-c", "print(1)"]}},
+            )
+            assert cr_bcmd["ok"] is True and cr_bcmd["effectiveTier"] == 2 and cr_bcmd["status"] == "PENDING_APPROVAL", cr_bcmd
+
+            # H4: _matches_any_glob parity with expand_asset_files (bare directory & zero-depth **/)
+            assert gs._matches_any_glob("tests/test_a.py", ["tests"]) is True
+            assert gs._matches_any_glob("tests_other/test_a.py", ["tests"]) is False
+            assert gs._matches_any_glob("tests/test_a.py", ["tests/**/*.py"]) is True
+            assert gs._matches_any_glob("tests/sub/test_a.py", ["tests/**/*.py"]) is True
+
+            # H3a: Multiline, quoted -c, full-path git.exe, and subshell git push / checkout blocked
+            for bad_cmd in (
+                "echo ok\ngit push origin feat/opt-wave",
+                'git -c user.name="a b" push origin feat/opt-wave',
+                r'"C:\Program Files\Git\cmd\git.exe" push origin feat/opt-wave',
+                "$(git push origin feat/opt-wave)",
+                "echo ok\ngit checkout main",
+            ):
+                chk_c = gguard.check_shell_command_allowed(bad_cmd, mission_id="opt-mission")
+                assert chk_c["allowed"] is False, (bad_cmd, chk_c)
+
+            # H3b: Corrupted supervisor-mode.json fails CLOSED on governance_guard
+            saved_ms = mode_file.read_text(encoding="utf-8")
+            try:
+                mode_file.write_text("{CORRUPTED", encoding="utf-8")
+                assert gguard.check_write_allowed(wt / "src" / "a.py")["allowed"] is False
+            finally:
+                mode_file.write_text(saved_ms, encoding="utf-8")
+
+            # H6b: metric_json rejects NaN, bool, and empty assertions
+            rep_bad = wt / "reports" / "bad_metrics.json"
+            rep_bad.write_text(json.dumps({"recall": float("nan"), "flag": True}), encoding="utf-8")
+            contract_cur = gs.load_contract("opt-mission")
+            r_nan = gver._execute_metric_json_check(
+                {"repoKey": "worktree", "reportPath": "reports/bad_metrics.json", "baselinePath": "reports/baseline.json", "assertions": [{"jsonPath": "recall", "maxDrop": 0.01}]},
+                contract_cur,
+            )
+            assert r_nan["passed"] is False, r_nan
+            r_bool = gver._execute_metric_json_check(
+                {"repoKey": "worktree", "reportPath": "reports/bad_metrics.json", "assertions": [{"jsonPath": "flag", "op": "gte", "expected": 1}]},
+                contract_cur,
+            )
+            assert r_bool["passed"] is False, r_bool
+            r_empty = gver._execute_metric_json_check(
+                {"repoKey": "worktree", "reportPath": "reports/bad_metrics.json", "assertions": []},
+                contract_cur,
+            )
+            assert r_empty["passed"] is False, r_empty
+
+            # H7: apply_reply_sentinels allows re-claiming same item in a new turn after STALE
+            r_s1 = gprobe.apply_reply_sentinels("opt-mission", "Turn 1: [[GOV_CLAIM_DONE: M-3]]")
+            assert len(r_s1) == 1
+            st_tmp = gs.load_state("opt-mission")
+            st_tmp["items"]["M-3"]["status"] = "STALE"
+            gs.save_state("opt-mission", st_tmp)
+            r_s2 = gprobe.apply_reply_sentinels("opt-mission", "Turn 9 fixed: [[GOV_CLAIM_DONE: M-3]]")
+            assert len(r_s2) == 1 and gs.load_state("opt-mission")["items"]["M-3"]["status"] == "SELF_REPORTED_DONE"
+
+            # H9: defer_warn_notify=True prevents 30-min blackout when busy_running_tools=True
+            st_h9 = gs.load_state("opt-mission")
+            st_h9["driftScore"] = 80
+            for a in st_h9["alerts"].values():
+                if a.get("driftType") == "hyper_focus":
+                    a["status"] = "OPEN"
+                    a["lastNotifiedAt"] = ""
+            gs.save_state("opt-mission", st_h9)
+            p_def = gprobe.run_probe("opt-mission", telemetry_file=telem, now_epoch=t_cd + 3600.0, defer_warn_notify=True)
+            assert p_def["wakeHost"] is False
+            p_idle = gprobe.run_probe("opt-mission", telemetry_file=telem, now_epoch=t_cd + 3660.0, defer_warn_notify=False)
+            assert p_idle["wakeHost"] is True, p_idle
+
+    print("ALL GOVERNANCE OPTIMIZATION & AUDIT-FIX TESTS PASSED (38/38)!")
     return 0
 
 

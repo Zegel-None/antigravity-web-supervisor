@@ -156,22 +156,39 @@ def rel_posix_under(candidate: str | Path, root: str | Path) -> str:
 
 def _matches_any_glob(rel_posix: str, globs: tuple[str, ...] | list[str]) -> bool:
     rel = _to_posix_rel(rel_posix)
-    parts = rel.split("/")
+    rel_cmp = rel.lower() if os.name == "nt" else rel
+    parts = rel_cmp.split("/")
     for pattern in globs:
         pat = _to_posix_rel(pattern)
         if not pat:
+            continue
+        pat_cmp = pat.lower() if os.name == "nt" else pat
+        has_magic = any(ch in pat for ch in ("*", "?", "["))
+        if not has_magic:
+            # Parity with expand_asset_files: bare directory paths protect every file beneath them
+            if rel_cmp == pat_cmp or rel_cmp.startswith(pat_cmp + "/"):
+                return True
             continue
         if fnmatch.fnmatch(rel, pat):
             return True
         if pat.startswith("**/") and fnmatch.fnmatch(rel, pat[3:]):
             return True
+        # Parity with Path.glob: `/**/` also matches zero intermediate directories
+        if "/**/" in pat:
+            collapsed = pat
+            while "/**/" in collapsed:
+                collapsed = collapsed.replace("/**/", "/", 1)
+                if fnmatch.fnmatch(rel, collapsed):
+                    return True
+                if collapsed.startswith("**/") and fnmatch.fnmatch(rel, collapsed[3:]):
+                    return True
         if pat.endswith("/**"):
-            prefix = pat[:-3].rstrip("/")
+            prefix = pat_cmp[:-3].rstrip("/")
             if prefix.startswith("**/"):
                 sub = prefix[3:]
                 if sub in parts:
                     return True
-            elif rel == prefix or rel.startswith(prefix + "/"):
+            elif rel_cmp == prefix or rel_cmp.startswith(prefix + "/"):
                 return True
     return False
 
@@ -1006,6 +1023,7 @@ def submit_cr(
 
         protected_ids = {pa["id"] for pa in contract.get("protectedAssets") or []}
         redline_ids = {rl["id"] for rl in contract.get("hardRedLines") or []}
+        items_by_id = {it["id"]: it for it in contract.get("items") or []}
         touches_protected = (
             target_id in protected_ids
             or change_type in ("modify_protected_asset", "update_protected_baseline")
@@ -1013,10 +1031,26 @@ def submit_cr(
         )
         touches_redline = target_id in redline_ids or change_type in ("modify_redline", "remove_redline")
         deletes_item = change_type in ("delete_item", "remove_acceptance_check")
+        supersedes_item = change_type == "supersede_item"
+        supersedes_p0 = supersedes_item and (items_by_id.get(target_id) or {}).get("priority") == "P0"
+
+        # Untrusted callers (browser/sentinel) may NEVER auto-apply executable acceptance checks
+        # or supersede locked items into contract.locked.json without Host/User approval (H1 RCE/bypass guard).
+        actor_low = str(actor or "").strip().lower()
+        untrusted_actor = actor_low.startswith(("browser:", "sentinel:")) or actor_low in ("browser", "sentinel")
+        introduces_checks = False
+        if change_type == "add_acceptance_check":
+            introduces_checks = True
+        elif change_type == "add_item":
+            new_it = patch_obj.get("item")
+            introduces_checks = isinstance(new_it, dict) and bool(new_it.get("acceptanceChecks"))
+        elif supersedes_item:
+            introduces_checks = True
+        browser_cmd_escalation = untrusted_actor and introduces_checks
 
         # Enforce Tier escalation if caller tried to smuggle a Tier-2 change as Tier-1
         effective_tier = tier_int
-        if gi == "relaxed" or touches_protected or touches_redline or deletes_item:
+        if gi == "relaxed" or touches_protected or touches_redline or deletes_item or supersedes_item or browser_cmd_escalation:
             effective_tier = 2
 
         cr_num = len(state["changeRequests"]) + 1
@@ -1032,6 +1066,8 @@ def submit_cr(
             "gateImpact": gi,
             "touchesProtected": touches_protected,
             "touchesRedLine": touches_redline,
+            "supersedesP0": supersedes_p0,
+            "introducesChecks": introduces_checks,
             "callerRole": caller_role,
             "actor": actor,
             "status": "PENDING_APPROVAL",
@@ -1245,14 +1281,14 @@ def approve_cr(
         if cr.get("status") in ("APPROVED_T1", "APPROVED_T2", "REJECTED"):
             return {"ok": False, "error": f"cr_already_finalized:{cr_id}:{cr.get('status')}"}
 
-        # Hard architectural guard: Host cannot unilaterally relax gates or weaken red lines
-        if dec == "approve" and (cr["gateImpact"] == "relaxed" or cr["touchesRedLine"]):
+        # Hard architectural guard: Host cannot unilaterally relax gates, weaken red lines, or supersede P0 items
+        if dec == "approve" and (cr["gateImpact"] == "relaxed" or cr["touchesRedLine"] or cr.get("supersedesP0")):
             if actor != "user":
                 return {
                     "ok": False,
                     "error": "host_cannot_approve_gate_relaxation_escalate_user",
                     "crId": cr_id,
-                    "hint": "降低验收门槛或修改硬红线的 CR 禁止 Host 单方批准，必须由甲方（actor='user'）确认。",
+                    "hint": "降低验收门槛、修改硬红线或替换 P0 项的 CR 禁止 Host 单方批准，必须由甲方（actor='user'）确认。",
                 }
 
         cr["reviewedBy"] = actor
@@ -1323,6 +1359,12 @@ def approve_cr(
                 )
                 if not still_open:
                     state["missionGateStatus"] = "ACTIVE"
+
+        # Apply deferred Tier-1-shaped contract mutations (e.g. browser-proposed supersede_item / add_acceptance_check / add_item)
+        if cr.get("changeType") in ("supersede_item", "add_item", "add_acceptance_check", "add_expected_paths", "update_budget", "reorder_depends") and cr.get("patch"):
+            apply_err = _apply_tier1_patch(contract, state, str(cr.get("targetId") or ""), str(cr.get("changeType") or ""), dict(cr.get("patch") or {}))
+            if apply_err:
+                return {"ok": False, "error": apply_err, "crId": cr_id}
 
         contract["contractRevision"] = int(contract["contractRevision"]) + 1
         state["contractRevision"] = contract["contractRevision"]

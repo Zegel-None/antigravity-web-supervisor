@@ -183,15 +183,18 @@ class CooldownState:
     def rejects_request(self, request_size_bytes: int, now_utc: datetime.datetime | None = None) -> bool:
         """Return True if this cooldown blocks a request of `request_size_bytes`.
 
-        For `plan`/`daily` limits with a recorded `rejected_size_bytes`, requests strictly
-        smaller than `rejected_size_bytes` are allowed to probe through (matching AIStudio2API's
-        `RequestQuotaCooldown` fallback semantics), while unknown size (`<= 0`) fails safe.
+        For `plan`/`daily` limits with an active `rejected_size_bytes` window (`rejected_until`),
+        requests strictly smaller than `rejected_size_bytes` are allowed to probe through
+        (matching AIStudio2API's `RequestQuotaCooldown` fallback semantics), while unknown size (`<= 0`)
+        or expired size-rejection windows fail safe to blocking until `until`.
         """
         cur = (now_utc or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
         if not self.active(cur):
             return False
         if self.is_request_quota_kind() and self.rejected_size_bytes > 0 and request_size_bytes > 0:
-            return request_size_bytes >= self.rejected_size_bytes
+            rej_until = _parse_iso(self.rejected_until)
+            if rej_until is None or cur < rej_until:
+                return request_size_bytes >= self.rejected_size_bytes
         return True
 
     def to_dict(self) -> dict[str, Any]:

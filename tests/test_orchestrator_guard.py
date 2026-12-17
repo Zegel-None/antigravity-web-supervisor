@@ -176,7 +176,19 @@ def main() -> None:
         })
         assert r_subexpr.get("decision") == "deny", f"Subexpression bypass must be denied, got {r_subexpr}"
 
-    print("ALL ORCHESTRATOR GUARD TESTS PASSED (17/17)!")
+        # 18. WebCodex patch_file & edit_project_files via call_mcp_tool MUST be denied in orchestrator mode (H3c)
+        r_patch = invoke({
+            "hookEventName": "PreToolUse", "conversationId": "c", "artifactDirectoryPath": art_c,
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "webcodex", "ToolName": "patch_file", "Arguments": {"project": "~p1", "path": "src/app.py"}}},
+        })
+        assert r_patch.get("decision") == "deny", f"patch_file must be denied in orchestrator mode, got {r_patch}"
+        r_epf = invoke({
+            "hookEventName": "PreToolUse", "conversationId": "c", "artifactDirectoryPath": art_c,
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "webcodex", "ToolName": "edit_project_files", "Arguments": {"project": "~p1", "changes": [{"path": "src/app.py"}]}}},
+        })
+        assert r_epf.get("decision") == "deny", f"edit_project_files must be denied in orchestrator mode, got {r_epf}"
+
+    print("ALL ORCHESTRATOR GUARD TESTS PASSED (18/18)!")
 
 
 if __name__ == "__main__":

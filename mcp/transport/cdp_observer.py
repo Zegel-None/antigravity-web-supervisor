@@ -434,6 +434,13 @@ class CdpTabObserver:
                     self._crashed = False
                 return
 
+            if method == "Page.navigatedWithinDocument":
+                # Keep observer URL synchronized across SPA pushState routes (e.g. /app -> /app/<id>) without clearing rings
+                new_url = str(params.get("url") or "").strip()
+                if new_url:
+                    self.url = new_url
+                return
+
             if method == "Runtime.exceptionThrown":
                 details = params.get("exceptionDetails") if isinstance(params.get("exceptionDetails"), dict) else {}
                 exc_obj = details.get("exception") if isinstance(details.get("exception"), dict) else {}

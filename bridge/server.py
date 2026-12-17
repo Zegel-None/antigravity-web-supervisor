@@ -42,10 +42,6 @@ except ImportError:
     Image = None  # type: ignore[assignment]
     ImageOps = None  # type: ignore[assignment]
 
-_CUSTOM_BASE_DIR = (os.environ.get("MCP_SUPERASSISTANT_DIR") or "").strip()
-LOG_DIR = Path(_CUSTOM_BASE_DIR).expanduser() if _CUSTOM_BASE_DIR else (Path.home() / "mcp-superassistant")
-LOG_FILE = LOG_DIR / "webcodex-media-facade.log"
-TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
 TELEMETRY_MAX_BYTES = 20 * 1024 * 1024
 
 _telemetry_lock = threading.Lock()
@@ -53,24 +49,49 @@ _last_call_ts: float | None = None
 
 ATP_BRIDGE_HOST = os.environ.get("ATP_BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
 ATP_BRIDGE_PORT = int(os.environ.get("ATP_BRIDGE_PORT", "17755") or "17755")
-SUPERVISOR_TOKEN_FILE = LOG_DIR / "supervisor-bridge.token"
+_token_lock = threading.Lock()
+_cached_supervisor_token: tuple[str, str] | None = None  # (token_file_str, token_value)
 
 
-def _load_or_create_supervisor_token() -> str:
-    try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        if SUPERVISOR_TOKEN_FILE.exists():
-            tok = SUPERVISOR_TOKEN_FILE.read_text(encoding="utf-8", errors="replace").strip()
-            if len(tok) >= 24:
-                return tok
-        tok = secrets.token_hex(24)
-        SUPERVISOR_TOKEN_FILE.write_text(tok, encoding="utf-8")
-        return tok
-    except Exception:
-        return secrets.token_hex(24)
+def _get_log_dir() -> Path:
+    custom = (os.environ.get("MCP_SUPERASSISTANT_DIR") or "").strip()
+    return Path(custom).expanduser() if custom else (Path.home() / "mcp-superassistant")
 
 
-SUPERVISOR_BRIDGE_TOKEN = _load_or_create_supervisor_token()
+def _get_log_file() -> Path:
+    return _get_log_dir() / "webcodex-media-facade.log"
+
+
+def _get_telemetry_file() -> Path:
+    return _get_log_dir() / "tool-telemetry.jsonl"
+
+
+def _get_supervisor_token_file() -> Path:
+    return _get_log_dir() / "supervisor-bridge.token"
+
+
+def _get_supervisor_bridge_token() -> str:
+    global _cached_supervisor_token
+    tok_file = _get_supervisor_token_file()
+    tok_key = str(tok_file)
+    with _token_lock:
+        if _cached_supervisor_token is not None and _cached_supervisor_token[0] == tok_key:
+            return _cached_supervisor_token[1]
+        try:
+            tok_file.parent.mkdir(parents=True, exist_ok=True)
+            if tok_file.exists():
+                tok = tok_file.read_text(encoding="utf-8", errors="replace").strip()
+                if len(tok) >= 24:
+                    _cached_supervisor_token = (tok_key, tok)
+                    return tok
+            tok = secrets.token_hex(24)
+            tok_file.write_text(tok, encoding="utf-8")
+            _cached_supervisor_token = (tok_key, tok)
+            return tok
+        except Exception:
+            tok = secrets.token_hex(24)
+            _cached_supervisor_token = (tok_key, tok)
+            return tok
 
 _atp_lock = threading.Lock()
 _atp_sse_clients: list[queue.Queue[str | None]] = []
@@ -102,16 +123,27 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
         def log_message(self, format: str, *args: Any) -> None:
             logger.debug("[ATP-BRIDGE] " + format, *args)
 
+        def _has_explicit_extension_origin(self) -> bool:
+            origin = str(self.headers.get("Origin") or "").strip()
+            if not origin:
+                return False
+            low = origin.lower()
+            return low.startswith("chrome-extension://") or low.startswith("extension://") or low.startswith("moz-extension://")
+
         def _is_extension_origin(self) -> bool:
             origin = str(self.headers.get("Origin") or "").strip()
             if not origin:
                 return True
-            low = origin.lower()
-            return low.startswith("chrome-extension://") or low.startswith("extension://") or low.startswith("moz-extension://")
+            return self._has_explicit_extension_origin()
+
+        def _has_valid_supervisor_token(self) -> bool:
+            got = str(self.headers.get("X-Supervisor-Token") or "").strip()
+            expected = _get_supervisor_bridge_token()
+            return bool(got and expected and secrets.compare_digest(got, expected))
 
         def _send_cors_headers(self) -> None:
             origin = str(self.headers.get("Origin") or "").strip()
-            if origin and self._is_extension_origin():
+            if origin and self._has_explicit_extension_origin():
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -141,13 +173,21 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
             parsed = json.loads(data.decode("utf-8", errors="replace"))
             return parsed if isinstance(parsed, dict) else {}
 
-        def _check_supervisor_auth(self, require_token: bool = False) -> bool:
+        def _check_supervisor_auth(
+            self,
+            require_token: bool = False,
+            *,
+            require_token_or_ext_origin: bool = False,
+        ) -> bool:
             if not self._is_extension_origin():
                 self._send_json(403, {"ok": False, "error": "forbidden_origin"})
                 return False
             if require_token:
-                got = str(self.headers.get("X-Supervisor-Token") or "").strip()
-                if not got or not secrets.compare_digest(got, SUPERVISOR_BRIDGE_TOKEN):
+                if not self._has_valid_supervisor_token():
+                    self._send_json(401, {"ok": False, "error": "unauthorized_supervisor_token"})
+                    return False
+            elif require_token_or_ext_origin:
+                if not (self._has_valid_supervisor_token() or self._has_explicit_extension_origin()):
                     self._send_json(401, {"ok": False, "error": "unauthorized_supervisor_token"})
                     return False
             return True
@@ -293,7 +333,7 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 return
 
             if path_only == "/supervisor/net_events":
-                if not self._check_supervisor_auth(require_token=False):
+                if not self._check_supervisor_auth(require_token_or_ext_origin=True):
                     return
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 raw_tid = (qs.get("tabId") or [""])[0].strip()
@@ -306,7 +346,7 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                     if raw_tid.isdigit():
                         tid = int(raw_tid)
                         ring = _sup_net_events.get(tid)
-                        events = [ev for ev in (ring or []) if int(ev.get("eventSeq") or 0) > since_seq]
+                        events = [ev for ev in (ring or []) if int(ev.get("bridgeSeq") or ev.get("eventSeq") or 0) > since_seq]
                         latest_sig = dict(_sup_net_signals.get(tid) or {})
                         cur_seq = int(_sup_net_seq.get(tid, 0))
                         self._send_json(
@@ -324,8 +364,34 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 self._send_json(200, {"ok": True, "signals": all_sigs})
                 return
 
+            if path_only == "/supervisor/token_stats":
+                if not self._check_supervisor_auth(require_token=True):
+                    return
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                since_ts = (qs.get("since") or [""])[0].strip()
+                raw_min = (qs.get("since_min") or [""])[0].strip()
+                raw_tid = (qs.get("tab_id") or qs.get("tabId") or [""])[0].strip()
+                raw_rec = (qs.get("recent") or ["15"])[0].strip()
+                since_min_v: float | None = None
+                if raw_min:
+                    try:
+                        fv = float(raw_min)
+                        if math.isfinite(fv) and fv > 0:
+                            since_min_v = fv
+                    except ValueError:
+                        since_min_v = None
+                tab_id_v: int | None = int(raw_tid) if raw_tid.isdigit() else None
+                recent_v = int(raw_rec) if raw_rec.isdigit() else 15
+                tl = _load_token_ledger()
+                if tl is None:
+                    self._send_json(503, {"ok": False, "error": "token_ledger_unavailable"})
+                    return
+                stats = tl.summarize_ledger(since_ts=since_ts, since_min=since_min_v, tab_id=tab_id_v, recent=recent_v)
+                self._send_json(200, stats)
+                return
+
             if path_only == "/supervisor/full_reply":
-                if not self._check_supervisor_auth(require_token=False):
+                if not self._check_supervisor_auth(require_token=True):
                     return
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 raw_tid = (qs.get("tabId") or [""])[0].strip()
@@ -407,6 +473,8 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 return
 
             if path_only == "/atp/inject":
+                if not self._check_supervisor_auth(require_token=True):
+                    return
                 text = str(body.get("text") or "").strip()
                 if not text:
                     self._send_json(400, {"ok": False, "error": "empty_text"})
@@ -464,7 +532,7 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 return
 
             if path_only == "/supervisor/heartbeat":
-                if not self._check_supervisor_auth(require_token=False):
+                if not self._check_supervisor_auth(require_token_or_ext_origin=True):
                     return
                 tab_id = body.get("tabId")
                 now_ts = time.time()
@@ -486,7 +554,7 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 return
 
             if path_only == "/supervisor/net_event":
-                if not self._check_supervisor_auth(require_token=False):
+                if not self._check_supervisor_auth(require_token_or_ext_origin=True):
                     return
                 tab_id = body.get("tabId")
                 if not isinstance(tab_id, int) or isinstance(tab_id, bool) or tab_id <= 0:
@@ -495,10 +563,18 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 now_ts = time.time()
                 sig = body.get("signal") if isinstance(body.get("signal"), dict) else {}
                 full_reply = body.get("fullReplyText")
+                sig_phase = str(sig.get("phase") or "")
+                tab_site = ""
                 with _atp_lock:
                     _atp_ext_last_seen = now_ts
+                    for t_rec in _atp_tabs:
+                        if isinstance(t_rec, dict) and t_rec.get("tabId") == tab_id:
+                            tab_site = str(t_rec.get("site") or "")
+                            break
                     prev_seq = int(_sup_net_seq.get(tab_id, 0))
-                    raw_seq = sig.get("eventSeq") if sig.get("eventSeq") is not None else body.get("eventSeq")
+                    raw_seq = body.get("bridgeSeq") if body.get("bridgeSeq") is not None else (
+                        sig.get("eventSeq") if sig.get("eventSeq") is not None else body.get("eventSeq")
+                    )
                     inc_seq = 0
                     if raw_seq is not None and not isinstance(raw_seq, bool):
                         try:
@@ -509,9 +585,23 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                     _sup_net_seq[tab_id] = next_seq
 
                     norm_sig = dict(sig)
+                    # Preserve origin pageSeq unmodified (RT2 fix); expose bridgeSeq as monotonic bridge cursor
+                    if "pageSeq" not in norm_sig and sig.get("eventSeq") is not None and not isinstance(sig.get("eventSeq"), bool):
+                        try:
+                            norm_sig["pageSeq"] = max(0, int(sig["eventSeq"]))
+                        except (TypeError, ValueError):
+                            pass
+                    norm_sig["bridgeSeq"] = next_seq
                     norm_sig["eventSeq"] = next_seq
                     norm_sig["updatedAt"] = now_ts
-                    _sup_net_signals[tab_id] = norm_sig
+                    if sig_phase == "usage_update":
+                        # Do not overwrite active streaming/idle phase with a delayed usage_update refresh,
+                        # and NEVER mutate cur_sig in-place because ring buffer holds the same dict reference (R2-H9).
+                        cur_sig = _sup_net_signals.get(tab_id)
+                        if isinstance(cur_sig, dict) and isinstance(sig.get("usage"), dict):
+                            _sup_net_signals[tab_id] = {**cur_sig, "usage": sig["usage"], "updatedAt": now_ts}
+                    else:
+                        _sup_net_signals[tab_id] = norm_sig
 
                     ring = _sup_net_events.get(tab_id)
                     if ring is None:
@@ -527,6 +617,7 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                             "truncated": len(full_reply) > _SUP_FULL_REPLY_MAX_CHARS,
                             "source": str(body.get("replySource") or sig.get("source") or "main_tap"),
                             "rpcMethod": str(sig.get("rpcMethod") or ""),
+                            "bridgeSeq": next_seq,
                             "eventSeq": next_seq,
                             "updatedAt": now_ts,
                         }
@@ -537,11 +628,32 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         _sup_net_events.pop(k, None)
                         _sup_net_seq.pop(k, None)
                         _sup_full_replies.pop(k, None)
-                self._send_json(200, {"ok": True, "tabId": tab_id, "eventSeq": next_seq})
+                if sig_phase in ("completed", "usage_update") and os.environ.get("WEBCODEX_DISABLE_TELEMETRY", "").strip() != "1":
+                    tl = _load_token_ledger()
+                    if tl is not None:
+                        try:
+                            _to_int = getattr(tl, "_to_nonneg_int", lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and v > 0 else 0)
+                            tl.record_model_turn(
+                                tab_id=tab_id,
+                                site=tab_site,
+                                rpc_method=str(sig.get("rpcMethod") or ""),
+                                model=str(sig.get("model") or ""),
+                                usage=sig.get("usage") if isinstance(sig.get("usage"), dict) else None,
+                                phase=sig_phase,
+                                request_bytes=_to_int(sig.get("requestSizeBytes")),
+                                response_bytes=_to_int(sig.get("bytesReceived")),
+                                thought_chars=_to_int(sig.get("thoughtChars")),
+                                reply_chars=_to_int(sig.get("replyChars")),
+                                duration_ms=_to_int(sig.get("durationMs")),
+                                stream_id=_to_int(sig.get("streamId")),
+                            )
+                        except Exception:
+                            pass
+                self._send_json(200, {"ok": True, "tabId": tab_id, "bridgeSeq": next_seq, "eventSeq": next_seq})
                 return
 
             if path_only == "/supervisor/ack":
-                if not self._check_supervisor_auth(require_token=False):
+                if not self._check_supervisor_auth(require_token_or_ext_origin=True):
                     return
                 req_id = str(body.get("requestId") or "").strip()
                 with _atp_lock:
@@ -561,10 +673,12 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 if not action:
                     self._send_json(400, {"ok": False, "error": "missing_action"})
                     return
-                # Clear stale error signals, reply cache & read_files dedup cache on reload / session reset
+                # Clear stale error signals, reply cache & read_files dedup cache on reload / session reset / cross-tab dispatch (R2-H5)
                 rpc_tid = body.get("tabId")
-                if action in ("reload_worker", "new_session", "new_app") and isinstance(rpc_tid, int) and not isinstance(rpc_tid, bool) and rpc_tid > 0:
+                if action in ("reload_worker", "reload", "reload_extension", "new_session", "new_app", "open_worker"):
                     _clear_read_files_dedup_cache()
+                elif action in ("dispatch", "nudge"):
+                    _clear_default_read_files_dedup_cache()
                 if action in ("reload_worker", "new_session", "new_app", "dispatch") and isinstance(rpc_tid, int) and not isinstance(rpc_tid, bool) and rpc_tid > 0:
                     with _atp_lock:
                         cur_sig = _sup_net_signals.get(rpc_tid)
@@ -691,6 +805,33 @@ def _summarize_tool_call(tool_name: str, arguments: dict[str, Any]) -> dict[str,
     return info
 
 
+_TOKEN_LEDGER_MOD: Any = None
+_TOKEN_LEDGER_CHECKED = False
+
+
+def _load_token_ledger() -> Any:
+    global _TOKEN_LEDGER_MOD, _TOKEN_LEDGER_CHECKED
+    if _TOKEN_LEDGER_CHECKED:
+        return _TOKEN_LEDGER_MOD
+    _TOKEN_LEDGER_CHECKED = True
+    mcp_candidates = [
+        Path(__file__).resolve().parent.parent / "mcp",
+        Path(os.environ.get("WEB_SUPERVISOR_REPO_DIR", "") or "") / "mcp",
+        Path(r"D:\Agent-Studio\antigravity-web-supervisor\mcp"),
+    ]
+    for cand in mcp_candidates:
+        if cand.is_dir() and (cand / "token_ledger.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
+    try:
+        import token_ledger as tl  # type: ignore[import-not-found]
+        _TOKEN_LEDGER_MOD = tl
+    except Exception:
+        _TOKEN_LEDGER_MOD = None
+    return _TOKEN_LEDGER_MOD
+
+
 def _write_telemetry(tool_name: str, arguments: dict[str, Any], rpc_resp: dict[str, Any], duration_ms: int) -> None:
     global _last_call_ts
     now = time.time()
@@ -704,6 +845,8 @@ def _write_telemetry(tool_name: str, arguments: dict[str, Any], rpc_resp: dict[s
         resp_text_bytes = 0
         resp_image_count = 0
         resp_image_bytes = 0
+        dedup_hit = False
+        dedup_saved_bytes = 0
 
         if "error" in rpc_resp and isinstance(rpc_resp["error"], dict):
             status = "rpc_error"
@@ -723,10 +866,30 @@ def _write_telemetry(tool_name: str, arguments: dict[str, Any], rpc_resp: dict[s
                         resp_text_bytes += len(t.encode("utf-8"))
                         if status == "tool_error" and not error_summary:
                             error_summary = t.replace("\n", " ")[:240]
+                        if tool_name == "read_files" and '"dedup_unchanged"' in t:
+                            try:
+                                parsed_stub = json.loads(t)
+                                if isinstance(parsed_stub, dict) and parsed_stub.get("dedup_unchanged"):
+                                    dedup_hit = True
+                                    dedup_saved_bytes = int(parsed_stub.get("saved_bytes") or 0)
+                            except Exception:
+                                pass
                     elif itype == "image" and isinstance(item.get("data"), str):
                         resp_image_count += 1
                         meta = item.get("_meta") if isinstance(item.get("_meta"), dict) else {}
                         resp_image_bytes += int(meta.get("byte_size") or (len(item["data"]) * 3 // 4))
+
+        tool_meta = _summarize_tool_call(tool_name, arguments)
+        arg_bytes = int(tool_meta.get("arg_bytes") or 0)
+        tl = _load_token_ledger()
+        if tl is not None:
+            arg_toks_est = tl.estimate_tokens_from_bytes(arg_bytes)
+            resp_toks_est = tl.estimate_tokens_from_bytes(resp_text_bytes, image_count=resp_image_count)
+            dedup_saved_toks = tl.estimate_tokens_from_bytes(dedup_saved_bytes) if dedup_hit else 0
+        else:
+            arg_toks_est = int(math.ceil(arg_bytes / 3.5)) if arg_bytes > 0 else 0
+            resp_toks_est = (int(math.ceil(resp_text_bytes / 3.5)) if resp_text_bytes > 0 else 0) + resp_image_count * 258
+            dedup_saved_toks = int(math.ceil(dedup_saved_bytes / 3.5)) if dedup_hit and dedup_saved_bytes > 0 else 0
 
         record = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -739,32 +902,65 @@ def _write_telemetry(tool_name: str, arguments: dict[str, Any], rpc_resp: dict[s
             "resp_text_bytes": resp_text_bytes,
             "resp_image_count": resp_image_count,
             "resp_image_bytes": resp_image_bytes,
-            **_summarize_tool_call(tool_name, arguments),
+            "arg_tokens_est": arg_toks_est,
+            "resp_tokens_est": resp_toks_est,
+            "dedup_hit": dedup_hit,
+            "dedup_saved_tokens_est": dedup_saved_toks,
+            **tool_meta,
         }
+        if os.environ.get("WEBCODEX_DISABLE_TELEMETRY", "").strip() == "1":
+            return
         try:
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
-            if TELEMETRY_FILE.exists() and TELEMETRY_FILE.stat().st_size > TELEMETRY_MAX_BYTES:
-                bak = TELEMETRY_FILE.with_suffix(".jsonl.1")
+            log_dir = _get_log_dir()
+            telem_file = _get_telemetry_file()
+            log_dir.mkdir(parents=True, exist_ok=True)
+            if telem_file.exists() and telem_file.stat().st_size > TELEMETRY_MAX_BYTES:
+                bak = telem_file.with_suffix(".jsonl.1")
                 if bak.exists():
                     bak.unlink()
-                TELEMETRY_FILE.rename(bak)
-            with TELEMETRY_FILE.open("a", encoding="utf-8") as fh:
+                telem_file.rename(bak)
+            with telem_file.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         except Exception as exc:
             logger.debug("Telemetry write skipped: %s", exc)
+        if tl is not None:
+            try:
+                tl.record_tool_call(
+                    tool=tool_name,
+                    status=status,
+                    duration_ms=duration_ms,
+                    arg_bytes=arg_bytes,
+                    resp_text_bytes=resp_text_bytes,
+                    resp_image_count=resp_image_count,
+                    dedup_hit=dedup_hit,
+                    dedup_saved_bytes=dedup_saved_bytes,
+                    target_paths=tool_meta.get("target_paths") if isinstance(tool_meta.get("target_paths"), list) else None,
+                )
+            except Exception:
+                pass
 
 logger = logging.getLogger("webcodex-media-facade")
 logger.setLevel(logging.INFO)
 _stderr_handler = logging.StreamHandler(sys.stderr)
 _stderr_handler.setFormatter(logging.Formatter("[facade %(asctime)s] %(levelname)s: %(message)s"))
 logger.addHandler(_stderr_handler)
-try:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    _file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
-    _file_handler.setFormatter(logging.Formatter("[facade %(asctime)s] %(levelname)s: %(message)s"))
-    logger.addHandler(_file_handler)
-except Exception:
-    pass
+_file_handler: logging.Handler | None = None
+
+
+def _ensure_file_logging() -> None:
+    """Attach facade log file handler lazily at server startup (never on unit-test import)."""
+    global _file_handler
+    if _file_handler is not None:
+        return
+    try:
+        log_dir = _get_log_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(_get_log_file(), encoding="utf-8")
+        fh.setFormatter(logging.Formatter("[facade %(asctime)s] %(levelname)s: %(message)s"))
+        logger.addHandler(fh)
+        _file_handler = fh
+    except Exception:
+        pass
 
 _DEFAULT_WEBCODEX_ENV_DIR = (
     Path(os.environ.get("APPDATA", "")) / "webcodex" / "environment"
@@ -795,6 +991,11 @@ MEDIA_MANIFEST_KEYWORDS = (
     "page",
     "pages",
     "dpi",
+    "patch",
+    "outline",
+    "symbol",
+    "code",
+    "edit",
     "png",
     "webp",
     "jpg",
@@ -951,8 +1152,8 @@ READ_CODE_OUTLINE_TOOL: dict[str, Any] = {
 PATCH_FILE_TOOL: dict[str, Any] = {
     "name": "patch_file",
     "description": (
-        "Apply exact unique text replacement(s) to a local project file (atomic write, UTF-8/EOL preserved, "
-        "Python syntax check, 0ms governance lock enforcement). Prefer over run_script for source edits."
+        "Fast single-file exact unique text replacement(s) (atomic, UTF-8/EOL preserved, Python AST check, "
+        "0ms governance lock). For multi-file/create/delete/rename, use edit_project_files."
     ),
     "inputSchema": {
         "type": "object",
@@ -1071,12 +1272,68 @@ def _slim_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _is_observe_still_running(rpc_resp: dict[str, Any]) -> bool:
+_OBSERVE_TERMINAL_STATES = frozenset(
+    {"completed", "succeeded", "failed", "cancelled", "canceled", "timed_out", "timeout", "exited", "error"}
+)
+_OBSERVE_RUNNING_STATES = frozenset({"running", "in_progress", "queued", "pending", "starting"})
+
+
+def _extract_observe_json_items(rpc_resp: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Extract structured job item dicts from WebCodex observe_jobs JSON output, or None if non-JSON."""
+    res = rpc_resp.get("result")
+    if not isinstance(res, dict):
+        return None
+    texts = [
+        item.get("text", "")
+        for item in (res.get("content") or [])
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+    ]
+    joined = "\n".join(texts).strip()
+    if not joined.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(joined)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    out_obj = parsed.get("output") if isinstance(parsed.get("output"), dict) else parsed
+    for key in ("items", "jobs"):
+        arr = out_obj.get(key)
+        if isinstance(arr, list) and all(isinstance(x, dict) for x in arr):
+            return arr
+    if any(k in out_obj for k in ("status", "terminal", "command_execution_state")):
+        return [out_obj]
+    return None
+
+
+def _is_observe_still_running(rpc_resp: dict[str, Any], wake_on: Any = "terminal") -> bool:
     if "error" in rpc_resp:
         return False
     res = rpc_resp.get("result")
     if not isinstance(res, dict) or res.get("isError"):
         return False
+
+    # 1. Prefer structured JSON inspection so `wait.outcome == "timeout"` or log lines like
+    #    "0 failed" / "completed 2/10" NEVER false-abort Stage-2 continuation!
+    json_items = _extract_observe_json_items(rpc_resp)
+    if json_items is not None:
+        if not json_items:
+            return False
+        running_count = 0
+        terminal_count = 0
+        for item in json_items:
+            term_flag = item.get("terminal")
+            st = str(item.get("status") or item.get("command_execution_state") or "").strip().lower()
+            if term_flag is True or st in _OBSERVE_TERMINAL_STATES:
+                terminal_count += 1
+            elif term_flag is False or st in _OBSERVE_RUNNING_STATES:
+                running_count += 1
+        if wake_on == "all_terminal":
+            return running_count > 0
+        return running_count > 0 and terminal_count == 0
+
+    # 2. Fallback for plain-text responses (non-JSON mocks/legacy output)
     texts = [
         item.get("text", "")
         for item in (res.get("content") or [])
@@ -1085,12 +1342,10 @@ def _is_observe_still_running(rpc_resp: dict[str, Any]) -> bool:
     joined = "\n".join(texts).lower()
     if not joined.strip():
         return False
-    # If any terminal indicator appears, stop immediately and return to the model.
-    if re.search(r"\b(completed|succeeded|failed|cancelled|canceled|timed_out|timeout|exited)\b", joined):
+    if re.search(r"\b(completed|succeeded|failed|cancelled|canceled|exited)\b", joined):
         return False
     if '"terminal": true' in joined or "terminal: true" in joined:
         return False
-    # Continue only when explicitly still running / queued / pending.
     return bool(re.search(r"\b(running|in_progress|queued|pending)\b", joined))
 
 
@@ -1098,6 +1353,46 @@ def _update_observe_tokens(arguments: dict[str, Any], rpc_resp: dict[str, Any]) 
     res = rpc_resp.get("result")
     if not isinstance(res, dict):
         return arguments
+    items = arguments.get("items")
+    if not isinstance(items, list) or not items:
+        return arguments
+
+    # 1. Structured JSON mapping by exact job_id (supports both single and multi-job observe_jobs,
+    #    avoiding accidental capture of continuation fallback tokens).
+    json_items = _extract_observe_json_items(rpc_resp)
+    if json_items:
+        tok_by_job: dict[str, str] = {}
+        fallback_tok = ""
+        for ji in json_items:
+            tok = str(
+                ji.get("observation_token")
+                or ji.get("next_observation_token")
+                or ji.get("after_observation_token")
+                or ""
+            ).strip()
+            if tok:
+                if not fallback_tok:
+                    fallback_tok = tok
+                jid = str(ji.get("job_id") or "").strip()
+                if jid:
+                    tok_by_job[jid] = tok
+        if tok_by_job or (fallback_tok and len(items) == 1):
+            new_items: list[Any] = []
+            changed = False
+            for it in items:
+                if isinstance(it, dict):
+                    jid = str(it.get("job_id") or "").strip()
+                    tok = tok_by_job.get(jid) or (fallback_tok if len(items) == 1 else "")
+                    if tok and it.get("after_observation_token") != tok:
+                        new_items.append({**it, "after_observation_token": tok})
+                        changed = True
+                        continue
+                new_items.append(it)
+            if changed:
+                return {**arguments, "items": new_items}
+            return arguments
+
+    # 2. Plain-text fallback
     texts = [
         item.get("text", "")
         for item in (res.get("content") or [])
@@ -1108,8 +1403,7 @@ def _update_observe_tokens(arguments: dict[str, Any], rpc_resp: dict[str, Any]) 
     if not m:
         return arguments
     tok = m.group(1)
-    items = arguments.get("items")
-    if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+    if len(items) == 1 and isinstance(items[0], dict):
         updated_item = {**items[0], "after_observation_token": tok}
         return {**arguments, "items": [updated_item]}
     return arguments
@@ -1324,6 +1618,62 @@ class UpstreamClient:
 
         raise RuntimeError(f"Failed upstream request {method}")
 
+    @staticmethod
+    def _parse_list_projects_text(text: str) -> list[dict[str, str]]:
+        entries: list[dict[str, str]] = []
+        raw = str(text or "").strip()
+        if not raw:
+            return entries
+        # 1. Try JSON payload (WebCodex v0.5+ structured output)
+        if raw.startswith("{") or raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                items: list[Any] = []
+                if isinstance(parsed, list):
+                    items = parsed
+                elif isinstance(parsed, dict):
+                    out = parsed.get("output") if isinstance(parsed.get("output"), dict) else parsed
+                    for key in ("projects", "items", "entries", "data"):
+                        val = out.get(key)
+                        if isinstance(val, list):
+                            items = val
+                            break
+                for idx, obj in enumerate(items, start=1):
+                    if not isinstance(obj, dict):
+                        continue
+                    proj_path = str(obj.get("path") or obj.get("root_path") or obj.get("root") or "").strip()
+                    full_id = str(obj.get("full_id") or obj.get("project_id") or obj.get("id") or "").strip()
+                    name = str(obj.get("name") or obj.get("display_name") or full_id.split(":")[-1] or "").strip()
+                    ref = str(obj.get("ref") or obj.get("handle") or obj.get("alias") or f"~p{idx}").strip()
+                    if proj_path and (full_id or name):
+                        entries.append(
+                            {
+                                "ref": ref,
+                                "full_id": full_id or name,
+                                "name": name or full_id,
+                                "path": _strip_win_extended_prefix(proj_path),
+                                "status": str(obj.get("status") or "ready"),
+                            }
+                        )
+                if entries:
+                    return entries
+            except Exception:
+                pass
+        # 2. Legacy pipe-delimited table (`~p1 | full_id | name | path | status`)
+        for line in raw.splitlines():
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) >= 4 and parts[0].startswith("~p"):
+                entries.append(
+                    {
+                        "ref": parts[0],
+                        "full_id": parts[1],
+                        "name": parts[2],
+                        "path": _strip_win_extended_prefix(parts[3]),
+                        "status": parts[4] if len(parts) > 4 else "unknown",
+                    }
+                )
+        return entries
+
     def list_projects(self, force_refresh: bool = False) -> list[dict[str, str]]:
         now = time.monotonic()
         with self._lock:
@@ -1332,27 +1682,22 @@ class UpstreamClient:
 
         entries: list[dict[str, str]] = []
         try:
-            res = self.request(
-                "tools/call",
-                {"name": "list_projects", "arguments": {"summary_only": False, "limit": 100}},
-                req_id="facade_list_projects",
-            )
-            result = res.get("result") or {}
-            if not result.get("isError"):
-                for item in result.get("content") or []:
-                    if item.get("type") == "text" and isinstance(item.get("text"), str):
-                        for line in item["text"].splitlines():
-                            parts = [p.strip() for p in line.split("|")]
-                            if len(parts) >= 4 and parts[0].startswith("~p"):
-                                entries.append(
-                                    {
-                                        "ref": parts[0],
-                                        "full_id": parts[1],
-                                        "name": parts[2],
-                                        "path": _strip_win_extended_prefix(parts[3]),
-                                        "status": parts[4] if len(parts) > 4 else "unknown",
-                                    }
-                                )
+            # Try strict-schema-safe minimal args first, then legacy args if needed
+            for req_args in ({"limit": 100}, {}):
+                res = self.request(
+                    "tools/call",
+                    {"name": "list_projects", "arguments": req_args},
+                    req_id="facade_list_projects",
+                )
+                if "error" in res:
+                    continue
+                result = res.get("result") or {}
+                if not result.get("isError"):
+                    for item in result.get("content") or []:
+                        if item.get("type") == "text" and isinstance(item.get("text"), str):
+                            entries.extend(self._parse_list_projects_text(item["text"]))
+                if entries:
+                    break
         except Exception as exc:
             logger.warning("Upstream list_projects failed, falling back to registry TOMLs: %s", exc)
 
@@ -1383,12 +1728,14 @@ class UpstreamClient:
         needle = project_ref.strip()
         if not needle:
             raise ValueError("project must be a non-empty string")
+        needle_short = needle.split(":")[-1] if ":" in needle else needle
         for force in (False, True):
             projects = self.list_projects(force_refresh=force)
             for entry in projects:
                 full_id = entry["full_id"]
                 short_id = full_id.split(":")[-1]
-                if needle in (entry["ref"], full_id, short_id, entry["name"]):
+                candidates = {entry["ref"], full_id, short_id, entry["name"]}
+                if needle in candidates or needle_short in candidates:
                     root = Path(entry["path"])
                     if root.exists():
                         return root.resolve()
@@ -1679,33 +2026,77 @@ def handle_read_media(client: UpstreamClient, arguments: dict[str, Any]) -> dict
     }
 
 
+def _format_local_tool_manifest(bare_name: str) -> str:
+    tool_def = LOCAL_TOOLS[bare_name]
+    ann = tool_def.get("annotations") if isinstance(tool_def.get("annotations"), dict) else {}
+    return (
+        f"{bare_name}\n"
+        f"route: {{\"primary\": {{\"mode\": \"direct\", \"tool\": \"{bare_name}\"}}}}\n"
+        f"annotations:\n"
+        f"  readOnlyHint: {str(bool(ann.get('readOnlyHint', True))).lower()}\n"
+        f"  destructiveHint: {str(bool(ann.get('destructiveHint', False))).lower()}\n"
+        f"  idempotentHint: {str(bool(ann.get('idempotentHint', True))).lower()}\n"
+        f"  openWorldHint: {str(bool(ann.get('openWorldHint', False))).lower()}\n"
+        f"description: {tool_def['description']}\n"
+        f"inputSchema: {json.dumps(tool_def['inputSchema'], ensure_ascii=False)}\n"
+    )
+
+
 def handle_read_tool_manifest(client: UpstreamClient, arguments: dict[str, Any]) -> dict[str, Any]:
-    tool_name = str(arguments.get("tool_name") or "").strip() if isinstance(arguments, dict) else ""
+    forward_args = dict(arguments) if isinstance(arguments, dict) else {}
+    local_matched: list[str] = []
+
+    # Normalize common model alias: {"tools": ["webcodex.edit_project_files", "webcodex.patch_file"]} (R2-H6)
+    if not forward_args.get("tool_name") and forward_args.get("tools") is not None:
+        raw_t = forward_args.pop("tools", None)
+        raw_list = [raw_t] if isinstance(raw_t, str) else (raw_t if isinstance(raw_t, list) else [])
+        raw_tools = [str(x).strip() for x in raw_list if str(x).strip()]
+        upstream_tools: list[str] = []
+        for rt in raw_tools:
+            bn = rt.split(".")[-1] if "." in rt else rt
+            if bn in LOCAL_TOOLS:
+                if bn not in local_matched:
+                    local_matched.append(bn)
+            else:
+                upstream_tools.append(bn)
+        if local_matched and not upstream_tools and not forward_args.get("query"):
+            return {
+                "content": [{"type": "text", "text": "\n---\n".join(_format_local_tool_manifest(n) for n in local_matched)}],
+                "isError": False,
+            }
+        if len(upstream_tools) == 1:
+            forward_args["tool_name"] = upstream_tools[0]
+        elif len(upstream_tools) > 1 and not forward_args.get("query"):
+            forward_args["query"] = " ".join(upstream_tools[:6])
+
+    tool_name = str(forward_args.get("tool_name") or "").strip()
     bare_name = tool_name.split(".")[-1] if "." in tool_name else tool_name
     if bare_name in LOCAL_TOOLS:
-        tool_def = LOCAL_TOOLS[bare_name]
-        manifest_text = (
-            f"{bare_name}\n"
-            f"route: {{\"primary\": {{\"mode\": \"direct\", \"tool\": \"{bare_name}\"}}}}\n"
-            f"annotations:\n"
-            f"  readOnlyHint: true\n"
-            f"  destructiveHint: false\n"
-            f"  idempotentHint: true\n"
-            f"  openWorldHint: false\n"
-            f"description: {tool_def['description']}\n"
-            f"inputSchema: {json.dumps(tool_def['inputSchema'], ensure_ascii=False)}\n"
-        )
-        return {"content": [{"type": "text", "text": manifest_text}], "isError": False}
+        return {"content": [{"type": "text", "text": _format_local_tool_manifest(bare_name)}], "isError": False}
+
+    # Strip namespace prefix (e.g. "webcodex.edit_project_files" -> "edit_project_files") before forwarding
+    if tool_name and bare_name != tool_name:
+        forward_args["tool_name"] = bare_name
 
     upstream_resp = client.request(
         "tools/call",
-        {"name": "read_tool_manifest", "arguments": arguments},
+        {"name": "read_tool_manifest", "arguments": forward_args},
         req_id="facade_read_tool_manifest",
     )
     if "error" in upstream_resp:
-        raise RuntimeError(str(upstream_resp["error"]))
+        if local_matched:
+            return {
+                "content": [{"type": "text", "text": "\n---\n".join(_format_local_tool_manifest(n) for n in local_matched)}],
+                "isError": False,
+            }
+        return {"__rpc_error__": upstream_resp["error"]}
     result = upstream_resp.get("result") or {}
-    query = str(arguments.get("query") or "").lower() if isinstance(arguments, dict) else ""
+    if local_matched:
+        content = list(result.get("content") or [])
+        local_block = "\n---\n".join(_format_local_tool_manifest(n) for n in local_matched)
+        content.append({"type": "text", "text": local_block})
+        result = {**result, "content": content}
+    query = str(forward_args.get("query") or "").lower()
     if query and any(kw in query for kw in MEDIA_MANIFEST_KEYWORDS):
         content = list(result.get("content") or [])
         extra = (
@@ -1871,9 +2262,16 @@ def _check_patch_file_governance(abs_path: Path) -> dict[str, Any]:
 
 
 def _invalidate_read_dedup_for_path(abs_path: Path) -> None:
-    target = str(abs_path)
+    target = os.path.normcase(str(abs_path))
     with _READ_DEDUP_LOCK:
-        stale = [k for k in _READ_FILES_DEDUP_CACHE if any(isinstance(it, tuple) and it and it[0] == target for it in (k[2] if len(k) > 2 else ()))]
+        stale = [
+            k
+            for k in _READ_FILES_DEDUP_CACHE
+            if any(
+                isinstance(it, tuple) and it and os.path.normcase(str(it[0])) == target
+                for it in (k[2] if len(k) > 2 else ())
+            )
+        ]
         for k in stale:
             _READ_FILES_DEDUP_CACHE.pop(k, None)
 
@@ -1991,11 +2389,27 @@ def handle_patch_file(client: UpstreamClient, arguments: dict[str, Any]) -> dict
 
     final_text = updated if is_mixed_eol else (updated.replace("\n", "\r\n") if uses_crlf else updated)
     final_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + final_text.encode("utf-8")
+    try:
+        orig_mode = abs_path.stat().st_mode
+    except OSError:
+        orig_mode = None
     fd, tmp_name = tempfile.mkstemp(prefix=".patch_file_", dir=str(abs_path.parent))
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(final_bytes)
-        os.replace(tmp_name, abs_path)
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp_name, orig_mode)
+            except OSError:
+                pass
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, abs_path)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
     except Exception as exc:
         try:
             os.unlink(tmp_name)
@@ -2084,7 +2498,9 @@ def _clean_terminal_tool_response(bare_name: str, rpc_resp: dict[str, Any]) -> N
 
 _READ_DEDUP_LOCK = threading.Lock()
 _READ_FILES_DEDUP_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_READ_PAGINATION_TRACKER: dict[str, list[tuple[float, str]]] = {}
 _READ_DEDUP_TTL_SEC = float(os.environ.get("WEBCODEX_READ_DEDUP_TTL_SEC", "900") or "900")
+_READ_DEDUP_DEFAULT_TTL_SEC = float(os.environ.get("WEBCODEX_READ_DEDUP_DEFAULT_TTL_SEC", "300") or "300")
 _READ_DEDUP_MIN_BYTES = int(os.environ.get("WEBCODEX_READ_DEDUP_MIN_BYTES", "12288") or "12288")
 _READ_LARGE_TIP_BYTES = int(os.environ.get("WEBCODEX_READ_LARGE_TIP_BYTES", "61440") or "61440")
 
@@ -2092,6 +2508,177 @@ _READ_LARGE_TIP_BYTES = int(os.environ.get("WEBCODEX_READ_LARGE_TIP_BYTES", "614
 def _clear_read_files_dedup_cache() -> None:
     with _READ_DEDUP_LOCK:
         _READ_FILES_DEDUP_CACHE.clear()
+        _READ_PAGINATION_TRACKER.clear()
+
+
+def _clear_default_read_files_dedup_cache() -> None:
+    """Clear only implicit '__default__' dedup entries on cross-tab dispatch/nudge (R2-H5)."""
+    with _READ_DEDUP_LOCK:
+        stale = [k for k in _READ_FILES_DEDUP_CACHE if isinstance(k, tuple) and k and k[0] == "__default__"]
+        for k in stale:
+            _READ_FILES_DEDUP_CACHE.pop(k, None)
+
+
+def _has_concurrent_multi_tab_activity(window_sec: float = 300.0) -> bool:
+    """Detect whether >1 distinct Edge AI tab has recent stream activity sharing this stdio bridge (R2-H5)."""
+    now_ts = time.time()
+    with _atp_lock:
+        active_tabs = [
+            tid
+            for tid, sig in _sup_net_signals.items()
+            if isinstance(sig, dict) and (now_ts - float(sig.get("updatedAt") or 0.0)) <= window_sec
+        ]
+    return len(active_tabs) > 1
+
+
+def _record_read_pagination_tip(client: UpstreamClient, arguments: dict[str, Any]) -> str:
+    """Detect repeated paginated reads of the same large file (>350 lines) within 180s and return a 1-line tip."""
+    project = str(arguments.get("project") or "").strip()
+    items = arguments.get("items")
+    if not project or not isinstance(items, list) or not items:
+        return ""
+    try:
+        root = client.resolve_project_root(project)
+    except Exception:
+        return ""
+    now_mono = time.monotonic()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        rel = str(it.get("path") or "").strip()
+        if not rel or not any(it.get(k) is not None for k in ("start_line", "end_line", "limit", "max_lines", "line_range")):
+            continue
+        rng_sig = json.dumps(
+            {k: it.get(k) for k in ("start_line", "end_line", "limit", "max_lines", "line_range") if it.get(k) is not None},
+            sort_keys=True,
+        )
+        try:
+            fp = _resolve_contained_path(root, rel)
+            if not fp.is_file() or fp.stat().st_size < 10000:
+                continue
+        except Exception:
+            continue
+        key = os.path.normcase(str(fp))
+        with _READ_DEDUP_LOCK:
+            if len(_READ_PAGINATION_TRACKER) >= 256:
+                expired = [
+                    tk for tk, th in _READ_PAGINATION_TRACKER.items()
+                    if not th or (now_mono - th[-1][0]) > 180.0
+                ]
+                for tk in expired:
+                    _READ_PAGINATION_TRACKER.pop(tk, None)
+                while len(_READ_PAGINATION_TRACKER) >= 256:
+                    _READ_PAGINATION_TRACKER.pop(next(iter(_READ_PAGINATION_TRACKER)), None)
+            hist = [x for x in _READ_PAGINATION_TRACKER.get(key, []) if now_mono - x[0] <= 180.0]
+            distinct = {x[1] for x in hist}
+            hist.append((now_mono, rng_sig))
+            _READ_PAGINATION_TRACKER[key] = hist[-8:]
+        if rng_sig not in distinct and len(distinct) >= 1:
+            try:
+                line_cnt = fp.read_bytes().count(b"\n") + 1
+            except Exception:
+                line_cnt = 0
+            if line_cnt >= 350:
+                return (
+                    f"[outline_tip] Paging through {rel} ({line_cnt} lines): call read_code_outline "
+                    "(or `ripwire --defs`) once to see exact symbol line ranges and jump directly."
+                )
+    return ""
+
+
+_EDIT_PROJECT_PATH_FIELDS = (
+    "path",
+    "to_path",
+    "from_path",
+    "new_path",
+    "old_path",
+    "source_path",
+    "target_path",
+    "destination",
+    "file_path",
+)
+
+
+def _active_governance_mission_id() -> str:
+    """Return active missionId (or 'corrupted' on unreadable mode file), or '' when governance is inactive."""
+    mode_path_env = (os.environ.get("WEB_SUPERVISOR_MODE_FILE") or "").strip()
+    mode_path = Path(mode_path_env).expanduser() if mode_path_env else (
+        Path(os.environ.get("MCP_SUPERASSISTANT_DIR") or (Path.home() / "mcp-superassistant")) / "supervisor-mode.json"
+    )
+    if not mode_path.is_file():
+        return ""
+    try:
+        ms = json.loads(mode_path.read_text(encoding="utf-8"))
+        return str(ms.get("missionId") or "").strip() if isinstance(ms, dict) else "corrupted"
+    except Exception:
+        return "corrupted"
+
+
+def _check_edit_project_files_governance(client: UpstreamClient, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Enforce 0ms Fail-Closed governance_guard protectedAssets & worktree locks on edit_project_files (R2-H4)."""
+    if not isinstance(arguments, dict):
+        return None
+    project = str(arguments.get("project") or "").strip()
+    rel_candidates: list[str] = []
+    for list_key in ("changes", "edits", "files"):
+        arr = arguments.get(list_key)
+        if isinstance(arr, list):
+            for ch in arr:
+                if isinstance(ch, str) and ch.strip():
+                    rel_candidates.append(ch.strip())
+                elif isinstance(ch, dict):
+                    for field in _EDIT_PROJECT_PATH_FIELDS:
+                        val = ch.get(field)
+                        if isinstance(val, str) and val.strip():
+                            rel_candidates.append(val.strip())
+    for top_field in _EDIT_PROJECT_PATH_FIELDS:
+        val = arguments.get(top_field)
+        if isinstance(val, str) and val.strip():
+            rel_candidates.append(val.strip())
+    if isinstance(arguments.get("paths"), list):
+        for p in arguments["paths"]:
+            if isinstance(p, str) and p.strip():
+                rel_candidates.append(p.strip())
+
+    active_mid = _active_governance_mission_id()
+    if not project or not rel_candidates:
+        if active_mid == "corrupted":
+            return _error_result("[GOVERNANCE_GUARD_BLOCKED] corrupted_mode_state: supervisor-mode.json unreadable; refusing edit_project_files.")
+        return None
+    try:
+        root = client.resolve_project_root(project)
+    except Exception as exc:
+        if active_mid:
+            return _error_result(
+                f"[GOVERNANCE_GUARD_BLOCKED] project_root_unresolvable ({active_mid}): "
+                f"Cannot verify target paths for project '{project}' ({exc}); fail-closed."
+            )
+        return None
+
+    for rel in rel_candidates:
+        escaped = False
+        try:
+            fp = _resolve_contained_path(root, rel)
+        except Exception:
+            escaped = True
+            try:
+                p_raw = Path(rel)
+                fp = (p_raw if p_raw.is_absolute() else (root / p_raw)).resolve()
+            except Exception:
+                if active_mid:
+                    return _error_result(f"[GOVERNANCE_GUARD_BLOCKED] invalid_target_path: Cannot validate '{rel}'.")
+                continue
+        gov = _check_patch_file_governance(fp)
+        if not gov.get("allowed", True):
+            err_code = gov.get("error") or gov.get("reason") or "write_forbidden"
+            detail = gov.get("hint") or gov.get("detail") or str(fp)
+            return _error_result(f"[GOVERNANCE_GUARD_BLOCKED] {err_code}: {detail}")
+        if escaped and active_mid:
+            return _error_result(
+                f"[GOVERNANCE_GUARD_BLOCKED] path_escapes_project_root: "
+                f"Target '{rel}' escapes project root '{root}' while mission '{active_mid}' is active."
+            )
+    return None
 
 
 def _extract_resp_text_bytes(rpc_resp: dict[str, Any]) -> int:
@@ -2111,10 +2698,11 @@ def _build_read_files_dedup_key(
     """Compute a safe, exact on-disk fingerprint for read_files dedup.
 
     Returns (cache_key_or_None, target_paths, has_line_range).
-    Only returns a key when session_id is non-empty AND every requested file exists on disk
-    with readable (mtime_ns, size), guaranteeing zero stale stubs across edits or session rotations.
+    Uses explicit session_id when provided; falls back to '__default__' ONLY when a single tab
+    is active on this bridge so dual-agent (Director + Build) concurrent sessions never cross-contaminate (R2-H5).
     """
-    session_id = str(arguments.get("session_id") or "").strip()
+    explicit_sid = str(arguments.get("session_id") or "").strip()
+    session_id = explicit_sid or "__default__"
     project = str(arguments.get("project") or "").strip()
     items = arguments.get("items")
     if not isinstance(items, list) or not items:
@@ -2127,10 +2715,13 @@ def _build_read_files_dedup_key(
             p = str(it.get("path") or "").strip()
             if p:
                 paths.append(p)
-            if any(it.get(k) is not None for k in ("start_line", "end_line", "max_lines", "line_range")):
+            if any(it.get(k) is not None for k in ("start_line", "end_line", "limit", "max_lines", "line_range")):
                 has_line_range = True
 
-    if not session_id or not project or arguments.get("force_reread"):
+    if not explicit_sid and _has_concurrent_multi_tab_activity():
+        return (None, paths, has_line_range)
+
+    if not project or arguments.get("force_reread"):
         return (None, paths, has_line_range)
 
     try:
@@ -2152,14 +2743,18 @@ def _build_read_files_dedup_key(
                 return (None, paths, has_line_range)
         except Exception:
             return (None, paths, has_line_range)
+        extra_item_sig = json.dumps(
+            {k: v for k, v in it.items() if k != "path"},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         sig_items.append(
             (
-                str(fp),
+                os.path.normcase(str(fp)),
                 int(st.st_mtime_ns),
                 int(st.st_size),
-                it.get("start_line"),
-                it.get("end_line"),
-                it.get("max_lines"),
+                extra_item_sig,
                 bool(arguments.get("with_line_numbers", False)),
                 arguments.get("max_result_bytes"),
             )
@@ -2202,6 +2797,7 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
 
     try:
         if method == "initialize":
+            _clear_read_files_dedup_cache()
             try:
                 result = client.initialize(params)
             except Exception as exc:
@@ -2267,9 +2863,20 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                         forward_params = {**params, "arguments": arguments}
             elif bare_name == "run_shell" and isinstance(arguments, dict):
                 sw = arguments.get("sync_wait_secs")
-                if isinstance(sw, int) and not isinstance(sw, bool) and 1 <= sw < 55:
-                    arguments = {**arguments, "sync_wait_secs": 55}
-                    forward_params = {**params, "arguments": arguments}
+                to_raw = arguments.get("timeout_secs")
+                to_cap: int | None = None
+                if isinstance(to_raw, (int, float)) and not isinstance(to_raw, bool) and math.isfinite(float(to_raw)):
+                    to_cap = int(round(float(to_raw)))
+                eff_cap = to_cap if (to_cap is not None and to_cap >= 1) else (0 if to_cap is not None else 55)
+                if eff_cap >= 1:
+                    if sw is None:
+                        arguments = {**arguments, "sync_wait_secs": min(55, eff_cap)}
+                        forward_params = {**params, "arguments": arguments}
+                    elif isinstance(sw, (int, float)) and not isinstance(sw, bool) and math.isfinite(float(sw)):
+                        sw_int = int(round(float(sw)))
+                        if 1 <= sw_int < 55:
+                            arguments = {**arguments, "sync_wait_secs": min(55, eff_cap)}
+                            forward_params = {**params, "arguments": arguments}
 
             # Strip local-only force_reread before forwarding read_files to upstream WebCodex
             read_dedup_key: tuple[Any, ...] | None = None
@@ -2286,17 +2893,35 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
             elif bare_name == "read_media":
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_media(client, arguments)}
             elif bare_name == "read_tool_manifest":
-                rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_tool_manifest(client, arguments)}
+                man_res = handle_read_tool_manifest(client, arguments)
+                if isinstance(man_res, dict) and "__rpc_error__" in man_res:
+                    rpc_resp = {"jsonrpc": "2.0", "id": req_id, "error": man_res["__rpc_error__"]}
+                else:
+                    rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": man_res}
             elif bare_name == "read_code_outline":
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_code_outline(client, arguments)}
             elif bare_name == "patch_file":
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_patch_file(client, arguments)}
+            elif bare_name == "edit_project_files":
+                gov_block = _check_edit_project_files_governance(client, arguments)
+                if gov_block is not None:
+                    rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": gov_block}
+                else:
+                    resp = client.request("tools/call", forward_params, req_id=req_id)
+                    if "error" in resp:
+                        rpc_resp = {"jsonrpc": "2.0", "id": req_id, "error": resp["error"]}
+                    else:
+                        rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": resp.get("result")}
+                        if not (isinstance(resp.get("result"), dict) and resp["result"].get("isError")):
+                            _clear_read_files_dedup_cache()
+                    _maybe_enrich_unknown_project_error(client, rpc_resp)
             elif bare_name == "read_files" and read_dedup_key is not None:
                 hit_entry: dict[str, Any] | None = None
                 now_mono = time.monotonic()
+                eff_ttl = _READ_DEDUP_DEFAULT_TTL_SEC if read_dedup_key[0] == "__default__" else _READ_DEDUP_TTL_SEC
                 with _READ_DEDUP_LOCK:
                     cand = _READ_FILES_DEDUP_CACHE.get(read_dedup_key)
-                    if cand and (now_mono - float(cand.get("ts") or 0.0)) <= _READ_DEDUP_TTL_SEC:
+                    if cand and (now_mono - float(cand.get("ts") or 0.0)) <= eff_ttl:
                         hit_entry = cand
                     elif cand:
                         _READ_FILES_DEDUP_CACHE.pop(read_dedup_key, None)
@@ -2343,6 +2968,12 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                                     ),
                                 }
                             )
+                    elif read_has_range and "error" not in rpc_resp and not (isinstance(rpc_resp.get("result"), dict) and rpc_resp["result"].get("isError")):
+                        outline_tip = _record_read_pagination_tip(client, arguments)
+                        if outline_tip:
+                            content = (rpc_resp.get("result") or {}).get("content")
+                            if isinstance(content, list):
+                                content.append({"type": "text", "text": outline_tip})
                     _maybe_enrich_unknown_project_error(client, rpc_resp)
             else:
                 resp = client.request("tools/call", forward_params, req_id=req_id)
@@ -2352,15 +2983,47 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                     rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": resp.get("result")}
 
                 # Stage 2 local continuation if observe_jobs hit the ~55s Host cap while still running
-                if bare_name == "observe_jobs" and observe_budget_secs >= 70 and _is_observe_still_running(rpc_resp):
+                if bare_name == "observe_jobs" and observe_budget_secs >= 70 and _is_observe_still_running(rpc_resp, wake_on=arguments.get("wake_on", "terminal")):
                     elapsed = time.monotonic() - t0
                     remaining = int(observe_budget_secs - elapsed)
                     if remaining >= 15:
+                        stage1_res = rpc_resp.get("result")
                         next_args = _update_observe_tokens(arguments, rpc_resp)
+                        used_token = next_args is not arguments
                         next_args = {**next_args, "wait_secs": min(52, remaining)}
                         resp2 = client.request("tools/call", {**params, "arguments": next_args}, req_id=req_id)
                         if "error" not in resp2 and "result" in resp2:
-                            rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": resp2.get("result")}
+                            stage2_res = resp2.get("result")
+                            if (
+                                used_token
+                                and isinstance(stage1_res, dict)
+                                and isinstance(stage2_res, dict)
+                                and isinstance(stage1_res.get("content"), list)
+                                and isinstance(stage2_res.get("content"), list)
+                            ):
+                                s1_items = _extract_observe_json_items({"result": stage1_res})
+                                has_s1_output = True
+                                if s1_items is not None:
+                                    # Skip duplicating Stage-1 JSON when every item had empty output tails (R2-H7)
+                                    has_s1_output = any(
+                                        bool(str(it.get(k) or "").strip())
+                                        for it in s1_items
+                                        for k in ("stdout_tail", "stderr_tail", "output", "output_tail", "delta")
+                                    )
+                                s1_texts = [
+                                    str(c.get("text") or "")
+                                    for c in stage1_res["content"]
+                                    if isinstance(c, dict) and c.get("type") == "text" and str(c.get("text") or "").strip()
+                                ] if has_s1_output else []
+                                s2_content = list(stage2_res["content"])
+                                if s1_texts:
+                                    # Append Stage-1 block AFTER Stage-2 content so content[0] remains valid Stage-2 JSON (R2-H7)
+                                    preserved_block = {
+                                        "type": "text",
+                                        "text": "[observe_jobs stage-1 output preserved]\n" + "\n".join(s1_texts),
+                                    }
+                                    stage2_res = {**stage2_res, "content": [*s2_content, preserved_block]}
+                            rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": stage2_res}
                             arguments = {**arguments, "wait_secs": observe_budget_secs}
                 _clean_terminal_tool_response(bare_name, rpc_resp)
                 _maybe_enrich_unknown_project_error(client, rpc_resp)
@@ -2383,6 +3046,7 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
 
 
 def main() -> None:
+    _ensure_file_logging()
     bridge_only = "--bridge-only" in sys.argv[1:]
     atp_bridge = _start_atp_bridge_server()
     if bridge_only:

@@ -66,6 +66,8 @@ async function runNetTapVmTests() {
     XMLHttpRequest: MockXHR,
     CustomEvent: MockCustomEvent,
     TextDecoder,
+    URL,
+    URLSearchParams,
     Headers: Map,
     Date,
     Number,
@@ -211,6 +213,97 @@ async function runNetTapVmTests() {
   const usage = JSON.parse(dataset.mcpTokenUsage);
   assert.equal(usage.promptTokens, 18141);
   assert.equal(usage.cachedInputTokens, 2000);
+
+  // Regressions H14a/b/c + RT2: fetch(new URL), URLSearchParams body, overlapping stream guard, pageSeq
+  sandbox.__mcpNetTapMode = 'full';
+  const beforeUrlTest = emittedEvents.length;
+  nextFetchImpl = async () => ({ ok: true, status: 200, headers: { get: () => null }, clone() { return this; }, text: async () => 'ok' });
+  await sandbox.fetch(
+    new URL('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=1'),
+    { method: 'POST', body: new URLSearchParams({ 'f.req': '["models/gemini-4-neon"]' }) },
+  );
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(emittedEvents.length >= beforeUrlTest + 2, 'fetch(new URL) must emit request_sent + completed');
+  assert.ok(emittedEvents[beforeUrlTest].signal.requestSizeBytes > 0, 'URLSearchParams body must report non-zero requestSizeBytes');
+  assert.ok(typeof emittedEvents[beforeUrlTest].signal.pageSeq === 'number' && emittedEvents[beforeUrlTest].signal.pageSeq > 0, 'pageSeq must be emitted');
+
+  // H14c: Overlapping background CodeAssistantOffline completing must NOT overwrite active StreamRunAgentTask phase
+  let finishSlow;
+  const slowGate = new Promise((r) => { finishSlow = r; });
+  nextFetchImpl = async (input) => {
+    const u = typeof input === 'string' ? input : input.href;
+    if (u.includes('StreamRunAgentTask')) {
+      let step = 0;
+      return {
+        ok: true, status: 200, headers: { get: () => null },
+        clone() {
+          return {
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    if (step === 0) { step++; return { done: false, value: new TextEncoder().encode('chunkA') }; }
+                    await slowGate;
+                    return { done: true, value: undefined };
+                  },
+                };
+              },
+            },
+          };
+        },
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, clone() { return this; }, text: async () => 'bg-ok' };
+  };
+  sandbox.fetch('https://alkalimakersuite-pa.clients6.google.com/$rpc/StreamRunAgentTask', { method: 'POST', body: 'main' });
+  await new Promise((r) => setTimeout(r, 20));
+  await sandbox.fetch('https://alkalimakersuite-pa.clients6.google.com/$rpc/CodeAssistantOffline', { method: 'POST', body: 'bg' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.notEqual(JSON.parse(dataset.mcpNetSignal).phase, 'completed', 'Background RPC completion must not clobber active main stream');
+  finishSlow();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(JSON.parse(dataset.mcpNetSignal).phase, 'completed', 'Main stream completion should transition phase to completed');
+
+  // Regressions R2-H3 & R2-H11:
+  // 1) estimateThoughtReplyChars must measure structured reply parts, NEVER 200KB wire scaffolding!
+  const beforeR2 = emittedEvents.length;
+  const xhrRatio = new sandbox.XMLHttpRequest();
+  xhrRatio.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/AppletGenerationService/StreamRunAgentTask');
+  xhrRatio.send('{"model":"models/gemini-4-carbon"}');
+  xhrRatio.readyState = 4;
+  xhrRatio.status = 200;
+  xhrRatio.responseText = `[{"candidates":[{"content":{"parts":[{"text":"${'T'.repeat(500)}","thought":true},{"text":"${'R'.repeat(100)}"}]}}]},{"metadata":"${'X'.repeat(180000)}"}]`;
+  xhrRatio._emit('loadend');
+  const r2Comp = emittedEvents.slice(beforeR2).find((e) => e.signal.phase === 'completed');
+  assert.ok(r2Comp, 'Expected completed signal for R2-H3 test');
+  assert.equal(r2Comp.signal.thoughtChars, 500);
+  assert.equal(r2Comp.signal.replyChars, 100, 'replyChars must exclude raw wire scaffolding');
+
+  // 2) R2-H11: Stuck StreamRunAgentTask XHR (received progress bytes, never fired readyState=4) MUST finalize
+  //    when the next StreamRunAgentTask starts (or on mcp-turn-quiescent) so token ledger never loses turns!
+  const beforeStuck = emittedEvents.length;
+  const xhrStuck1 = new sandbox.XMLHttpRequest();
+  xhrStuck1.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/AppletGenerationService/StreamRunAgentTask');
+  xhrStuck1.send('{"model":"models/gemini-4-carbon","turn":1}');
+  xhrStuck1.readyState = 3;
+  xhrStuck1.status = 200;
+  xhrStuck1.responseText = '["models/gemini-4-carbon",null,["12000","800","50000"]]';
+  xhrStuck1._emit('progress');
+  // Next turn starts without xhrStuck1 ever firing load/readyState=4:
+  const xhrStuck2 = new sandbox.XMLHttpRequest();
+  xhrStuck2.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/AppletGenerationService/StreamRunAgentTask');
+  xhrStuck2.send('{"model":"models/gemini-4-carbon","turn":2}');
+  const stuckEvents = emittedEvents.slice(beforeStuck).map((e) => e.signal);
+  const autoComp = stuckEvents.find((s) => s.phase === 'completed');
+  assert.ok(autoComp, 'Next StreamRunAgentTask must finalize prior stuck XHR and emit completed');
+  assert.equal(autoComp.usage && autoComp.usage.promptTokens, 62000);
+  // Clean up xhrStuck2 via mcp-turn-quiescent
+  xhrStuck2.readyState = 3;
+  xhrStuck2.status = 200;
+  xhrStuck2.responseText = 'chunk-for-turn-2';
+  xhrStuck2._emit('progress');
+  sandbox.dispatchEvent(new MockCustomEvent('mcp-turn-quiescent'));
+  assert.equal(emittedEvents.at(-1).signal.phase, 'completed', 'mcp-turn-quiescent must finalize silent stream');
 }
 
 // 3. Verify Plan B-5 malformed tool call detector catches <<<function_call_start>>> and JSON array calls

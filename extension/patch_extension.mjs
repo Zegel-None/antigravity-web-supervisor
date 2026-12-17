@@ -1034,8 +1034,8 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
   const parseSentinel=(text)=>{
     const raw=String(text||"");
     if(!raw)return {sentinel:null,sentinelReason:""};
-    // Strip fenced code blocks and inline backticks so prompt examples never trigger false positives
-    const cleaned=raw.replace(/\`\`\`[\\s\\S]*?\`\`\`/g," ").replace(/\`[^\`]*\`/g," ");
+    // Strip fenced code blocks and inline backticks (single-line only) so prompt examples never trigger false positives
+    const cleaned=raw.replace(/\`\`\`[\\s\\S]*?\`\`\`/g," ").replace(/\`[^\`\\n]+\`/g," ");
     const tail=cleaned.slice(-800);
     const bm=tail.match(/\\[\\[SUPERVISOR_BLOCKED(?::\\s*([^\\]]+))?\\]\\]/);
     if(bm)return {sentinel:"BLOCKED",sentinelReason:(bm[1]||"").trim()};
@@ -2314,6 +2314,15 @@ try{
         const now=Date.now();
         if(ph==="streaming"&&now-_lastNetRelayAt<450)return;
         _lastNetRelayAt=now;
+        // R2-H3: If completed stream captured thoughtChars from protobuf without JSON reply parts,
+        // attach real DOM visible reply length instead of raw wire scaffolding length.
+        if(ph==="completed"&&d.signal.thoughtChars>0&&!(d.signal.replyChars>0)){
+          try{
+            const turns=collectTurns();
+            const lastA=[...turns].reverse().find(t=>t&&t.role==="assistant"&&t.text);
+            if(lastA&&lastA.text&&lastA.text.length>0)d.signal.replyChars=lastA.text.length;
+          }catch{}
+        }
         Promise.resolve(chrome.runtime.sendMessage({type:"supervisor:net_event",signal:d.signal,fullReplyText:d.fullReplyText||""})).catch(()=>{});
       }catch{}
     });
@@ -2325,6 +2334,13 @@ const ATP_CONTENT_TARGET = 'else if(o.type==="browser-bridge:insert-capture")kC(
 const ATP_CONTENT_REPLACEMENT = `else if(o.type==="browser-bridge:insert-capture")kC(o.payload),e({success:!0});else if(o.type==="supervisor:cmd"){return __mcpSupervisorHandleCmd(o.action,o.payload).then(_res=>e(_res),_err=>e({ok:!1,error:_err instanceof Error?_err.message:String(_err)})),!0;}else if(o.type==="atp:inject"){return(async()=>{try{const _pl=o.payload||{};const _ad=Rn.getState().getActiveAdapter();const _p=(_ad&&(_ad.plugin||_ad.instance))||null;if(!_p||typeof _p.insertText!=="function"){e({ok:!1,error:"no_active_adapter"});return}const _txt=String(_pl.text||"");let _ins=!1;const _pf=typeof ve<"u"?ve.flushing:void 0;if(typeof ve<"u")ve.flushing=!0;try{_ins=await _p.insertText(_txt)!==!1}finally{if(typeof ve<"u")ve.flushing=_pf}let _att=0;if(Array.isArray(_pl.images)&&_pl.images.length>0){const _files=[];for(const _im of _pl.images){if(!_im||!_im.dataBase64)continue;try{const _bin=atob(String(_im.dataBase64).replace(/\\s+/g,"")),_b=new Uint8Array(_bin.length);for(let _k=0;_k<_bin.length;_k++)_b[_k]=_bin.charCodeAt(_k);_files.push(new File([_b],_im.fileName||"atp_pick.png",{type:_im.mimeType||"image/png",lastModified:Date.now()}))}catch{}}if(_files.length>0){if(typeof _p.attachMediaFiles==="function"){if(await _p.attachMediaFiles(_files))_att=_files.length}else if(typeof _p.attachFile==="function"){for(const _f of _files){if(await _p.attachFile(_f))_att++}}}}let _sub=!1;if(_pl.autoSubmit&&_ins&&typeof _p.submitForm==="function"){await new Promise(_r=>setTimeout(_r,180));try{_sub=await _p.submitForm({submissionKind:"user",canProceed:()=>!0})!==!1}catch{}}if(_sub){try{if(window.__atpTurnWatchTimer)clearInterval(window.__atpTurnWatchTimer);const _isBusy=()=>{try{if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.getStatus==="function"&&window.__mcpWatchdog.getStatus().busy)return!0}catch{}const _st=document.querySelectorAll('button.stop-button, button.stop-generating, button[aria-label*="Stop" i], button[aria-label*="停止" i], [data-test-id*="stop"]');for(const _b of _st){if(_b&&_b.isConnected){const _r=_b.getBoundingClientRect();if(_r.width>0&&_r.height>0)return!0}}return!1};let _saw=!1,_idle=0,_t0=Date.now();window.__atpTurnWatchTimer=setInterval(()=>{const _b=_isBusy();if(_b){_saw=!0;_idle=0}else if(_saw||Date.now()-_t0>8000){_idle++;if(_idle>=2){clearInterval(window.__atpTurnWatchTimer);window.__atpTurnWatchTimer=0;try{chrome.runtime.sendMessage({type:"atp:turn_done"})}catch{}}}if(Date.now()-_t0>180000){clearInterval(window.__atpTurnWatchTimer);window.__atpTurnWatchTimer=0}},500)}catch{}}e({ok:!!_ins,site:_p.name||"",inserted:!!_ins,attachedCount:_att,submitted:_sub})}catch(_err){e({ok:!1,error:_err instanceof Error?_err.message:String(_err)})}})(),!0;}`;
 replaceExact('Patch 7a+8a (ATP + Supervisor native handlers in content script)', ATP_CONTENT_TARGET, ATP_CONTENT_REPLACEMENT);
 replaceExact('Patch 8a-helper (attach __mcpSupervisorHandleCmd)', 'const __mcpInitWatchdog=()=>{', SUPERVISOR_HELPER + '\nconst __mcpInitWatchdog=()=>{');
+
+// Patch 10a: Dampen steady-state connected heartbeat amplification in content script (RT3 fix)
+// Prevents repeated background connection:status-changed('connected') heartbeats from triggering
+// duplicate Z.emit + 3x/tab forceRefresh=true tools/list + resources/list storms on the 3006 proxy.
+const CT_STORM_TARGET = 'handleConnectionStatusChange(r,e){const n=_n.getState();switch(T(`[McpClient] Connection status changed to: ${r}${e?` (${e})`:""}`),r){case"connected":n.setConnected(Date.now()),Z.emit("connection:status-changed",{status:r,error:void 0}),T("[McpClient] Emitted connected status to event bus"),this.getAvailableTools(!0)';
+const CT_STORM_REPLACEMENT = 'handleConnectionStatusChange(r,e){const n=_n.getState();switch(T(`[McpClient] Connection status changed to: ${r}${e?` (${e})`:""}`),r){case"connected":if(n.status==="connected"){T("[McpClient] Already connected; skipping duplicate status emit & forced tools refresh");break}n.setConnected(Date.now()),T("[McpClient] Connected state updated (single event bus emit)"),this.getAvailableTools(!1)';
+replaceExact('Patch 10a (Dampen content McpClient steady-state tools/list storm)', CT_STORM_TARGET, CT_STORM_REPLACEMENT);
 
 fs.writeFileSync(EXT_BUNDLE, code, 'utf8');
 execFileSync(process.execPath, ['--check', EXT_BUNDLE], { stdio: 'inherit' });
@@ -2809,12 +2825,14 @@ if (bgCode) {
           chrome.storage.session.set({ [key]: seq }).catch(() => {});
         }
       } catch {}
-      const sig = { ...signal, eventSeq: seq };
+      const origPageSeq = typeof signal.pageSeq === "number" ? signal.pageSeq : (typeof signal.eventSeq === "number" ? signal.eventSeq : 0);
+      const sig = { ...signal, pageSeq: origPageSeq, bridgeSeq: seq, eventSeq: seq };
       await fetch(ATP_BASE + "/supervisor/net_event", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           tabId,
+          bridgeSeq: seq,
           eventSeq: seq,
           signal: sig,
           fullReplyText: typeof fullReplyText === "string" ? fullReplyText : "",
@@ -2866,6 +2884,13 @@ if (bgCode) {
 })();
 `;
   bgCode = bgCode.slice(0, bgIdx) + ATP_BG_BRIDGE + '\n' + bgCode.slice(bgIdx);
+  // Patch 10b: Stop 15s steady-state Nt(true) broadcast storm on unchanged connected state (RT3 fix)
+  const BG_STORM_TARGET = 'else e === t && Nt(t);';
+  const bgStormIdx = bgCode.indexOf(BG_STORM_TARGET);
+  if (bgStormIdx !== -1 && bgCode.indexOf(BG_STORM_TARGET, bgStormIdx + BG_STORM_TARGET.length) === -1) {
+    bgCode = bgCode.slice(0, bgStormIdx) + 'else if (e === t && !t) Nt(t);' + bgCode.slice(bgStormIdx + BG_STORM_TARGET.length);
+    console.log(`Applied Patch 10b (Dampen background 15s steady-state connected broadcast) @ ${bgStormIdx}`);
+  }
   fs.writeFileSync(BG_BUNDLE, bgCode, 'utf8');
   execFileSync(process.execPath, ['--check', BG_BUNDLE], { stdio: 'inherit' });
   console.log('Applied Patch 7b (ATP loopback SSE bridge) & syntax-checked:', BG_BUNDLE);
@@ -2901,12 +2926,77 @@ if (bgCode) {
   const JSON_PROMPT_RE = /"promptTokenCount"\\s*:\\s*"?(\\d{2,9})"?/gi;
   const JSON_CAND_RE = /"candidatesTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
   const JSON_CACHED_RE = /"cachedContentTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
+  const JSON_THOUGHTS_RE = /"thoughtsTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
+  const JSON_TOOL_RE = /"toolUsePromptTokenCount"\\s*:\\s*"?(\\d{1,9})"?/gi;
+  const JSON_THOUGHT_PART_RE = /"text"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,12000})"[^\\{\\}]{0,120}"thought"\\s*:\\s*true/gi;
+  const JSON_THOUGHT_PART_REV_RE = /"thought"\\s*:\\s*true[^\\{\\}]{0,120}"text"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,12000})"/gi;
+  const JSON_ANY_TEXT_PART_RE = /"text"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,24000})"/g;
+  const PROTO_THOUGHT_PART_RE = /\\[\\s*(?:null|\\d+)\\s*,\\s*"((?:\\\\.|[^"\\\\]){1,12000})"(?:\\s*,\\s*(?:null|"[^"]*"|\\d+|\\[[^\\]]*\\]|\\{[^\\}]*\\}|true|false)){9,11}\\s*,\\s*true\\s*[,\\]]/gi;
+  const PROTO_REPLY_PART_RE = /\\[\\s*(?:null|\\d+)\\s*,\\s*"((?:\\\\.|[^"\\\\]){1,24000})"(?:\\s*,\\s*(?:null|"[^"]*"|\\d+|\\[[^\\]]*\\]|\\{[^\\}]*\\}|true|false)){9,11}\\s*,\\s*(?:false|null)\\s*[,\\]]/gi;
 
   let lastHistoryReq = null;
   let lastRefreshAt = 0;
   let latestAuthHeaders = {};
+  let latestStreamModel = '';
   let localNetSeq = 0;
+  let nextStreamId = 0;
+  // Map<streamId, { rpcMethod, startedAt, finalize }> so we can prune stale streams & finalize stuck XHRs (R2-H11)
+  const inflightStreams = new Map();
   const MODEL_NAME_RE = /"(models\\/gemini-[a-z0-9._-]+)"/gi;
+
+  const estimateThoughtReplyChars = (text) => {
+    if (!text || text.length < 16) return { thoughtChars: 0, replyChars: 0 };
+    const scan = text.length > 600000 ? text.slice(-600000) : text;
+    let thoughtChars = 0;
+    let replyChars = 0;
+    try {
+      let m;
+      const thoughtSeen = new Set();
+      for (const re of [JSON_THOUGHT_PART_RE, JSON_THOUGHT_PART_REV_RE, PROTO_THOUGHT_PART_RE]) {
+        re.lastIndex = 0;
+        let guard = 0;
+        while ((m = re.exec(scan)) !== null && guard < 400) {
+          guard += 1;
+          const s = m[1] || '';
+          const key = s.slice(0, 64) + ':' + s.length;
+          if (!thoughtSeen.has(key)) {
+            thoughtSeen.add(key);
+            thoughtChars += s.length;
+          }
+        }
+      }
+      // R2-H3: Measure ONLY structured non-thought text parts — NEVER raw wire scaffolding length!
+      const replySeen = new Set();
+      for (const re of [JSON_ANY_TEXT_PART_RE, PROTO_REPLY_PART_RE]) {
+        re.lastIndex = 0;
+        let guard = 0;
+        while ((m = re.exec(scan)) !== null && guard < 600) {
+          guard += 1;
+          const s = m[1] || '';
+          const key = s.slice(0, 64) + ':' + s.length;
+          if (!thoughtSeen.has(key) && !replySeen.has(key)) {
+            replySeen.add(key);
+            replyChars += s.length;
+          }
+        }
+      }
+    } catch {}
+    return { thoughtChars, replyChars };
+  };
+
+  const extractUrlStr = (input) => {
+    if (typeof input === 'string') return input;
+    if (typeof URL !== 'undefined' && input instanceof URL) return input.href;
+    if (input && typeof input.url === 'string') return input.url;
+    if (input && typeof input.href === 'string') return input.href;
+    return '';
+  };
+
+  const extractBodyStr = (body) => {
+    if (typeof body === 'string') return body;
+    if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return body.toString();
+    return '';
+  };
 
   const extractRpcName = (url) => {
     const m = String(url || '').match(/\\/([A-Za-z0-9_]+)(?:\\?|$)/);
@@ -2927,9 +3017,24 @@ if (bgCode) {
     return { quotaKind: '', quotaDetail: '' };
   };
 
+  const hasActivePrimaryStream = (excludeId) => {
+    const now = Date.now();
+    for (const [id, meta] of inflightStreams.entries()) {
+      if (now - Number((meta && meta.startedAt) || 0) > 180000) {
+        inflightStreams.delete(id);
+        continue;
+      }
+      if (id !== excludeId) return true;
+    }
+    return false;
+  };
+
   const publishNetSignal = (sig, fullReplyText = '') => {
     if (!isNetTapEnabled()) return;
     try {
+      // Do not clobber active streaming state when an overlapping background RPC (e.g. CodeAssistantOffline)
+      // completes (H14c), but NEVER drop StreamRunAgentTask's own completion (R2-H11).
+      if (sig.phase === 'completed' && sig.rpcMethod !== 'StreamRunAgentTask' && hasActivePrimaryStream(sig.streamId || 0)) return;
       localNetSeq += 1;
       const payload = {
         source: 'main_tap',
@@ -2943,11 +3048,18 @@ if (bgCode) {
         lastChunkAt: Number(sig.lastChunkAt || 0),
         streamCompletedAt: Number(sig.streamCompletedAt || 0),
         fullReplyLen: fullReplyText ? fullReplyText.length : Math.max(0, Number(sig.fullReplyLen || 0)),
+        pageSeq: localNetSeq,
         eventSeq: localNetSeq,
         requestSizeBytes: Math.max(0, Number(sig.requestSizeBytes || 0)),
         errorMessage: sig.errorMessage || '',
       };
-      if (document.documentElement) {
+      if (sig.usage && typeof sig.usage === 'object') payload.usage = sig.usage;
+      if (typeof sig.durationMs === 'number' && sig.durationMs >= 0) payload.durationMs = Math.round(sig.durationMs);
+      if (typeof sig.thoughtChars === 'number' && sig.thoughtChars > 0) payload.thoughtChars = Math.round(sig.thoughtChars);
+      if (typeof sig.replyChars === 'number' && sig.replyChars > 0) payload.replyChars = Math.round(sig.replyChars);
+      if (typeof sig.streamId === 'number' && sig.streamId > 0) payload.streamId = sig.streamId;
+      if (sig.model) payload.model = String(sig.model);
+      if (document.documentElement && payload.phase !== 'usage_update') {
         document.documentElement.dataset.mcpNetSignal = JSON.stringify(payload);
       }
       window.dispatchEvent(new CustomEvent('mcp-net-event', { detail: JSON.stringify({ signal: payload, fullReplyText: fullReplyText || '' }) }));
@@ -2976,6 +3088,7 @@ if (bgCode) {
       MODEL_NAME_RE.lastIndex = 0;
       const m = MODEL_NAME_RE.exec(head);
       if (m && m[1]) {
+        latestStreamModel = m[1];
         document.documentElement.dataset.mcpStreamModel = JSON.stringify({
           model: m[1],
           appletId: currentAppletId(),
@@ -3021,7 +3134,8 @@ if (bgCode) {
 
   const parseUsageFromText = (text, url) => {
     if (!text || text.length < 24) return null;
-    const scan = text.length > 200000 ? text.slice(-200000) : text;
+    // Scan up to 1.5MB from tail so long Build histories (turn 66-102+) never clip token tuples
+    const scan = text.length > 1500000 ? text.slice(-1500000) : text;
     let lastProto = null;
     PROTO_USAGE_RE.lastIndex = 0;
     let m;
@@ -3057,16 +3171,24 @@ if (bgCode) {
     if (lastPrompt !== null) {
       let lastCand = null;
       let lastCached = 0;
+      let lastThoughts = 0;
+      let lastToolToks = 0;
       JSON_CAND_RE.lastIndex = 0;
       while ((m = JSON_CAND_RE.exec(scan)) !== null) lastCand = Number(m[1]);
       JSON_CACHED_RE.lastIndex = 0;
       while ((m = JSON_CACHED_RE.exec(scan)) !== null) lastCached = Number(m[1]);
+      JSON_THOUGHTS_RE.lastIndex = 0;
+      while ((m = JSON_THOUGHTS_RE.exec(scan)) !== null) lastThoughts = Number(m[1]);
+      JSON_TOOL_RE.lastIndex = 0;
+      while ((m = JSON_TOOL_RE.exec(scan)) !== null) lastToolToks = Number(m[1]);
       return {
-        model: '',
+        model: latestStreamModel || '',
         promptTokens: lastPrompt,
         uncachedInputTokens: Math.max(0, lastPrompt - lastCached),
         cachedInputTokens: lastCached,
         outputTokens: lastCand,
+        thoughtsTokens: lastThoughts,
+        toolUsePromptTokens: lastToolToks,
         appletId: currentAppletId(),
         rpc: extractRpcName(url),
         ts: Date.now(),
@@ -3111,6 +3233,17 @@ if (bgCode) {
             if (usage) {
               usage.stale = false;
               publishUsage(usage);
+              publishNetSignal({
+                rpcMethod: extractRpcName(lastHistoryReq.url),
+                phase: 'usage_update',
+                httpStatus: req.status || 200,
+                lastChunkAt: Date.now() / 1000,
+                usage,
+                model: usage.model || latestStreamModel || '',
+              });
+            } else {
+              // 200 OK without parseable usage -> mark existing cached RPC count stale so Python falls back cleanly
+              markExistingUsageStale(req.status || 200);
             }
           } else {
             markExistingUsageStale(req.status || -1);
@@ -3146,40 +3279,40 @@ if (bgCode) {
         const rpcName = extractRpcName(tapUrl);
         const isHistory = HISTORY_RE.test(tapUrl);
         const isStream = STREAM_RE.test(tapUrl);
-        const reqBytes = typeof body === 'string' ? body.length : 0;
+        const bodyStr = extractBodyStr(body);
+        const reqBytes = bodyStr.length;
         absorbFreshHeaders(this.__mcpTapHeaders);
-        if (isStream && typeof body === 'string') publishStreamModelFromRequest(body);
-        if (isHistory && typeof body === 'string' && body.length > 0 && body.length < 4096) {
+        if (isStream && bodyStr) publishStreamModelFromRequest(bodyStr);
+        if (isHistory && bodyStr.length > 0 && bodyStr.length < 4096) {
           lastHistoryReq = {
             method: this.__mcpTapMethod || 'POST',
             url: tapUrl,
             headers: { ...(this.__mcpTapHeaders || {}) },
-            body,
+            body: bodyStr,
             withCredentials: !!this.withCredentials,
             appletId: currentAppletId(),
           };
         }
         let lastProgressEmit = 0;
-        if (isStream) {
-          publishNetSignal({ rpcMethod: rpcName, phase: 'request_sent', lastChunkAt: Date.now() / 1000, requestSizeBytes: reqBytes });
-          this.addEventListener('progress', () => {
-            try {
-              const nowMs = Date.now();
-              if (nowMs - lastProgressEmit < 500) return;
-              lastProgressEmit = nowMs;
-              const sz = typeof this.responseText === 'string' ? this.responseText.length : 0;
-              publishNetSignal({ rpcMethod: rpcName, phase: 'streaming', httpStatus: this.status || 200, bytesReceived: sz, lastChunkAt: nowMs / 1000, requestSizeBytes: reqBytes });
-            } catch {}
-          });
-        }
+        let lastProgressAt = 0;
+        let lastProgressBytes = 0;
+        let quiesceTimer = null;
+        const streamStartMs = Date.now();
+        const streamId = isStream ? (++nextStreamId) : 0;
         let capturedInResp = false;
+        let capturedUsage = null;
         let doneEmitted = false;
-        const onDone = () => {
+        const finalizeXhr = (reason) => {
           try {
             if (doneEmitted) return;
-            if (this.readyState !== 4) return;
+            if (reason === 'xhr_event' && this.readyState !== 4) return;
             doneEmitted = true;
-            const status = Number(this.status || 0);
+            if (quiesceTimer) { clearTimeout(quiesceTimer); quiesceTimer = null; }
+            if (streamId) inflightStreams.delete(streamId);
+            let status = Number(this.status || 0);
+            if (status === 0 && (reason === 'quiescent' || reason === 'next_stream' || reason === 'dom_quiescent') && lastProgressBytes > 0) {
+              status = 200;
+            }
             let txt = '';
             try {
               if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {
@@ -3190,31 +3323,87 @@ if (bgCode) {
               const usage = parseUsageFromText(txt, tapUrl);
               if (usage) {
                 capturedInResp = true;
+                capturedUsage = usage;
                 usage.stale = false;
                 publishUsage(usage);
               }
             }
             if (isStream) {
-              const nowSec = Date.now() / 1000;
+              const endMs = (reason === 'quiescent' || reason === 'next_stream') && lastProgressAt > streamStartMs ? lastProgressAt : Date.now();
+              const nowSec = endMs / 1000;
+              const durMs = Math.max(0, endMs - streamStartMs);
+              const tr = estimateThoughtReplyChars(txt);
               let retryAfter = null;
               try {
                 const ra = this.getResponseHeader && this.getResponseHeader('retry-after');
                 if (ra && !Number.isNaN(Number(ra))) retryAfter = Number(ra);
               } catch {}
               const qh = detectQuotaHint(status, status >= 400 ? txt : '');
+              const byteLen = Math.max(txt.length, lastProgressBytes);
               if (status === 0) {
-                publishNetSignal({ rpcMethod: rpcName, phase: 'network_failed', bytesReceived: txt.length, lastChunkAt: nowSec, requestSizeBytes: reqBytes, errorMessage: 'XHR status 0 / network error' });
+                publishNetSignal({ rpcMethod: rpcName, phase: 'network_failed', bytesReceived: txt.length, lastChunkAt: nowSec, requestSizeBytes: reqBytes, durationMs: durMs, streamId, errorMessage: 'XHR status 0 / network error' });
               } else if (status >= 400 || qh.quotaKind) {
-                publishNetSignal({ rpcMethod: rpcName, phase: 'http_error', httpStatus: status || 429, retryAfterSec: retryAfter, quotaKind: qh.quotaKind, quotaDetail: qh.quotaDetail, bytesReceived: txt.length, lastChunkAt: nowSec, requestSizeBytes: reqBytes, errorMessage: 'XHR HTTP ' + status });
+                publishNetSignal({ rpcMethod: rpcName, phase: 'http_error', httpStatus: status || 429, retryAfterSec: retryAfter, quotaKind: qh.quotaKind, quotaDetail: qh.quotaDetail, bytesReceived: txt.length, lastChunkAt: nowSec, requestSizeBytes: reqBytes, durationMs: durMs, streamId, errorMessage: 'XHR HTTP ' + status });
               } else {
-                publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: txt.length, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes });
+                publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: byteLen, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes, durationMs: durMs, thoughtChars: tr.thoughtChars, replyChars: tr.replyChars, usage: capturedUsage, model: (capturedUsage && capturedUsage.model) || latestStreamModel, streamId });
               }
               if (!capturedInResp) {
                 setTimeout(refreshHistoryReadOnly, 800);
               }
             }
-          } catch {}
+          } catch (err) {
+            try {
+              if (document.documentElement) {
+                document.documentElement.dataset.mcpTapDebug = String(err && err.message ? err.message : err).slice(0, 200);
+              }
+            } catch {}
+          }
         };
+        const armQuiesce = () => {
+          if (!isStream || doneEmitted) return;
+          if (quiesceTimer) clearTimeout(quiesceTimer);
+          quiesceTimer = setTimeout(() => {
+            if (doneEmitted) return;
+            if (this.readyState === 4) {
+              finalizeXhr('poll_ready4');
+              return;
+            }
+            if (lastProgressBytes > 0 && lastProgressAt > 0 && (Date.now() - lastProgressAt) >= 4200) {
+              finalizeXhr('quiescent');
+            }
+          }, 4500);
+        };
+        if (isStream) {
+          // R2-H11: Finalize any prior open StreamRunAgentTask that already received bytes before starting the next turn
+          if (rpcName === 'StreamRunAgentTask') {
+            for (const [prevId, meta] of Array.from(inflightStreams.entries())) {
+              if (meta && meta.rpcMethod === 'StreamRunAgentTask' && typeof meta.finalizeIfReceived === 'function') {
+                meta.finalizeIfReceived('next_stream');
+              }
+            }
+          }
+          inflightStreams.set(streamId, {
+            rpcMethod: rpcName,
+            startedAt: streamStartMs,
+            finalizeIfReceived: (why) => { if (!doneEmitted && lastProgressBytes > 0) finalizeXhr(why); },
+          });
+          publishNetSignal({ rpcMethod: rpcName, phase: 'request_sent', lastChunkAt: streamStartMs / 1000, requestSizeBytes: reqBytes, streamId, model: latestStreamModel });
+          this.addEventListener('progress', () => {
+            try {
+              const nowMs = Date.now();
+              const sz = typeof this.responseText === 'string' ? this.responseText.length : 0;
+              if (sz > lastProgressBytes) {
+                lastProgressBytes = sz;
+                lastProgressAt = nowMs;
+              }
+              armQuiesce();
+              if (nowMs - lastProgressEmit < 500) return;
+              lastProgressEmit = nowMs;
+              publishNetSignal({ rpcMethod: rpcName, phase: 'streaming', httpStatus: this.status || 200, bytesReceived: sz, lastChunkAt: nowMs / 1000, requestSizeBytes: reqBytes, streamId });
+            } catch {}
+          });
+        }
+        const onDone = () => finalizeXhr('xhr_event');
         this.addEventListener('readystatechange', onDone);
         this.addEventListener('load', onDone);
         this.addEventListener('error', onDone);
@@ -3225,23 +3414,60 @@ if (bgCode) {
     return origSend.apply(this, arguments);
   };
 
+  window.addEventListener('mcp-turn-quiescent', () => {
+    try {
+      for (const [, meta] of Array.from(inflightStreams.entries())) {
+        if (meta && typeof meta.finalizeIfReceived === 'function') meta.finalizeIfReceived('dom_quiescent');
+      }
+    } catch {}
+  });
+
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = function(input, init) {
-      const reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      const reqUrl = extractUrlStr(input);
       const isStream = !!(reqUrl && STREAM_RE.test(reqUrl));
+      const isHistory = !!(reqUrl && HISTORY_RE.test(reqUrl));
       const rpcName = extractRpcName(reqUrl);
-      const reqBytes = (init && typeof init.body === 'string') ? init.body.length : 0;
+      const bodyStr = extractBodyStr(init && init.body);
+      const reqBytes = bodyStr.length;
+      const streamStartMs = Date.now();
+      const streamId = isStream ? (++nextStreamId) : 0;
       if (isStream) {
-        publishNetSignal({ rpcMethod: rpcName, phase: 'request_sent', lastChunkAt: Date.now() / 1000, requestSizeBytes: reqBytes });
+        inflightStreams.set(streamId, { rpcMethod: rpcName, startedAt: streamStartMs });
+        publishNetSignal({ rpcMethod: rpcName, phase: 'request_sent', lastChunkAt: streamStartMs / 1000, requestSizeBytes: reqBytes, streamId, model: latestStreamModel });
       }
       const p = origFetch.apply(this, arguments);
       if (reqUrl && RPC_RE.test(reqUrl)) {
         if (init && init.headers) absorbFreshHeaders(init.headers);
-        if (isStream && init && typeof init.body === 'string') publishStreamModelFromRequest(init.body);
+        if (input && typeof input === 'object' && input.headers) absorbFreshHeaders(input.headers);
+        if (isStream && bodyStr) publishStreamModelFromRequest(bodyStr);
+        if (isHistory && bodyStr.length > 0 && bodyStr.length < 4096) {
+          const hdrObj = {};
+          try {
+            const rawH = (init && init.headers) || (input && input.headers) || null;
+            if (rawH) {
+              const entries = (typeof Headers !== 'undefined' && rawH instanceof Headers)
+                ? Array.from(rawH.entries())
+                : (Array.isArray(rawH) ? rawH : Object.entries(rawH));
+              for (const [k, v] of entries) hdrObj[String(k)] = String(v);
+            }
+          } catch {}
+          lastHistoryReq = {
+            method: (init && init.method) || (input && input.method) || 'POST',
+            url: reqUrl,
+            headers: hdrObj,
+            body: bodyStr,
+            withCredentials: !((init && init.credentials === 'omit') || (input && input.credentials === 'omit')),
+            appletId: currentAppletId(),
+          };
+        }
         p.then((res) => {
           try {
-            if (!res || typeof res.clone !== 'function') return;
+            if (!res || typeof res.clone !== 'function') {
+              if (streamId) inflightStreams.delete(streamId);
+              return;
+            }
             const status = Number(res.status || 0);
             let retryAfter = null;
             try {
@@ -3257,17 +3483,21 @@ if (bgCode) {
               let tailChunks = '';
               const pump = () => reader.read().then(({ done, value }) => {
                 if (done) {
+                  if (streamId) inflightStreams.delete(streamId);
+                  tailChunks += dec.decode();
                   const nowSec = Date.now() / 1000;
+                  const durMs = Math.max(0, Date.now() - streamStartMs);
+                  const tr = estimateThoughtReplyChars(tailChunks);
                   const usage = parseUsageFromText(tailChunks, reqUrl);
                   if (usage) { usage.stale = false; publishUsage(usage); }
                   else { setTimeout(refreshHistoryReadOnly, 800); }
-                  publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: totalBytes, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes });
+                  publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: totalBytes, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes, durationMs: durMs, thoughtChars: tr.thoughtChars, replyChars: tr.replyChars, usage, model: (usage && usage.model) || latestStreamModel, streamId });
                   return;
                 }
                 if (value) {
                   totalBytes += value.byteLength || value.length || 0;
                   tailChunks += dec.decode(value, { stream: true });
-                  if (tailChunks.length > 220000) tailChunks = tailChunks.slice(-200000);
+                  if (tailChunks.length > 1550000) tailChunks = tailChunks.slice(-1500000);
                   const nowMs = Date.now();
                   if (nowMs - lastEmit >= 500) {
                     lastEmit = nowMs;
@@ -3276,6 +3506,7 @@ if (bgCode) {
                 }
                 return pump();
               }).catch((err) => {
+                if (streamId) inflightStreams.delete(streamId);
                 const nowSec = Date.now() / 1000;
                 const isAbort = !!(err && (err.name === 'AbortError' || /abort/i.test(String(err.message || ''))));
                 publishNetSignal({
@@ -3292,6 +3523,7 @@ if (bgCode) {
               return;
             }
             cloned.text().then((txt) => {
+              if (streamId) inflightStreams.delete(streamId);
               const nowSec = Date.now() / 1000;
               if (status >= 400) {
                 const qh = detectQuotaHint(status, txt);
@@ -3308,11 +3540,14 @@ if (bgCode) {
                 setTimeout(refreshHistoryReadOnly, 800);
               }
               if (isStream) {
-                publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: txt.length, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes });
+                const durMs = Math.max(0, Date.now() - streamStartMs);
+                const tr = estimateThoughtReplyChars(txt);
+                publishNetSignal({ rpcMethod: rpcName, phase: 'completed', httpStatus: status, bytesReceived: txt.length, lastChunkAt: nowSec, streamCompletedAt: nowSec, requestSizeBytes: reqBytes, durationMs: durMs, thoughtChars: tr.thoughtChars, replyChars: tr.replyChars, usage, model: (usage && usage.model) || latestStreamModel, streamId });
               }
-            }).catch(() => {});
-          } catch {}
+            }).catch(() => { if (streamId) inflightStreams.delete(streamId); });
+          } catch { if (streamId) inflightStreams.delete(streamId); }
         }).catch((err) => {
+          if (streamId) inflightStreams.delete(streamId);
           if (isStream) {
             publishNetSignal({ rpcMethod: rpcName, phase: 'network_failed', lastChunkAt: Date.now() / 1000, requestSizeBytes: reqBytes, errorMessage: err && err.message ? String(err.message) : 'fetch_failed' });
           }

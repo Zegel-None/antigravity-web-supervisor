@@ -273,66 +273,98 @@ def test_classify_health_protocol_signals() -> None:
 
 def test_bridge_net_event_and_full_reply_endpoints() -> None:
     import importlib.util
+    import urllib.error
 
-    spec = importlib.util.spec_from_file_location("bridge_server_under_test", BRIDGE_DIR / "server.py")
-    assert spec and spec.loader
-    bsrv = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bsrv)
+    with tempfile.TemporaryDirectory(prefix="test_bridge_isolated_") as tmp:
+        prev_dir = os.environ.get("MCP_SUPERASSISTANT_DIR")
+        os.environ["MCP_SUPERASSISTANT_DIR"] = tmp
+        try:
+            spec = importlib.util.spec_from_file_location("bridge_server_under_test", BRIDGE_DIR / "server.py")
+            assert spec and spec.loader
+            bsrv = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bsrv)
 
-    orig_port = bsrv.ATP_BRIDGE_PORT
-    bsrv.ATP_BRIDGE_PORT = 0  # Ephemeral OS-assigned loopback port
-    srv = bsrv._start_atp_bridge_server()
-    assert srv is not None
-    port = srv.server_address[1]
-    base = f"http://127.0.0.1:{port}"
-    try:
-        # Push net_event with fullReplyText > 500 chars
-        long_reply = "A" * 400 + "\n[[GOV_CLAIM_DONE: M-1]]\n" + "B" * 350
-        req_body = json.dumps(
-            {
-                "tabId": 777,
-                "eventSeq": 5,
-                "signal": {
-                    "source": "main_tap",
-                    "rpcMethod": "StreamGenerate",
-                    "phase": "completed",
-                    "httpStatus": 200,
-                    "bytesReceived": len(long_reply),
-                },
-                "fullReplyText": long_reply,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base}/supervisor/net_event",
-            data=req_body,
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            r1 = json.loads(resp.read().decode("utf-8"))
-        assert r1["ok"] is True and r1["eventSeq"] == 5
+            orig_port = bsrv.ATP_BRIDGE_PORT
+            bsrv.ATP_BRIDGE_PORT = 0  # Ephemeral OS-assigned loopback port
+            srv = bsrv._start_atp_bridge_server()
+            assert srv is not None
+            port = srv.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            tok = bsrv._get_supervisor_bridge_token()
+            auth_hdr = {"X-Supervisor-Token": tok}
+            ext_hdr = {"Content-Type": "application/json", "Origin": "chrome-extension://test-ext-id"}
+            try:
+                # H2: Unauthenticated local requests without token/ext-origin must be rejected (401)
+                for method, ep, data in (
+                    ("POST", "/atp/inject", json.dumps({"text": "unauth"}).encode("utf-8")),
+                    ("POST", "/supervisor/net_event", json.dumps({"tabId": 777, "signal": {"phase": "http_error", "httpStatus": 429}}).encode("utf-8")),
+                    ("GET", "/supervisor/full_reply?tabId=777", None),
+                ):
+                    unauth_req = urllib.request.Request(f"{base}{ep}", data=data, method=method, headers={"Content-Type": "application/json"} if data else {})
+                    try:
+                        urllib.request.urlopen(unauth_req, timeout=3.0)
+                        raise AssertionError(f"Expected 401 for unauthenticated {method} {ep}")
+                    except urllib.error.HTTPError as he:
+                        assert he.code == 401, (ep, he.code)
 
-        # Query incremental events with sinceSeq=0 and sinceSeq=5
-        with urllib.request.urlopen(f"{base}/supervisor/net_events?tabId=777&sinceSeq=0", timeout=5.0) as resp:
-            r2 = json.loads(resp.read().decode("utf-8"))
-        assert r2["ok"] is True and r2["currentSeq"] == 5
-        assert len(r2["events"]) == 1
-        assert r2["latestSignal"]["phase"] == "completed"
+                # Push net_event with fullReplyText > 500 chars (from extension origin, preserving pageSeq=2 vs bridgeSeq=5)
+                long_reply = "A" * 400 + "\n[[GOV_CLAIM_DONE: M-1]]\n" + "B" * 350
+                req_body = json.dumps(
+                    {
+                        "tabId": 777,
+                        "bridgeSeq": 5,
+                        "eventSeq": 5,
+                        "signal": {
+                            "source": "main_tap",
+                            "rpcMethod": "StreamGenerate",
+                            "phase": "completed",
+                            "httpStatus": 200,
+                            "pageSeq": 2,
+                            "bytesReceived": len(long_reply),
+                        },
+                        "fullReplyText": long_reply,
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base}/supervisor/net_event",
+                    data=req_body,
+                    method="POST",
+                    headers=ext_hdr,
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    r1 = json.loads(resp.read().decode("utf-8"))
+                assert r1["ok"] is True and r1["eventSeq"] == 5 and r1["bridgeSeq"] == 5
 
-        with urllib.request.urlopen(f"{base}/supervisor/net_events?tabId=777&sinceSeq=5", timeout=5.0) as resp:
-            r3 = json.loads(resp.read().decode("utf-8"))
-        assert r3["events"] == []
+                # Query incremental events with sinceSeq=0 and sinceSeq=5 (authenticated)
+                req_ev0 = urllib.request.Request(f"{base}/supervisor/net_events?tabId=777&sinceSeq=0", headers=auth_hdr)
+                with urllib.request.urlopen(req_ev0, timeout=5.0) as resp:
+                    r2 = json.loads(resp.read().decode("utf-8"))
+                assert r2["ok"] is True and r2["currentSeq"] == 5
+                assert len(r2["events"]) == 1
+                assert r2["latestSignal"]["phase"] == "completed"
+                assert r2["latestSignal"]["pageSeq"] == 2 and r2["latestSignal"]["bridgeSeq"] == 5
 
-        # Query full_reply
-        with urllib.request.urlopen(f"{base}/supervisor/full_reply?tabId=777", timeout=5.0) as resp:
-            r4 = json.loads(resp.read().decode("utf-8"))
-        assert r4["ok"] is True
-        assert "[[GOV_CLAIM_DONE: M-1]]" in r4["text"]
-        assert r4["length"] == len(long_reply)
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        bsrv.ATP_BRIDGE_PORT = orig_port
+                req_ev5 = urllib.request.Request(f"{base}/supervisor/net_events?tabId=777&sinceSeq=5", headers=auth_hdr)
+                with urllib.request.urlopen(req_ev5, timeout=5.0) as resp:
+                    r3 = json.loads(resp.read().decode("utf-8"))
+                assert r3["events"] == []
+
+                # Query full_reply (authenticated)
+                req_fr = urllib.request.Request(f"{base}/supervisor/full_reply?tabId=777", headers=auth_hdr)
+                with urllib.request.urlopen(req_fr, timeout=5.0) as resp:
+                    r4 = json.loads(resp.read().decode("utf-8"))
+                assert r4["ok"] is True
+                assert "[[GOV_CLAIM_DONE: M-1]]" in r4["text"]
+                assert r4["length"] == len(long_reply)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                bsrv.ATP_BRIDGE_PORT = orig_port
+        finally:
+            if prev_dir is None:
+                os.environ.pop("MCP_SUPERASSISTANT_DIR", None)
+            else:
+                os.environ["MCP_SUPERASSISTANT_DIR"] = prev_dir
 
 
 def test_watch_worker_progress_sig_and_full_reply_extraction() -> None:

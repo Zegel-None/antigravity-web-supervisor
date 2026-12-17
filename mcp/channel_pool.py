@@ -225,7 +225,10 @@ class ChannelPool:
         slots = eff_pool.get("slots") or {}
         cooldowns = eff_pool.get("cooldowns") or {}
         slot_cfg = slots.get(slot_id) or {}
-        prev_cd = CooldownState.from_dict(cooldowns.get(slot_id))
+        account_key = str(slot_cfg.get("accountKey") or "").strip()
+        prev_cd = CooldownState.from_dict(cooldowns.get(slot_id)) or (
+            CooldownState.from_dict(cooldowns.get(f"account:{account_key}")) if account_key else None
+        )
 
         cd = classify_quota_cooldown(
             http_status=signal.http_status,
@@ -274,7 +277,8 @@ class ChannelPool:
                 attempts.append({"slotId": sid, "error": "adapter_not_registered"})
                 continue
             if adapter.adapter_kind == "openai_compat_api" and hasattr(adapter, "configure_slot"):
-                if getattr(adapter, "_get_slot_cfg", lambda _s: None)(sid) is None:
+                cur_cfg = getattr(adapter, "_get_slot_cfg", lambda _s: None)(sid)
+                if cur_cfg != slot:
                     adapter.configure_slot(sid, slot)  # type: ignore[attr-defined]
 
             with self._lock:

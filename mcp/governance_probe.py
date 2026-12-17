@@ -114,7 +114,10 @@ def apply_reply_sentinels(mission_id: str, reply_text: str) -> list[dict[str, An
     parsed = parse_governance_sentinels(reply_text)
     if not parsed:
         return []
-    digest = gs.sha256_bytes(gs.canonical_json_bytes(parsed))[:16]
+    # Hash BOTH parsed actions and the normalized reply text so re-claiming an item
+    # in a later turn after STALE/REGRESSED is never silently dropped (H7).
+    reply_norm = " ".join(str(reply_text or "").split())
+    digest = gs.sha256_bytes(gs.canonical_json_bytes({"parsed": parsed, "replySha": gs.sha256_text(reply_norm)[:16]}))[:16]
     state = gs.load_state(mission_id)
     if state.get("lastSentinelDigest") == digest:
         return []
@@ -356,6 +359,7 @@ def run_probe(
     now_epoch: float | None = None,
     director_active: bool | None = None,
     worker_active: bool | None = None,
+    defer_warn_notify: bool = False,
 ) -> dict[str, Any]:
     """Execute one 0-token deterministic governance probe cycle."""
     now = float(now_epoch if now_epoch is not None else time.time())
@@ -440,7 +444,7 @@ def run_probe(
                 main_src_dirty = [
                     p
                     for p in main_dirty
-                    if not p.endswith(".md") and not gs._matches_any_glob(p, gs.DEFAULT_EXCLUDE_GLOBS)
+                    if not p.lower().endswith(".md") and not gs._matches_any_glob(p, gs.DEFAULT_EXCLUDE_GLOBS)
                 ]
                 main_fp_id = _alert_fingerprint("main_repo_modified_directly")
                 if main_src_dirty:
@@ -760,7 +764,9 @@ def run_probe(
         elif warn_reasons and (int(state.get("driftScore") or 0) >= DRIFT_WAKE_THRESHOLD or any(r.startswith("timebox_expired:") for r in warn_reasons)):
             severity = "warn"
             event = "governance_drift_warn"
-            wake_host = bool(notify_warn)
+            # When caller defers warn delivery (e.g. tools currently running), do NOT stamp
+            # lastNotifiedAt/NOTIFIED so the next idle poll wakes cleanly instead of 30m blackout (H9).
+            wake_host = False if defer_warn_notify else bool(notify_warn)
 
         if wake_host and not shadow:
             now_iso = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")

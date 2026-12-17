@@ -58,7 +58,18 @@ class BrowserExtAdapter:
     def _get_bridge_json(self, path: str, *, timeout: float = 5.0) -> dict[str, Any]:
         if self._http_json is not None:
             return self._http_json("GET", path, None, timeout)
-        req = urllib.request.Request(f"{self._bridge_base}{path}", method="GET")
+        headers = {"Accept": "application/json"}
+        try:
+            import mode_state
+
+            tok_file = mode_state.get_base_dir() / "supervisor-bridge.token"
+            if tok_file.exists():
+                tok = tok_file.read_text(encoding="utf-8", errors="replace").strip()
+                if tok:
+                    headers["X-Supervisor-Token"] = tok
+        except Exception:
+            pass
+        req = urllib.request.Request(f"{self._bridge_base}{path}", headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")

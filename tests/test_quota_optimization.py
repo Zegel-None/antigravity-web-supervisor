@@ -3,13 +3,21 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+# Isolate MCP_SUPERASSISTANT_DIR BEFORE importing bridge/server.py or supervisor_mcp.py
+# so unit tests NEVER write fake telemetry/logs into live ~/mcp-superassistant/ (RT1).
+_TEST_ISOLATED_HOME = Path(tempfile.mkdtemp(prefix="test_quota_opt_home_"))
+os.environ["MCP_SUPERASSISTANT_DIR"] = str(_TEST_ISOLATED_HOME)
+atexit.register(lambda: shutil.rmtree(_TEST_ISOLATED_HOME, ignore_errors=True))
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "mcp"))
@@ -598,6 +606,446 @@ def test_v2_4_patch_file_adversarial_invariants() -> None:
                 os.environ["WEB_SUPERVISOR_MODE_FILE"] = prev_mf
 
 
+def test_v2_5_red_team_audit_regressions() -> None:
+    """Regressions for H8, H11, H12, Live Evidence #1 (agent:node:slug), #2 (read_tool_manifest), #3 (stale RPC tokens)."""
+    bridge_srv._clear_read_files_dedup_cache()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        big_file = root / "big_range.py"
+        big_file.write_text("\n".join(f"line_{i:04d} = '{'A' * 60}'" for i in range(1, 1001)) + "\n", encoding="utf-8")
+
+        client = _FakeUpstreamClient(root)
+
+        # H11: read_files dedup must distinguish `limit` and `line_range`
+        lines_300 = "\n".join(big_file.read_text(encoding="utf-8").splitlines()[:300])
+        lines_900 = "\n".join(big_file.read_text(encoding="utf-8").splitlines()[:900])
+        client.next_responses = [
+            {"result": {"content": [{"type": "text", "text": lines_300}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": lines_900}], "isError": False}},
+        ]
+        r_l1 = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 101, "method": "tools/call",
+             "params": {"name": "read_files", "arguments": {"session_id": "s-lim", "project": "RAG-Retrieval", "items": [{"path": "big_range.py", "start_line": 1, "limit": 300}]}}},
+        )
+        r_l2 = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 102, "method": "tools/call",
+             "params": {"name": "read_files", "arguments": {"session_id": "s-lim", "project": "RAG-Retrieval", "items": [{"path": "big_range.py", "start_line": 1, "limit": 900}]}}},
+        )
+        assert len(client.calls) == 2, "Changing `limit` must NEVER hit read_files dedup cache"
+        assert "line_0900" in r_l2["result"]["content"][0]["text"]
+        assert "dedup_unchanged" not in r_l1["result"]["content"][0]["text"]
+
+        # H12: observe_jobs Stage-2 with observation token must preserve Stage-1 output
+        client.calls.clear()
+        client.next_responses = [
+            {"result": {"content": [{"type": "text", "text": json.dumps({"status": "running", "next_observation_token": "tok_stage1_abc", "output": "STAGE1_TRACEBACK"})}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": json.dumps({"status": "completed", "output": "STAGE2_TAIL"})}], "isError": False}},
+        ]
+        r_obs = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 103, "method": "tools/call",
+             "params": {"name": "observe_jobs", "arguments": {"items": [{"job_id": "j1"}], "wait_secs": 80}}},
+        )
+        joined_obs = "\n".join(c.get("text", "") for c in r_obs["result"]["content"])
+        assert "STAGE1_TRACEBACK" in joined_obs and "STAGE2_TAIL" in joined_obs, joined_obs
+
+        # Live Evidence #1: resolve_project_root accepts agent:<node>:<slug> against bare TOML id, and parses JSON list_projects
+        parsed_json = bridge_srv.UpstreamClient._parse_list_projects_text(
+            json.dumps({"success": True, "output": {"projects": [{"project_id": "agent:Zegel-1:norm-v3-2-full-7bc4dce6", "name": "norm-v3", "path": str(root)}]}})
+        )
+        assert len(parsed_json) == 1 and parsed_json[0]["full_id"] == "agent:Zegel-1:norm-v3-2-full-7bc4dce6"
+
+        class _BareTomlClient(bridge_srv.UpstreamClient):
+            def __init__(self) -> None:
+                pass
+            def list_projects(self, force_refresh: bool = False) -> list[dict[str, str]]:
+                return [{"ref": "~p1", "full_id": "norm-v3-2-full-7bc4dce6", "name": "norm-v3", "path": str(root), "status": "registry"}]
+
+        bc = _BareTomlClient()
+        assert bc.resolve_project_root("agent:Zegel-e00deaec00f04191:norm-v3-2-full-7bc4dce6") == root.resolve()
+
+        # Live Evidence #2: read_tool_manifest strips webcodex. prefix & forwards JSON-RPC -32602 cleanly without RuntimeError
+        client.calls.clear()
+        client.next_responses = [{"error": {"code": -32602, "message": "invalid arguments"}}]
+        r_man = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 104, "method": "tools/call",
+             "params": {"name": "read_tool_manifest", "arguments": {"tool_name": "webcodex.edit_project_files"}}},
+        )
+        assert "error" in r_man and r_man["error"]["code"] == -32602, r_man
+        assert client.calls[0][1]["arguments"]["tool_name"] == "edit_project_files"
+
+        # H8: Browser tool descriptions must not advertise invalid enum values
+        btools = {t["name"]: t for t in sup._tools_for_caller(caller="browser", mode="direct")}
+        dprops = btools["web_dispatch_task"]["inputSchema"]["properties"]
+        assert "'thinking'" not in dprops["gemini_tool"]["description"]
+        assert "'low'" not in dprops["thinking_level"]["description"]
+        assert "'high'" not in dprops["thinking_level"]["description"]
+
+        # Live Evidence #3: _enrich_context_tokens flags stale RPC when streamCompletedAt > contextTokenTs + 15s
+        snap_frozen = {
+            "ok": True,
+            "url": "https://aistudio.google.com/apps/demo",
+            "contextTokens": 150695,
+            "contextTokenSource": "aistudio_server_rpc",
+            "contextTokenTs": 1700000000000,  # ms
+            "contextTextChars": 60000,
+            "contextTextHash": "h-frozen",
+            "contextText": "hello world " * 5000,
+            "network": {"source": "main_tap", "phase": "completed", "streamCompletedAt": 1700000120.0},
+        }
+        enriched = sup._enrich_context_tokens(999, snap_frozen, fetch_if_missing=False)
+        assert enriched.get("contextRpcStale") is True, enriched
+
+
+def test_v2_6_live_forensic_fixes() -> None:
+    """Regressions for live forensic findings: observe_jobs wait-timeout false abort, omitted session_id dedup,
+    pagination outline tip, edit_project_files governance guard, read_tool_manifest tools alias, run_shell None floor."""
+    import governance_store as gs
+
+    bridge_srv._clear_read_files_dedup_cache()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        client = _FakeUpstreamClient(root)
+
+        # 1. observe_jobs Stage-2 MUST continue when WebCodex returns wait.outcome=="timeout" AND stdout contains "0 failed / completed"
+        stage1_real_payload = {
+            "success": True,
+            "output": {
+                "items": [
+                    {
+                        "job_id": "wc_job_1",
+                        "status": "running",
+                        "terminal": False,
+                        "observation_token": "wj3_live_tok_stage1.1.0",
+                        "command_execution_state": "running",
+                        "continuation": {
+                            "arguments": {"items": [{"job_id": "wc_job_1", "after_observation_token": "wj3_fallback_wrong_tok"}]}
+                        },
+                        "stdout_tail": "Suite A completed 2/10, 0 failed so far...",
+                    }
+                ],
+                "wait": {"outcome": "timeout"},
+            },
+            "error": None,
+        }
+        stage2_real_payload = {
+            "success": True,
+            "output": {
+                "items": [
+                    {
+                        "job_id": "wc_job_1",
+                        "status": "completed",
+                        "terminal": True,
+                        "observation_token": "wj3_live_tok_stage2.2.0",
+                        "stdout_tail": "ALL DONE",
+                    }
+                ],
+                "wait": {"outcome": "terminal"},
+            },
+            "error": None,
+        }
+        client.next_responses = [
+            {"result": {"content": [{"type": "text", "text": json.dumps(stage1_real_payload)}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": json.dumps(stage2_real_payload)}], "isError": False}},
+        ]
+        r_obs = bridge_srv.handle_rpc_request(
+            client,
+            {
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "webcodex.observe_jobs",
+                    "arguments": {"items": [{"job_id": "wc_job_1"}], "wait_secs": 55, "wake_on": "terminal"},
+                },
+            },
+        )
+        assert len(client.calls) == 2, f"Expected Stage-2 continuation despite wait.outcome=timeout, got {len(client.calls)}"
+        assert client.calls[1][1]["arguments"]["items"][0]["after_observation_token"] == "wj3_live_tok_stage1.1.0"
+        assert "ALL DONE" in "\n".join(c.get("text", "") for c in r_obs["result"]["content"])
+
+        # 2. read_files dedup works WITHOUT session_id + initialize clears it + pagination triggers [outline_tip]
+        big_py = root / "big_paged.py"
+        big_py.write_text("\n".join(f"def fn_{i}():\n    return '{'x' * 40}'\n" for i in range(250)), encoding="utf-8")
+        chunk1 = big_py.read_text(encoding="utf-8")[:15000]
+        chunk2 = big_py.read_text(encoding="utf-8")[15000:30000]
+        client.calls.clear()
+        client.next_responses = [
+            {"result": {"content": [{"type": "text", "text": chunk1}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": chunk2}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": chunk1}], "isError": False}},
+        ]
+        r_d1 = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 202, "method": "tools/call",
+             "params": {"name": "read_files", "arguments": {"project": "RAG-Retrieval", "items": [{"path": "big_paged.py", "start_line": 1, "limit": 150}]}}},
+        )
+        r_d2 = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 203, "method": "tools/call",
+             "params": {"name": "read_files", "arguments": {"project": "RAG-Retrieval", "items": [{"path": "big_paged.py", "start_line": 1, "limit": 150}]}}},
+        )
+        assert len(client.calls) == 1, "Exact repeat read_files without session_id must hit dedup cache"
+        assert json.loads(r_d2["result"]["content"][0]["text"])["dedup_unchanged"] is True
+
+        # Second distinct page of the same >350-line file appends non-truncating [outline_tip]
+        r_p2 = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 204, "method": "tools/call",
+             "params": {"name": "read_files", "arguments": {"project": "RAG-Retrieval", "items": [{"path": "big_paged.py", "start_line": 151, "limit": 150}]}}},
+        )
+        assert len(client.calls) == 2
+        assert r_p2["result"]["content"][0]["text"] == chunk2
+        assert any("[outline_tip]" in c.get("text", "") for c in r_p2["result"]["content"])
+
+        # initialize clears implicit dedup cache so fresh session never gets stale stub
+        bridge_srv._clear_read_files_dedup_cache()
+        r_after_init = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 205, "method": "tools/call",
+             "params": {"name": "read_files", "arguments": {"project": "RAG-Retrieval", "items": [{"path": "big_paged.py", "start_line": 1, "limit": 150}]}}},
+        )
+        assert len(client.calls) == 3 and r_after_init["result"]["content"][0]["text"] == chunk1
+
+        # 3. edit_project_files enforces 0ms governance guard BEFORE hitting upstream
+        locked_fp = root / "locked_eval_epf.py"
+        locked_fp.write_text("assert True\n", encoding="utf-8")
+        prev_mode = os.environ.get("WEB_SUPERVISOR_MODE_FILE")
+        prev_base = os.environ.get("MCP_SUPERASSISTANT_DIR")
+        mode_file = root / "mode_epf.json"
+        gov_root = root / "gov_epf_home"
+        gov_root.mkdir(exist_ok=True)
+        contract_file = root / "epf_contract.json"
+        contract_file.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "missionId": "m_epf_guard",
+                    "repos": {"wt": {"path": str(root), "vcs": "none"}},
+                    "workspaceRepoKey": "wt",
+                    "protectedAssets": [
+                        {"id": "PA-1", "repoKey": "wt", "paths": ["locked_eval_epf.py"], "policy": "read_only_strict"}
+                    ],
+                    "items": [{"id": "I-1", "title": "t1", "expectedPaths": ["big_paged.py"]}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        os.environ["WEB_SUPERVISOR_MODE_FILE"] = str(mode_file)
+        os.environ["MCP_SUPERASSISTANT_DIR"] = str(gov_root)
+        try:
+            gs.init_mission(str(contract_file), overwrite=True)
+            mode_state.update_mode_state(mode="direct", mission_id="m_epf_guard", path=mode_file)
+            client.calls.clear()
+            r_epf = bridge_srv.handle_rpc_request(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 206,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "webcodex.edit_project_files",
+                        "arguments": {
+                            "project": "RAG-Retrieval",
+                            "changes": [{"kind": "edit", "path": "locked_eval_epf.py", "edits": [{"old_text": "True", "new_text": "False"}]}],
+                        },
+                    },
+                },
+            )
+            assert r_epf["result"]["isError"] is True
+            assert "GOVERNANCE_GUARD_BLOCKED" in r_epf["result"]["content"][0]["text"]
+            assert len(client.calls) == 0, "Blocked edit_project_files must NOT be forwarded upstream"
+        finally:
+            if prev_mode is None:
+                os.environ.pop("WEB_SUPERVISOR_MODE_FILE", None)
+            else:
+                os.environ["WEB_SUPERVISOR_MODE_FILE"] = prev_mode
+            if prev_base is None:
+                os.environ.pop("MCP_SUPERASSISTANT_DIR", None)
+            else:
+                os.environ["MCP_SUPERASSISTANT_DIR"] = prev_base
+
+        # 4. handle_read_tool_manifest normalizes tools:["webcodex.edit_project_files"] -> tool_name:"edit_project_files"
+        client.calls.clear()
+        client.next_responses = [{"result": {"content": [{"type": "text", "text": "manifest ok"}], "isError": False}}]
+        r_alias = bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 207, "method": "tools/call",
+             "params": {"name": "webcodex.read_tool_manifest", "arguments": {"tools": ["webcodex.edit_project_files"]}}},
+        )
+        assert r_alias["result"]["isError"] is False
+        sent_args = client.calls[0][1]["arguments"]
+        assert sent_args.get("tool_name") == "edit_project_files" and "tools" not in sent_args
+
+        # 5. run_shell omitted sync_wait_secs floored to min(55, timeout_secs); explicit 0 preserved
+        client.calls.clear()
+        bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 208, "method": "tools/call",
+             "params": {"name": "webcodex.run_shell", "arguments": {"project": "RAG-Retrieval", "command": "echo a"}}},
+        )
+        assert client.calls[0][1]["arguments"]["sync_wait_secs"] == 55
+        client.calls.clear()
+        bridge_srv.handle_rpc_request(
+            client,
+            {"jsonrpc": "2.0", "id": 209, "method": "tools/call",
+             "params": {"name": "webcodex.run_shell", "arguments": {"project": "RAG-Retrieval", "command": "echo b", "timeout_secs": 20}}},
+        )
+        assert client.calls[0][1]["arguments"]["sync_wait_secs"] == 20
+
+        # 6. Universal Build rules remain ultra-short (< 800 chars)
+        assert len(sup.DEFAULT_UNIVERSAL_BUILD_RULES) < 800
+
+
+def test_v2_7_round2_red_team_regressions() -> None:
+    """Regressions for Round-2 audit: R2-H4 (edit_project_files fail-closed), R2-H5 (dual-tab read_files dedup),
+    R2-H6 (multi-local read_tool_manifest), R2-H7 (observe_jobs Stage-2 JSON), R2-H10 (outline_tip error + float wait)."""
+    import governance_store as gs
+    import time
+
+    bridge_srv._clear_read_files_dedup_cache()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "wt"
+        root.mkdir()
+        other_root = Path(tmp) / "other_repo"
+        other_root.mkdir()
+        (root / "locked.py").write_text("x = 1\n", encoding="utf-8")
+        (other_root / "other_locked.py").write_text("y = 1\n", encoding="utf-8")
+        big_py = root / "big.py"
+        big_py.write_text("\n".join(f"def fn_{i}():\n    return '{'a'*45}'\n" for i in range(250)), encoding="utf-8")
+        big_txt = big_py.read_text(encoding="utf-8")
+
+        class _StrictClient(_FakeUpstreamClient):
+            def resolve_project_root(self, project: str) -> Path:
+                if project == "bad_alias":
+                    raise ValueError("unknown project")
+                return super().resolve_project_root(project)
+
+        client = _StrictClient(root)
+
+        # R2-H4: edit_project_files governance blocks from_path, ../other_repo escape, and unresolvable project when mission active
+        prev_mode = os.environ.get("WEB_SUPERVISOR_MODE_FILE")
+        prev_base = os.environ.get("MCP_SUPERASSISTANT_DIR")
+        mode_file = Path(tmp) / "r2_mode.json"
+        gov_root = Path(tmp) / "r2_gov"
+        gov_root.mkdir()
+        contract_file = Path(tmp) / "r2_contract.json"
+        contract_file.write_text(
+            json.dumps({
+                "schemaVersion": 1, "missionId": "m_r2_h4",
+                "repos": {"wt": {"path": str(root), "vcs": "none"}, "other": {"path": str(other_root), "vcs": "none"}},
+                "workspaceRepoKey": "wt",
+                "protectedAssets": [
+                    {"id": "PA-1", "repoKey": "wt", "paths": ["locked.py"], "policy": "read_only_strict"},
+                    {"id": "PA-2", "repoKey": "other", "paths": ["other_locked.py"], "policy": "read_only_strict"},
+                ],
+                "items": [{"id": "I-1", "title": "t1", "expectedPaths": ["big.py"]}],
+            }),
+            encoding="utf-8",
+        )
+        os.environ["WEB_SUPERVISOR_MODE_FILE"] = str(mode_file)
+        os.environ["MCP_SUPERASSISTANT_DIR"] = str(gov_root)
+        try:
+            gs.init_mission(str(contract_file), overwrite=True)
+            mode_state.update_mode_state(mode="direct", mission_id="m_r2_h4", path=mode_file)
+            assert bridge_srv._check_edit_project_files_governance(
+                client, {"project": "wt", "changes": [{"kind": "rename", "from_path": "locked.py", "new_path": "x.py"}]}
+            ) is not None
+            assert bridge_srv._check_edit_project_files_governance(
+                client, {"project": "wt", "changes": [{"kind": "edit", "path": "../other_repo/other_locked.py"}]}
+            ) is not None
+            assert bridge_srv._check_edit_project_files_governance(
+                client, {"project": "bad_alias", "changes": [{"kind": "edit", "path": "locked.py"}]}
+            ) is not None
+        finally:
+            if prev_mode is None:
+                os.environ.pop("WEB_SUPERVISOR_MODE_FILE", None)
+            else:
+                os.environ["WEB_SUPERVISOR_MODE_FILE"] = prev_mode
+            if prev_base is None:
+                os.environ.pop("MCP_SUPERASSISTANT_DIR", None)
+            else:
+                os.environ["MCP_SUPERASSISTANT_DIR"] = prev_base
+
+        # R2-H5: Concurrent multi-tab activity disables implicit __default__ read_files dedup (no Director->Build cross-contamination)
+        bridge_srv._clear_read_files_dedup_cache()
+        client.calls.clear()
+        client.next_responses = [
+            {"result": {"content": [{"type": "text", "text": big_txt}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": big_txt}], "isError": False}},
+        ]
+        now_ts = time.time()
+        with bridge_srv._atp_lock:
+            prev_sigs = dict(bridge_srv._sup_net_signals)
+            bridge_srv._sup_net_signals[1001] = {"phase": "streaming", "updatedAt": now_ts}
+            bridge_srv._sup_net_signals[1002] = {"phase": "streaming", "updatedAt": now_ts}
+        try:
+            r1 = bridge_srv.handle_rpc_request(
+                client, {"jsonrpc": "2.0", "id": 301, "method": "tools/call",
+                         "params": {"name": "read_files", "arguments": {"project": "wt", "items": [{"path": "big.py"}]}}}
+            )
+            r2 = bridge_srv.handle_rpc_request(
+                client, {"jsonrpc": "2.0", "id": 302, "method": "tools/call",
+                         "params": {"name": "read_files", "arguments": {"project": "wt", "items": [{"path": "big.py"}]}}}
+            )
+            assert len(client.calls) == 2 and "dedup_unchanged" not in r2["result"]["content"][0]["text"]
+            assert r1["result"]["content"][0]["text"] == big_txt
+        finally:
+            with bridge_srv._atp_lock:
+                bridge_srv._sup_net_signals.clear()
+                bridge_srv._sup_net_signals.update(prev_sigs)
+
+        # R2-H6: handle_read_tool_manifest with tools=[2 local tools] returns BOTH manifests without hitting upstream
+        client.calls.clear()
+        r_loc = bridge_srv.handle_read_tool_manifest(client, {"tools": ["webcodex.patch_file", "webcodex.read_code_outline"]})
+        assert len(client.calls) == 0
+        txt_loc = r_loc["content"][0]["text"]
+        assert "patch_file" in txt_loc and "read_code_outline" in txt_loc
+
+        # R2-H7: observe_jobs Stage-2 keeps content[0] valid JSON & skips duplicating empty Stage-1 tails
+        client.calls.clear()
+        s1_empty = {"success": True, "output": {"items": [{"job_id": "j1", "status": "running", "terminal": False, "observation_token": "tok1", "stdout_tail": ""}], "wait": {"outcome": "timeout"}}}
+        s2_done = {"success": True, "output": {"items": [{"job_id": "j1", "status": "completed", "terminal": True, "observation_token": "tok2", "stdout_tail": "OK"}], "wait": {"outcome": "terminal"}}}
+        client.next_responses = [
+            {"result": {"content": [{"type": "text", "text": json.dumps(s1_empty)}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": json.dumps(s2_done)}], "isError": False}},
+        ]
+        r_obs = bridge_srv.handle_rpc_request(
+            client, {"jsonrpc": "2.0", "id": 303, "method": "tools/call",
+                     "params": {"name": "observe_jobs", "arguments": {"items": [{"job_id": "j1"}], "wait_secs": 80}}}
+        )
+        assert len(r_obs["result"]["content"]) == 1
+        assert json.loads(r_obs["result"]["content"][0]["text"])["output"]["items"][0]["stdout_tail"] == "OK"
+
+        # R2-H10: read_files error must NOT append [outline_tip], and float sync_wait_secs=10.0 is floored to 55
+        bridge_srv._clear_read_files_dedup_cache()
+        client.calls.clear()
+        client.next_responses = [
+            {"result": {"content": [{"type": "text", "text": "err1"}], "isError": True}},
+            {"result": {"content": [{"type": "text", "text": "err2"}], "isError": True}},
+        ]
+        bridge_srv.handle_rpc_request(
+            client, {"jsonrpc": "2.0", "id": 304, "method": "tools/call",
+                     "params": {"name": "read_files", "arguments": {"project": "wt", "items": [{"path": "big.py", "start_line": 1, "limit": 50}]}}}
+        )
+        r_err2 = bridge_srv.handle_rpc_request(
+            client, {"jsonrpc": "2.0", "id": 305, "method": "tools/call",
+                     "params": {"name": "read_files", "arguments": {"project": "wt", "items": [{"path": "big.py", "start_line": 51, "limit": 50}]}}}
+        )
+        assert not any("[outline_tip]" in c.get("text", "") for c in r_err2["result"]["content"])
+
+        client.calls.clear()
+        bridge_srv.handle_rpc_request(
+            client, {"jsonrpc": "2.0", "id": 306, "method": "tools/call",
+                     "params": {"name": "run_shell", "arguments": {"project": "wt", "command": "echo hi", "sync_wait_secs": 10.0}}}
+        )
+        assert client.calls[0][1]["arguments"]["sync_wait_secs"] == 55
+
+
 def main() -> int:
     test_p0_1_browser_supervise_long_poll_and_compact_circuit_breaker()
     test_p0_2_observe_jobs_and_run_shell_wait_floors()
@@ -607,7 +1055,10 @@ def main() -> int:
     test_v2_2_read_code_outline_and_patch_file_with_governance_guard()
     test_v2_3_terminal_ansi_progress_cleaner_and_compact_json()
     test_v2_4_patch_file_adversarial_invariants()
-    print("ALL QUOTA OPTIMIZATION TESTS PASSED (8/8)!")
+    test_v2_5_red_team_audit_regressions()
+    test_v2_6_live_forensic_fixes()
+    test_v2_7_round2_red_team_regressions()
+    print("ALL QUOTA OPTIMIZATION TESTS PASSED (11/11)!")
     return 0
 
 
