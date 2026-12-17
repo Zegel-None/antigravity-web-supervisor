@@ -23,17 +23,59 @@ fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
 const EXT_BUNDLE = path.join(EXT_DIR, 'content', 'index.iife.js');
 const BACKUP_BUNDLE = path.join(BACKUP_DIR, 'index.iife.js.v0.3.0.bak');
+const PATCH1_ANCHOR = 'tS=["list_projects","work_on_project","search_project_texts","read_files","run_shell"]';
+const BG_ANCHOR = 'B.debug("Background script loaded");';
+
+function isPristineContentBundle(src) {
+  return typeof src === 'string' && src.includes(PATCH1_ANCHOR) && !src.includes('__mcpSupervisorHandleCmd');
+}
+
+function isPristineBackgroundBundle(src) {
+  return typeof src === 'string' && src.includes(BG_ANCHOR) && !src.includes('__initAtpBridge');
+}
+
+function findPristineBackupCandidate(fileName, validator) {
+  const candidates = [
+    path.join(BACKUP_DIR, fileName),
+    path.join(EXT_DIR, 'backups', fileName),
+    path.join(path.dirname(EXT_DIR), 'webcodex-media-facade', 'backups', fileName),
+    path.join(path.dirname(EXT_DIR), 'backups', fileName),
+  ];
+  for (const cand of candidates) {
+    if (!fs.existsSync(cand)) continue;
+    try {
+      const text = fs.readFileSync(cand, 'utf8').replace(/^\uFEFF/, '');
+      if (validator(text)) return { path: cand, text };
+    } catch {}
+  }
+  return null;
+}
+
 if (!fs.existsSync(EXT_BUNDLE)) {
   console.error(`Extension bundle not found: ${EXT_BUNDLE}`);
   process.exit(1);
 }
-if (!fs.existsSync(BACKUP_BUNDLE)) {
-  fs.copyFileSync(EXT_BUNDLE, BACKUP_BUNDLE);
-  console.log(`Created pristine backup: ${BACKUP_BUNDLE}`);
-}
 
-const sourcePath = fs.existsSync(BACKUP_BUNDLE) ? BACKUP_BUNDLE : EXT_BUNDLE;
-let code = fs.readFileSync(sourcePath, 'utf8').replace(/^\uFEFF/, '');
+// Resolve a VERIFIED pristine v0.3.0 content bundle; NEVER overwrite backup with an already-patched bundle!
+let code = '';
+const liveContentText = fs.readFileSync(EXT_BUNDLE, 'utf8').replace(/^\uFEFF/, '');
+const existingPristine = findPristineBackupCandidate('index.iife.js.v0.3.0.bak', isPristineContentBundle);
+if (existingPristine) {
+  code = existingPristine.text;
+  if (path.resolve(existingPristine.path) !== path.resolve(BACKUP_BUNDLE)) {
+    fs.copyFileSync(existingPristine.path, BACKUP_BUNDLE);
+    console.log(`Synced verified pristine backup into ${BACKUP_BUNDLE} (from ${existingPristine.path})`);
+  }
+} else if (isPristineContentBundle(liveContentText)) {
+  fs.copyFileSync(EXT_BUNDLE, BACKUP_BUNDLE);
+  code = liveContentText;
+  console.log(`Created verified pristine backup: ${BACKUP_BUNDLE}`);
+} else {
+  throw new Error(
+    `[Pristine Check] Neither ${EXT_BUNDLE} nor ${BACKUP_BUNDLE} is an unpatched MCP-SuperAssistant-G v0.3.0 bundle ` +
+    `(refusing to back up an already-patched file). Restore original v0.3.0 files or pass --backup-dir <dir-with-pristine-v0.3.0-bak>.`
+  );
+}
 
 function replaceExact(label, target, replacement) {
   const first = code.indexOf(target);
@@ -2256,12 +2298,28 @@ console.log('Successfully patched v0.3.0 and syntax-checked:', EXT_BUNDLE);
 // Patch 7b: ATP Loopback SSE + Tab Sync Bridge in background.js (connects to webcodex-media-facade 127.0.0.1:17755)
 const BG_BUNDLE = path.join(EXT_DIR, 'background.js');
 const BG_BACKUP = path.join(BACKUP_DIR, 'background.js.v0.3.0.bak');
-if (!fs.existsSync(BG_BACKUP) && fs.existsSync(BG_BUNDLE)) {
-  fs.copyFileSync(BG_BUNDLE, BG_BACKUP);
+let bgCode = '';
+const existingBgPristine = findPristineBackupCandidate('background.js.v0.3.0.bak', isPristineBackgroundBundle);
+if (existingBgPristine) {
+  bgCode = existingBgPristine.text;
+  if (path.resolve(existingBgPristine.path) !== path.resolve(BG_BACKUP)) {
+    fs.copyFileSync(existingBgPristine.path, BG_BACKUP);
+    console.log(`Synced verified pristine background backup into ${BG_BACKUP} (from ${existingBgPristine.path})`);
+  }
+} else if (fs.existsSync(BG_BUNDLE)) {
+  const liveBgText = fs.readFileSync(BG_BUNDLE, 'utf8').replace(/^\uFEFF/, '');
+  if (isPristineBackgroundBundle(liveBgText)) {
+    fs.copyFileSync(BG_BUNDLE, BG_BACKUP);
+    bgCode = liveBgText;
+    console.log(`Created verified pristine background backup: ${BG_BACKUP}`);
+  } else {
+    throw new Error(
+      `[Pristine Check] Neither ${BG_BUNDLE} nor ${BG_BACKUP} is an unpatched v0.3.0 background.js ` +
+      `(refusing to back up an already-patched file). Pass --backup-dir <dir-with-pristine-v0.3.0-bak>.`
+    );
+  }
 }
-if (fs.existsSync(BG_BACKUP)) {
-  let bgCode = fs.readFileSync(BG_BACKUP, 'utf8').replace(/^\uFEFF/, '');
-  const BG_ANCHOR = 'B.debug("Background script loaded");';
+if (bgCode) {
   const bgIdx = bgCode.indexOf(BG_ANCHOR);
   if (bgIdx === -1) {
     throw new Error('[Patch 7b] background.js anchor not found');

@@ -1683,6 +1683,23 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "workers": enriched,
             "recentTelemetry": telem,
         }
+        # Detect stale boundTabs (closed/replaced tabs) so hosts get an immediate rebind hint (0 extra RPCs)
+        live_ids = {int(w["tabId"]) for w in workers if isinstance(w, dict) and isinstance(w.get("tabId"), int)}
+        bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
+        stale_bound: dict[str, int] = {}
+        for role_key in ("directorTabId", "workerTabId"):
+            bid = mode_state.parse_opt_tab_id(bt.get(role_key))
+            if bid is not None and bid not in live_ids:
+                stale_bound[role_key] = bid
+        if stale_bound:
+            out_list["orchestrationMode"]["staleBoundTabs"] = stale_bound
+            if caller != "browser":
+                live_gemini = [int(w["tabId"]) for w in enriched if str(w.get("site") or "").lower() == "gemini" and isinstance(w.get("tabId"), int)]
+                live_build = [int(w["tabId"]) for w in enriched if str(w.get("site") or "").lower() == "ai studio" and isinstance(w.get("tabId"), int)]
+                out_list["orchestrationMode"]["rebindHint"] = (
+                    f"Bound tab(s) {stale_bound} are no longer open. Live tabs: Gemini={live_gemini}, AI Studio={live_build}. "
+                    "Call web_intervene(action='set_mode', director_tab_id=..., worker_tab_id=...) to rebind."
+                )
         if caller != "browser":
             out_list["poolSummary"] = _get_channel_pool().status_summary(state=mstate)
             out_list["cdpStatus"] = get_default_cdp_manager().status(probe=False)
@@ -1766,7 +1783,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     peer_active = _is_director_waiting_for_active_peer(tab_id, inspect_res, [peer_snap], mstate)
         diag, rec = _classify_health(inspect_res, telem, peer_active_in_direct=peer_active)
         mstate = _sync_build_quota_marker(inspect_res, diag, mstate)
-        return {
+        out_sup: dict[str, Any] = {
             "ok": bool(inspect_res.get("ok")),
             "tabId": tab_id,
             "orchestrationMode": _build_orchestration_summary(mstate, caller),
@@ -1785,6 +1802,22 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "worker": inspect_res,
             "telemetry": telem,
         }
+        if not inspect_res.get("ok") and caller != "browser":
+            # Surface live tabs & rebind hint when a stale/closed tabId was inspected
+            live_probe = _rpc("list_workers", timeout_sec=6.0)
+            if live_probe.get("ok") and isinstance(live_probe.get("workers"), list):
+                avail = [
+                    {"tabId": w.get("tabId"), "site": w.get("site"), "channelMode": w.get("channelMode"), "title": w.get("title")}
+                    for w in live_probe["workers"]
+                    if isinstance(w, dict) and isinstance(w.get("tabId"), int)
+                ]
+                out_sup["availableTabs"] = avail
+                out_sup["rebindHint"] = (
+                    f"Tab {tab_id} is offline/closed ({inspect_res.get('error') or 'unresponsive'}). "
+                    f"Available live tabs: {[(a['tabId'], a['site']) for a in avail]}. "
+                    "Use web_intervene(action='set_mode', ...) to rebind if this was a bound tab."
+                )
+        return out_sup
 
     if name == "web_dispatch_task":
         tab_id = _require_positive_tab_id(args)
@@ -2002,7 +2035,35 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": False, "error": "missing_or_invalid_tab_id", "action": action}
             return _get_browser_adapter().read_full_reply(tab_id)
         if action == "reload_extension":
-            return _rpc("reload_extension", timeout_sec=10.0)
+            res = _rpc("reload_extension", timeout_sec=10.0)
+            if not res.get("ok"):
+                return res
+            # Poll bridge /supervisor/health to verify extension reconnect & surface live bridgeVersion
+            wait_t0 = time.monotonic()
+            reconnected = False
+            health: dict[str, Any] = {}
+            time.sleep(0.8)
+            while (time.monotonic() - wait_t0) < 8.0:
+                health = _http_json("GET", "/supervisor/health", None, timeout=3.0)
+                if health.get("ok") and health.get("extensionConnected"):
+                    reconnected = True
+                    break
+                time.sleep(0.5)
+            out_rel: dict[str, Any] = {
+                **res,
+                "serverVersion": "1.4.0",
+                "reconnected": reconnected,
+                "reconnectWaitSec": round(time.monotonic() - wait_t0, 2),
+                "bridgeVersion": str(health.get("bridgeVersion") or "unknown"),
+                "extensionConnected": bool(health.get("extensionConnected", False)),
+                "tabCount": int(health.get("tabCount") or 0),
+            }
+            if out_rel["bridgeVersion"] and out_rel["bridgeVersion"] != "supervisor-v2":
+                out_rel["bridgeVersionWarning"] = (
+                    f"Bridge is running '{out_rel['bridgeVersion']}' instead of 'supervisor-v2'; "
+                    "restart the bridge process (or 3006 proxy) using bridge/server.py to enable /supervisor/net_event & /supervisor/full_reply."
+                )
+            return out_rel
         tab_id = _require_positive_tab_id(args)
         if tab_id is None:
             return {"ok": False, "error": "missing_or_invalid_tab_id", "action": action}

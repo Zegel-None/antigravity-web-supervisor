@@ -537,6 +537,71 @@ def test_bug_regressions_ui_lag_stale_429_and_secret_strip() -> None:
                 os.environ["WEB_SUPERVISOR_MODE_FILE"] = prev_env
 
 
+def test_stale_bound_tab_rebind_hint_and_reload_extension_verify() -> None:
+    orig_rpc = sup._rpc
+    orig_http = sup._http_json
+    orig_env = os.environ.get("WEB_SUPERVISOR_MODE_FILE")
+    orig_caller = os.environ.get("WEB_SUPERVISOR_CALLER")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "supervisor-mode.json"
+            os.environ["WEB_SUPERVISOR_MODE_FILE"] = str(sf)
+            os.environ["WEB_SUPERVISOR_CALLER"] = "host"
+            mode_state.update_mode_state(mode="direct", director_tab_id=101, worker_tab_id=999, path=sf)
+
+            live_workers = [
+                {"tabId": 101, "site": "Gemini", "channelMode": "gemini", "responsive": True, "ok": True, "state": "idle"},
+                {"tabId": 202, "site": "AI Studio", "channelMode": "aistudio_build", "responsive": True, "ok": True, "state": "idle"},
+            ]
+
+            def _mock_rpc(action: str, tab_id: int | None = None, payload: Any = None, timeout_sec: float = 25.0) -> dict[str, Any]:
+                if action == "list_workers":
+                    return {"ok": True, "workers": live_workers}
+                if action == "inspect" and tab_id == 999:
+                    return {"ok": False, "error": "tab_not_allowed_ai_worker"}
+                if action == "reload_extension":
+                    return {"ok": True, "reloading": True}
+                return {"ok": True}
+
+            def _mock_http(method: str, path: str, body: Any = None, timeout: float = 30.0) -> dict[str, Any]:
+                if path == "/supervisor/health":
+                    return {"ok": True, "bridgeVersion": "supervisor-v1", "extensionConnected": True, "tabCount": 2}
+                return {"ok": False}
+
+            sup._rpc = _mock_rpc  # type: ignore[assignment]
+            sup._http_json = _mock_http  # type: ignore[assignment]
+
+            # 1. web_list_workers flags staleBoundTabs + actionable rebindHint
+            lw = sup._handle_tool_call("web_list_workers", {})
+            assert lw["ok"] is True
+            assert lw["orchestrationMode"]["staleBoundTabs"] == {"workerTabId": 999}
+            assert "202" in lw["orchestrationMode"]["rebindHint"]
+
+            # 2. web_supervise_worker on stale tab 999 returns availableTabs + rebindHint
+            sw = sup._handle_tool_call("web_supervise_worker", {"tab_id": 999})
+            assert sw["ok"] is False
+            assert len(sw["availableTabs"]) == 2
+            assert "set_mode" in sw["rebindHint"]
+
+            # 3. reload_extension verifies reconnect & warns when bridge is still supervisor-v1
+            rel = sup._handle_tool_call("web_intervene", {"action": "reload_extension"})
+            assert rel["ok"] is True and rel["reconnected"] is True
+            assert rel["bridgeVersion"] == "supervisor-v1"
+            assert rel["serverVersion"] == "1.4.0"
+            assert "supervisor-v2" in rel["bridgeVersionWarning"]
+    finally:
+        sup._rpc = orig_rpc  # type: ignore[assignment]
+        sup._http_json = orig_http  # type: ignore[assignment]
+        if orig_env is None:
+            os.environ.pop("WEB_SUPERVISOR_MODE_FILE", None)
+        else:
+            os.environ["WEB_SUPERVISOR_MODE_FILE"] = orig_env
+        if orig_caller is None:
+            os.environ.pop("WEB_SUPERVISOR_CALLER", None)
+        else:
+            os.environ["WEB_SUPERVISOR_CALLER"] = orig_caller
+
+
 if __name__ == "__main__":
     tests = [
         test_v1_state_synthesizes_default_pool,
@@ -546,6 +611,7 @@ if __name__ == "__main__":
         test_bridge_net_event_and_full_reply_endpoints,
         test_watch_worker_progress_sig_and_full_reply_extraction,
         test_bug_regressions_ui_lag_stale_429_and_secret_strip,
+        test_stale_bound_tab_rebind_hint_and_reload_extension_verify,
     ]
     for fn in tests:
         fn()

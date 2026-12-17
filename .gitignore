@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 venv/
 *.log
+logs/
 *.token
 *.jsonl
 .supervisor-backups/

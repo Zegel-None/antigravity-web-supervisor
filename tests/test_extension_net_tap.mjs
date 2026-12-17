@@ -228,6 +228,39 @@ function runPlanB5DetectorTests() {
   assert.equal(d3, null, 'Normal code block must not false-positive');
 }
 
+// 4. Verify patch_extension.mjs refuses to pollute .supervisor-backups with an already-patched bundle
+import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+
+function runPristineBackupGuardTest() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sup-pristine-guard-'));
+  try {
+    const extDir = path.join(tmpDir, 'fake-ext');
+    fs.mkdirSync(path.join(extDir, 'content'), { recursive: true });
+    // Write an ALREADY-PATCHED fake bundle (missing Patch 1 anchor, containing __mcpSupervisorHandleCmd)
+    fs.writeFileSync(
+      path.join(extDir, 'content', 'index.iife.js'),
+      'const __mcpSupervisorHandleCmd=()=>{}; /* already patched */',
+      'utf8',
+    );
+    const proc = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'extension', 'patch_extension.mjs'), '--ext-dir', extDir],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(proc.status, 0, 'patch_extension.mjs must fail when only an already-patched bundle is present');
+    assert.match(proc.stderr + proc.stdout, /Pristine Check/i);
+    assert.equal(
+      fs.existsSync(path.join(extDir, '.supervisor-backups', 'index.iife.js.v0.3.0.bak')),
+      false,
+      'Must NEVER write an already-patched bundle into .supervisor-backups/*.v0.3.0.bak',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 await runNetTapVmTests();
 runPlanB5DetectorTests();
-console.log('ALL EXTENSION NETWORK TAP & PLAN B-5 VM TESTS PASSED (5/5)!');
+runPristineBackupGuardTest();
+console.log('ALL EXTENSION NETWORK TAP, PLAN B-5 & PRISTINE GUARD VM TESTS PASSED (6/6)!');
