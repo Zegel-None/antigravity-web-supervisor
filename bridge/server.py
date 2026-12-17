@@ -2501,7 +2501,7 @@ _READ_FILES_DEDUP_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _READ_PAGINATION_TRACKER: dict[str, list[tuple[float, str]]] = {}
 _READ_DEDUP_TTL_SEC = float(os.environ.get("WEBCODEX_READ_DEDUP_TTL_SEC", "900") or "900")
 _READ_DEDUP_DEFAULT_TTL_SEC = float(os.environ.get("WEBCODEX_READ_DEDUP_DEFAULT_TTL_SEC", "300") or "300")
-_READ_DEDUP_MIN_BYTES = int(os.environ.get("WEBCODEX_READ_DEDUP_MIN_BYTES", "12288") or "12288")
+_READ_DEDUP_MIN_BYTES = int(os.environ.get("WEBCODEX_READ_DEDUP_MIN_BYTES", "4096") or "4096")
 _READ_LARGE_TIP_BYTES = int(os.environ.get("WEBCODEX_READ_LARGE_TIP_BYTES", "61440") or "61440")
 
 

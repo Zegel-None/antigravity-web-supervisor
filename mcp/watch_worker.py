@@ -290,6 +290,9 @@ def evaluate_direct_pair(
     worker_unresponsive_streak: int,
     director_unresponsive_streak: int,
     build_quota_exhausted_at: str = "",
+    worker_idle_since: float | None = None,
+    director_idle_since: float | None = None,
+    oom_debounce_sec: float = 15.0,
 ) -> tuple[str | None, int | None, str, str, str, str]:
     """Pure dual-tab direct-mode decision helper (unit-testable).
 
@@ -360,23 +363,33 @@ def evaluate_direct_pair(
 
     # 4. Proactive 200K context / high OOM governance (host drives HANDOFF + new_session)
     if w_diag in ("context_limit_200k", "oom_high_risk", "done_context_200k_warning", "done_oom_warning"):
-        return (
-            f"worker_{w_diag}",
-            2,
-            d_diag,
-            w_diag,
-            w_diag,
-            f"[Build Worker] {w_rec} Instruct Gemini director to ensure HANDOFF.md is written and rotate Build via new_session.",
-        )
+        if not (
+            w_diag == "oom_high_risk"
+            and worker_idle_since is not None
+            and (now - worker_idle_since) < oom_debounce_sec
+        ):
+            return (
+                f"worker_{w_diag}",
+                2,
+                d_diag,
+                w_diag,
+                w_diag,
+                f"[Build Worker] {w_rec} Instruct Gemini director to ensure HANDOFF.md is written and rotate Build via new_session.",
+            )
     if d_diag in ("context_limit_200k", "oom_high_risk"):
-        return (
-            f"director_{d_diag}",
-            2,
-            d_diag,
-            w_diag,
-            d_diag,
-            f"[Gemini Director] {d_rec} Rotate Gemini director after updating HANDOFF.md.",
-        )
+        if not (
+            d_diag == "oom_high_risk"
+            and director_idle_since is not None
+            and (now - director_idle_since) < oom_debounce_sec
+        ):
+            return (
+                f"director_{d_diag}",
+                2,
+                d_diag,
+                w_diag,
+                d_diag,
+                f"[Gemini Director] {d_rec} Rotate Gemini director after updating HANDOFF.md.",
+            )
 
     # 5. Frozen 'generating' detection on active side
     last_tool_age = telem.get("lastToolCallAgeSec")
@@ -1021,6 +1034,8 @@ def run_direct_pair_watcher(
     w_last_sig: tuple[Any, ...] | None = None
     d_last_sig: tuple[Any, ...] | None = None
     both_idle_since: float | None = None
+    w_idle_since: float | None = None
+    d_idle_since: float | None = None
     w_unresponsive = 0
     d_unresponsive = 0
     polls = 0
@@ -1086,6 +1101,8 @@ def run_direct_pair_watcher(
         if d_snap.get("ok") and w_snap.get("ok"):
             w_active = sup._is_effective_active(w_snap, now_ts=now)
             d_active = sup._is_effective_active(d_snap, now_ts=now)
+            w_idle_since = None if w_active else (now if w_idle_since is None else w_idle_since)
+            d_idle_since = None if d_active else (now if d_idle_since is None else d_idle_since)
             if w_active or d_active:
                 both_idle_since = None
             elif both_idle_since is None:
@@ -1104,6 +1121,8 @@ def run_direct_pair_watcher(
             worker_unresponsive_streak=w_unresponsive,
             director_unresponsive_streak=d_unresponsive,
             build_quota_exhausted_at=str(mstate.get("buildQuotaExhaustedAt") or ""),
+            worker_idle_since=w_idle_since,
+            director_idle_since=d_idle_since,
         )
 
         if event in ("worker_region_blocked", "director_region_blocked"):

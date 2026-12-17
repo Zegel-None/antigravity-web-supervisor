@@ -1,0 +1,370 @@
+{
+  "schemaVersion": 1,
+  "missionId": "rag-retrieval-norm-v32-s1-s6",
+  "contractRevision": 1,
+  "title": "RAG-Retrieval Norm-Compiler v3.2 S1-S6 Execution & 7-Hard-Gate Acceptance",
+  "workspaceRepoKey": "worktree",
+  "mainRepoKey": "mainRepo",
+  "allowedBranch": "norm-v3-2-full",
+  "forbiddenBranches": [
+    "main",
+    "rank-core-v2"
+  ],
+  "forbidGitPush": true,
+  "requireCleanForGate": true,
+  "repos": {
+    "mainRepo": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG-Retrieval",
+      "vcs": "git"
+    },
+    "worktree": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/.worktrees/norm-v3-2-full",
+      "vcs": "git"
+    },
+    "ragOmega": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG",
+      "vcs": "git"
+    },
+    "ragOffice": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG-Office",
+      "vcs": "none"
+    },
+    "ragOcr": {
+      "path": "D:/Agent-Studio/Web-MCP-Gemini-GoogleAIbuild/Gemini/RAG-OCR",
+      "vcs": "git"
+    }
+  },
+  "protectedAssets": [
+    {
+      "id": "PA-EVAL-RUNNER",
+      "repoKey": "worktree",
+      "paths": [
+        "eval/bench/run.py",
+        "eval/bench/gates.py",
+        "scripts/verify_plan_lock.py",
+        "tests/ranking/test_quality_regression.py"
+      ],
+      "policy": "no_modify_without_cr_t2",
+      "excludeGlobs": []
+    },
+    {
+      "id": "PA-GREG-OMEGA",
+      "repoKey": "ragOmega",
+      "paths": [
+        "architecture-omega/tests/torture_corpus/**"
+      ],
+      "policy": "read_only_strict",
+      "excludeGlobs": []
+    },
+    {
+      "id": "PA-GREG-OFFICE",
+      "repoKey": "ragOffice",
+      "paths": [
+        "tests/test_omega_ir_rag_handoff_e2e.py"
+      ],
+      "policy": "read_only_strict",
+      "excludeGlobs": []
+    },
+    {
+      "id": "PA-RAG-OCR-CORPUS",
+      "repoKey": "ragOcr",
+      "paths": [
+        "output_corpus_v1/**"
+      ],
+      "policy": "read_only_strict",
+      "excludeGlobs": []
+    }
+  ],
+  "hardRedLines": [
+    {
+      "id": "RL-VRAM-PARK",
+      "desc": "Hindsight VRAM must be parked to 0 MiB after GPU evaluation",
+      "type": "http",
+      "mode": "exec_fresh",
+      "url": "http://127.0.0.1:8082/_vram_guard/status",
+      "jsonPath": "services.hindsight.vram_mb",
+      "op": "eq",
+      "expected": 0,
+      "timeoutSec": 10,
+      "redactOutput": false
+    }
+  ],
+  "items": [
+    {
+      "id": "S1",
+      "title": "Step S1: I-17 SearchHit payload slimming (<6KB top_k=5) & cross-repo phase6/phase7/RAG-Office E2E",
+      "priority": "P0",
+      "dependsOn": [],
+      "expectedPaths": [
+        "src/rag_retrieval/ranking/pipeline.py",
+        "src/rag_retrieval/tessera_delivery.py",
+        "HANDOFF.md"
+      ],
+      "budget": {
+        "maxToolCalls": 40,
+        "maxMinutes": 75
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-C1-GREG-OMEGA",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "ragOmega",
+          "cwdRel": "architecture-omega",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/torture_corpus"
+          ],
+          "expectRegex": "39 passed",
+          "timeoutSec": 180,
+          "retrySolo": 1,
+          "redactOutput": false
+        },
+        {
+          "id": "CHK-C1-GREG-OFFICE",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "ragOffice",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/test_omega_ir_rag_handoff_e2e.py"
+          ],
+          "expectRegex": "1 passed",
+          "timeoutSec": 120,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "S2",
+      "title": "Step S2: I-18 Tier-3 GPU latency governance (Golden-180 P50 <= 450ms without accuracy loss)",
+      "priority": "P0",
+      "dependsOn": [
+        "S1"
+      ],
+      "expectedPaths": [
+        "src/rag_retrieval/ranking/pipeline.py",
+        "src/rag_retrieval/ranking/rerank_context.py",
+        "src/rag_retrieval/ranking/router.py",
+        "src/rag_retrieval/tessera_delivery.py",
+        "HANDOFF.md"
+      ],
+      "budget": {
+        "maxToolCalls": 50,
+        "maxMinutes": 90
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-S2-PLAN-LOCK",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "scripts/verify_plan_lock.py"
+          ],
+          "expectRegex": "G-LOCK PASSED",
+          "timeoutSec": 120,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "S3",
+      "title": "Step S3: PPR REFERS_TABLE figure/table modality orthogonality & pragmatic PMI lexicon SSOT",
+      "priority": "P0",
+      "dependsOn": [
+        "S2"
+      ],
+      "expectedPaths": [
+        "src/rag_retrieval/norm_ppr_closure.py",
+        "src/rag_retrieval/norm_compiler.py",
+        "scripts/build_pragmatic_pmi_lexicon.py",
+        "src/rag_retrieval/resources/pragmatic_pmi_lexicon.json",
+        "HANDOFF.md"
+      ],
+      "budget": {
+        "maxToolCalls": 40,
+        "maxMinutes": 75
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-S3-PLAN-LOCK",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "scripts/verify_plan_lock.py"
+          ],
+          "expectRegex": "G-LOCK PASSED",
+          "timeoutSec": 120,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "title": "Step S4: Calibrate abstain.py hypernym SSOT, deduplicate test_norm_v32_full.py (C1-C3) & pass 5/5 G-UNIT/G-REG",
+      "priority": "P0",
+      "dependsOn": [
+        "S3"
+      ],
+      "expectedPaths": [
+        "src/rag_retrieval/ranking/abstain.py",
+        "src/rag_retrieval/norm_intervals.py",
+        "src/rag_retrieval/hybrid_search.py",
+        "tests/ranking/test_norm_v32_full.py",
+        "HANDOFF.md"
+      ],
+      "budget": {
+        "maxToolCalls": 50,
+        "maxMinutes": 90
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-C2-RANKING-PYTEST",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/ranking",
+            "--ignore=tests/ranking/test_quality_regression.py"
+          ],
+          "expectRegex": "passed",
+          "timeoutSec": 180,
+          "retrySolo": 0,
+          "redactOutput": false
+        },
+        {
+          "id": "CHK-C4-RAG-OCR",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "ragOcr",
+          "cwdRel": ".",
+          "env": {},
+          "cmd": [
+            "${repos.ragOcr.path}/.venv/Scripts/python.exe",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/test_milestone1.py",
+            "tests/test_omega_ir_contract_alignment.py"
+          ],
+          "expectRegex": "passed",
+          "timeoutSec": 180,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    },
+    {
+      "id": "S5",
+      "title": "Step S5: Official live Tier-3 GPU + CPU 7-Hard-Gate evaluation (GB37 std/pure, G-FIDELITY, Core-8 tune --workers 1) & 0-MiB VRAM park",
+      "priority": "P0",
+      "dependsOn": [
+        "S4"
+      ],
+      "expectedPaths": [
+        "reports/bench/runs/**",
+        "reports/bench/final_gates_summary.json",
+        "HANDOFF.md"
+      ],
+      "budget": {
+        "maxToolCalls": 80,
+        "maxMinutes": 240
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-S5-PLAN-LOCK",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "scripts/verify_plan_lock.py"
+          ],
+          "expectRegex": "G-LOCK PASSED",
+          "timeoutSec": 120,
+          "retrySolo": 0,
+          "redactOutput": true
+        }
+      ]
+    },
+    {
+      "id": "S6",
+      "title": "Step S6: Write NORM_V32_CORRECTIVE_GATE_REPORT.md, update ADR/ORCHESTRATOR_MISSION/HANDOFF SSOT & clean commit",
+      "priority": "P0",
+      "dependsOn": [
+        "S5"
+      ],
+      "expectedPaths": [
+        "docs/NORM_V32_CORRECTIVE_GATE_REPORT.md",
+        "docs/ADR_NORM_COMPILER_V3_DESIGN.md",
+        "ORCHESTRATOR_MISSION.md",
+        "HANDOFF.md"
+      ],
+      "budget": {
+        "maxToolCalls": 35,
+        "maxMinutes": 60
+      },
+      "acceptanceChecks": [
+        {
+          "id": "CHK-S6-GATE-REPORT",
+          "type": "cmd",
+          "mode": "exec_fresh",
+          "repoKey": "worktree",
+          "cwdRel": ".",
+          "env": {
+            "PYTHONPATH": "${repos.worktree.path}/src;${repos.worktree.path}"
+          },
+          "cmd": [
+            "${repos.mainRepo.path}/.venv/Scripts/python.exe",
+            "-c",
+            "import pathlib, sys; p = pathlib.Path('docs/NORM_V32_CORRECTIVE_GATE_REPORT.md'); sys.exit(0 if p.is_file() and p.stat().st_size >= 1000 else 1)"
+          ],
+          "expectRegex": "",
+          "timeoutSec": 30,
+          "retrySolo": 0,
+          "redactOutput": false
+        }
+      ]
+    }
+  ]
+}

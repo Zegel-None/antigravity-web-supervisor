@@ -383,7 +383,70 @@ def main() -> int:
     )
     assert ev_o2 == "oom_high_risk" and code_o2 == 2, (ev_o2, code_o2)
 
-    print("ALL WATCH WORKER TESTS PASSED (26/26)!")
+    # 27. Regression v1.4.5: state='generating' + stopVisible=True + idleMs=0 + stale network.phase='completed'
+    #     MUST NOT false-wake oom_high_risk in either single-worker or direct-pair mode!
+    snap_gen_2359 = {
+        "ok": True,
+        "responsive": True,
+        "mcpConnected": True,
+        "channelMode": "aistudio_build_app",
+        "state": "generating",
+        "busy": True,
+        "stopVisible": True,
+        "turnCount": 166,
+        "oomRisk": "high",
+        "contextTokens": 211791,
+        "contextLimitTokens": 400000,
+        "watchdog": {"idleMs": 0, "lastEvent": "submit"},
+        "network": {
+            "source": "main_tap",
+            "rpcMethod": "StreamRunAgentTask",
+            "phase": "completed",
+            "httpStatus": 200,
+            "streamCompletedAt": 1000.0,
+            "lastChunkAt": 1000.0,
+        },
+    }
+    ev_g1, code_g1, diag_g1, _ = _eval(snap_gen_2359, now=1035.0, idle_since=1015.0, settle_grace_sec=25.0)
+    assert ev_g1 is None and code_g1 is None and diag_g1 == "working_oom_warning", (ev_g1, code_g1, diag_g1)
+
+    d_idle = {"ok": True, "mcpConnected": True, "state": "idle", "turnCount": 23, "oomRisk": "low", "contextTokens": 81000, "contextLimitTokens": 400000}
+    ev_dp1, code_dp1, _, w_diag_dp1, _, _ = ww.evaluate_direct_pair(
+        d_idle,
+        snap_gen_2359,
+        {"consecutiveTailErrors": 0},
+        now=1035.0,
+        both_idle_since=None,
+        both_idle_sec=180.0,
+        worker_last_progress_at=1035.0,
+        director_last_progress_at=1000.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+        worker_idle_since=None,
+    )
+    assert ev_dp1 is None and code_dp1 is None and w_diag_dp1 == "working_oom_warning", (ev_dp1, w_diag_dp1)
+
+    # Direct-pair 1-poll idle reload flicker (<15s) debounces worker_oom_high_risk; >=15s wakes cleanly
+    w_idle_oom = {"ok": True, "mcpConnected": True, "state": "idle", "turnCount": 135, "oomRisk": "high"}
+    ev_dp_f1, _, _, _, _, _ = ww.evaluate_direct_pair(
+        d_idle, w_idle_oom, {"consecutiveTailErrors": 0},
+        now=1005.0, both_idle_since=1000.0, both_idle_sec=180.0,
+        worker_last_progress_at=1000.0, director_last_progress_at=1000.0,
+        frozen_generating_sec=480.0, worker_unresponsive_streak=0, director_unresponsive_streak=0,
+        worker_idle_since=1000.0,
+    )
+    assert ev_dp_f1 is None, ev_dp_f1
+    ev_dp_f2, code_dp_f2, _, _, _, _ = ww.evaluate_direct_pair(
+        d_idle, w_idle_oom, {"consecutiveTailErrors": 0},
+        now=1016.0, both_idle_since=1000.0, both_idle_sec=180.0,
+        worker_last_progress_at=1000.0, director_last_progress_at=1000.0,
+        frozen_generating_sec=480.0, worker_unresponsive_streak=0, director_unresponsive_streak=0,
+        worker_idle_since=1000.0,
+    )
+    assert ev_dp_f2 == "worker_oom_high_risk" and code_dp_f2 == 2, (ev_dp_f2, code_dp_f2)
+
+    print("ALL WATCH WORKER TESTS PASSED (27/27)!")
     return 0
 
 

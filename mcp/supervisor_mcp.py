@@ -13,6 +13,7 @@ import base64
 import concurrent.futures
 import datetime
 import json
+import math
 import mimetypes
 import os
 import re
@@ -44,7 +45,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
-SERVER_VERSION = "1.4.4"
+SERVER_VERSION = "1.4.5"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -66,7 +67,7 @@ DIRECTOR_FIRST_TURN_PREFLIGHT = (
     "if missing, call `web-supervisor.web_intervene(action=\"get_gemini_skills\")` to load & adopt them (or create/update your native Gemini Skills) first.\n"
     "2. Channel & Models: Call `web-supervisor.web_list_workers` — confirm `mode=direct`, live `directorTabId`/`workerTabId` (no stale tabs), "
     "`mcpConnected=true`, expected `contextModel` (`neon`/`carbon`/`hydrogen`), and `<400K` context headroom (rotate stale Build via `new_session`).\n"
-    "3. Workspace & Spec: Call `webcodex.list_projects` to get exact project ID (never guess raw path), then verify active worktree/branch & frozen spec/HANDOFF.md.\n"
+    "3. Workspace & Spec: Call `webcodex.get_runtime_status` (or `webcodex.work_on_project`) to confirm exact project ID (never pass raw filesystem paths), then verify active worktree/branch & frozen spec/HANDOFF.md.\n"
     "4. Governance & Build Rules: If a mission contract is active, verify the active governance anchor & protected read-only assets (never edit locked tests or `git push`); "
     "confirm Build's global Custom Instructions are clean/project-aligned (host-managed)."
 )
@@ -1096,18 +1097,41 @@ def _require_positive_tab_id(args: dict[str, Any]) -> int | None:
     return mode_state.parse_opt_tab_id(args.get("tab_id"))
 
 
+def _list_available_mission_contracts() -> list[str]:
+    missions_dir = _THIS_DIR.parent / "config" / "missions"
+    if not missions_dir.is_dir():
+        return []
+    out: list[str] = []
+    for p in sorted(missions_dir.glob("*.contract.json")):
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            mid = str(obj.get("missionId") or "").strip()
+            if mid:
+                out.append(mid)
+        except Exception:
+            continue
+    return out
+
+
 def _build_orchestration_summary(mstate: dict[str, Any], caller: str) -> dict[str, Any]:
-    return {
+    mid = str(mstate.get("missionId") or "").strip()
+    summary: dict[str, Any] = {
         "mode": mstate["mode"],
         "caller": caller,
         "boundTabs": mstate["boundTabs"],
         "halfBound": mode_state.is_half_bound(mstate),
         "handoffPath": mstate["handoffPath"],
-        "missionId": mstate.get("missionId") or "",
+        "missionId": mid,
+        "governanceActive": bool(mid),
         "buildQuotaExhaustedAt": mstate["buildQuotaExhaustedAt"],
         "buildDailyResetReady": mode_state.has_passed_next_daily_reset(mstate["buildQuotaExhaustedAt"]),
         "corrupted": bool(mstate.get("corrupted", False)),
     }
+    if not mid:
+        avail = _list_available_mission_contracts()
+        if avail:
+            summary["availableMissionContracts"] = avail
+    return summary
 
 
 def _count_tokens_text(text: str) -> tuple[int | None, str]:
@@ -1177,6 +1201,11 @@ def _reconcile_selected_model(inspect_data: dict[str, Any]) -> None:
         inspect_data["contextModelSource"] = "ui_selected_model"
     elif rpc_model:
         inspect_data.setdefault("contextModelSource", "aistudio_server_rpc")
+    else:
+        dom_lbl = str(inspect_data.get("liveDomModelLabel") or "").strip()
+        if dom_lbl:
+            inspect_data["contextModel"] = dom_lbl
+            inspect_data["contextModelSource"] = "live_dom_label"
 
 
 def _apply_counted_tokens(
@@ -1312,7 +1341,13 @@ def _enrich_context_tokens(
     return inspect_data
 
 
-def _evaluate_network_liveness(net: Any, state: str, now_ts: float) -> tuple[bool, bool]:
+def _evaluate_network_liveness(
+    net: Any,
+    state: str,
+    now_ts: float,
+    *,
+    inspect_data: dict[str, Any] | None = None,
+) -> tuple[bool, bool]:
     """Single source of truth for reconciling protocol stream liveness with DOM state.
 
     Returns (net_actively_streaming, net_completed_ui_lag).
@@ -1331,6 +1366,23 @@ def _evaluate_network_liveness(net: Any, state: str, now_ts: float) -> tuple[boo
         and sig.stream_completed_at > 0
         and (now_ts - sig.stream_completed_at) >= 15.0
     )
+    if net_completed_ui_lag and isinstance(inspect_data, dict):
+        sentinel = inspect_data.get("sentinel")
+        if sentinel not in ("DONE", "BLOCKED"):
+            wd = inspect_data.get("watchdog") if isinstance(inspect_data.get("watchdog"), dict) else {}
+            stop_vis = bool(inspect_data.get("stopVisible"))
+            has_wd_idle = "idleMs" in wd and wd.get("idleMs") is not None
+            idle_ms = int(wd.get("idleMs") or 0) if has_wd_idle else 999_999
+            last_act_raw = wd.get("lastActivityAt")
+            last_act_sec = (
+                float(last_act_raw) / 1000.0
+                if isinstance(last_act_raw, (int, float)) and last_act_raw > 1e11
+                else float(last_act_raw or 0.0)
+            )
+            if (last_act_sec > 0 and last_act_sec > sig.stream_completed_at + 0.5) or (
+                stop_vis and idle_ms < 15000
+            ):
+                net_completed_ui_lag = False
     return net_actively_streaming, net_completed_ui_lag
 
 
@@ -1340,7 +1392,9 @@ def _is_effective_active(inspect_data: dict[str, Any], *, now_ts: float | None =
         return False
     cur = now_ts if now_ts is not None else time.time()
     state = str(inspect_data.get("state") or "idle")
-    net_streaming, net_ui_lag = _evaluate_network_liveness(inspect_data.get("network"), state, cur)
+    net_streaming, net_ui_lag = _evaluate_network_liveness(
+        inspect_data.get("network"), state, cur, inspect_data=inspect_data
+    )
     if net_streaming:
         return True
     if net_ui_lag:
@@ -1437,7 +1491,9 @@ def _classify_health(
 
     # Protocol-level stream liveness reconciles DOM render lag cleanly (shared single source of truth).
     cur_ts = now_ts if now_ts is not None else time.time()
-    net_actively_streaming, net_completed_ui_lag = _evaluate_network_liveness(net, state, cur_ts)
+    net_actively_streaming, net_completed_ui_lag = _evaluate_network_liveness(
+        net, state, cur_ts, inspect_data=inspect_data
+    )
     if (state in ("generating", "tool_running") and not net_completed_ui_lag) or net_actively_streaming:
         if ctx_high and isinstance(ctx_tokens, (int, float)):
             return (

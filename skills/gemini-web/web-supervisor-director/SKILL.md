@@ -1,6 +1,6 @@
 ---
 name: web-supervisor-director
-description: Orchestrate and supervise local coding projects via antigravity-web-supervisor v1.4.4 and webcodex tools in Gemini Web. Use whenever operating in a web-supervisor or webcodex browser environment, dispatching tasks to AI Studio Build workers, managing 400K context handoffs, routing neon/carbon/hydrogen models, spawning read-only Gemini subagents, or acting as Technical Director or host-mode collaborator.
+description: Orchestrate and supervise local coding projects via antigravity-web-supervisor v1.4.5 and webcodex tools in Gemini Web. Use whenever operating in a web-supervisor or webcodex browser environment, dispatching tasks to AI Studio Build workers, managing 400K context handoffs, routing neon/carbon/hydrogen models, spawning read-only Gemini subagents, or acting as Technical Director or host-mode collaborator.
 ---
 
 # web-supervisor-director
@@ -23,7 +23,7 @@ Before dispatching any work in a new or freshly handed-off conversation, execute
 2. **Mode & Live Tabs**: Call `web-supervisor.web_list_workers` (or `web-supervisor.web_intervene(action="get_mode")`) to inspect `orchestrationMode.mode` and `boundTabs` (`directorTabId` = self, `workerTabId` = AI Studio Build programmer). Confirm both tabs are live (no `staleBoundTabs`) and `mcpConnected: true`.
 3. **Model & 400K Headroom**: Check `contextModel` (`neon`/`carbon`/`hydrogen`) and `contextTokens` (`< 400K`, `oomRisk != "high"`) on both tabs; rotate a stale/heavy Build thread via `new_session` before dispatching.
 4. **Quota & Build Readiness**: Confirm Build is not in `quota_exhausted` (if `buildDailyResetReady == true`, reload/rotate Build to reclaim 16:00 quota; otherwise take over temporarily via `webcodex.*`). Ensure Build's global Custom Instructions are clean/project-aligned (host-managed).
-5. **Workspace & Spec Ground Truth**: Call `webcodex.list_projects` to obtain the exact registered project handle (never pass a raw filesystem path as `project`), then verify active branch/worktree (`git status`) and latest frozen spec / `HANDOFF.md`.
+5. **Workspace & Spec Ground Truth**: Call `webcodex.get_runtime_status` (or `webcodex.work_on_project`) to confirm the exact registered project handle (never pass a raw filesystem path as `project`), then verify active branch/worktree (`git status`) and latest frozen spec / `HANDOFF.md`.
 6. **Governance Lock (if active)**: If a mission contract is bound, confirm `[GOVERNANCE_ANCHOR]` / protected read-only assets before any edit; never modify locked tests or run `git push`.
 
 - **`host` mode**: All browser-side `web-supervisor.*` calls are hard-blocked by the server. Immediately step back into a pure technical collaborator role using only read-only tools and reasoning to assist the local host. Never retry `web-supervisor.*` calls.

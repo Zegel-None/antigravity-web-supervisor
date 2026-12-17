@@ -304,6 +304,23 @@ async function runNetTapVmTests() {
   xhrStuck2._emit('progress');
   sandbox.dispatchEvent(new MockCustomEvent('mcp-turn-quiescent'));
   assert.equal(emittedEvents.at(-1).signal.phase, 'completed', 'mcp-turn-quiescent must finalize silent stream');
+
+  // 3) Regression v1.4.5: An open readyState===3 stream pausing >4.6s during Deep Think MUST NOT
+  //    prematurely emit 'completed' before readyState===4 / mcp-turn-quiescent!
+  const xhrThink = new sandbox.XMLHttpRequest();
+  xhrThink.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/AppletGenerationService/StreamRunAgentTask');
+  xhrThink.send('{"model":"models/gemini-4-carbon","turn":3}');
+  xhrThink.readyState = 3;
+  xhrThink.status = 200;
+  xhrThink.responseText = 'initial-thought-header';
+  xhrThink._emit('progress');
+  await new Promise((r) => setTimeout(r, 4700));
+  assert.notEqual(JSON.parse(dataset.mcpNetSignal).phase, 'completed', 'Open readyState===3 stream must not prematurely complete during Deep Think');
+  xhrThink.readyState = 4;
+  xhrThink.responseText = '["models/gemini-4-carbon",null,["3000","400","240000"]]';
+  xhrThink._emit('loadend');
+  assert.equal(JSON.parse(dataset.mcpNetSignal).phase, 'completed', 'readyState===4 loadend must complete stream cleanly');
+  assert.equal(JSON.parse(dataset.mcpTokenUsage).promptTokens, 243000, 'Real end-of-turn token usage must be captured');
 }
 
 // 3. Verify Plan B-5 malformed tool call detector catches <<<function_call_start>>> and JSON array calls

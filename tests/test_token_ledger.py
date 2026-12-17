@@ -196,6 +196,13 @@ def test_bridge_write_telemetry_and_mcp_token_stats() -> None:
         assert stats["totals"]["tool_calls"] >= 1
         assert stats["totals"]["dedup_hits"] >= 1
 
+        # Regression v1.4.5: numeric & non-finite since_min exercises math.isfinite in supervisor_mcp.py
+        stats_30 = sup._handle_tool_call("web_intervene", {"action": "token_stats", "since_min": 30})
+        assert stats_30["ok"] is True and stats_30["totals"]["tool_calls"] >= 1
+        for edge_sm in (float("inf"), float("nan"), -5, 0, True, "30"):
+            stats_edge = sup._handle_tool_call("web_intervene", {"action": "token_stats", "since_min": edge_sm})
+            assert stats_edge["ok"] is True, (edge_sm, stats_edge)
+
         # Verify browser schema did NOT bloat (token_stats & since_min are host-only)
         btools = {t["name"]: t for t in sup._tools_for_caller(caller="browser", mode="direct")}
         wi_props = btools["web_intervene"]["inputSchema"]["properties"]

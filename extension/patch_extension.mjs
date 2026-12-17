@@ -1012,8 +1012,10 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
           if(btn){
             liveDomModelLabel=String(btn.textContent||"").replace(/\\s+/g," ").trim().slice(0,80);
             const low=liveDomModelLabel.toLowerCase();
-            const isAutoOrWeak=/(?:^|\\b)(?:auto|fast|flash)(?:\\b|$)|自动|日常帮助/.test(low)&&!/(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)/.test(low);
-            const prevStrong=/(?:carbon|neon|pro)/i.test(sel||stm);
+            const isStrongDom=/(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)/i.test(low);
+            if(isStrongDom)ds.mcpObservedStrongDomModel=liveDomModelLabel;
+            const isAutoOrWeak=/(?:^|\\b)(?:auto|fast|flash)(?:\\b|$)|自动|日常帮助/.test(low)&&!isStrongDom;
+            const prevStrong=/(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)/i.test(sel||stm||String(ds.mcpObservedStrongDomModel||""));
             if(isAutoOrWeak&&prevStrong){
               modelDowngraded=!0;
             }
@@ -2411,9 +2413,10 @@ try{
         // attach real DOM visible reply length instead of raw wire scaffolding length.
         if(ph==="completed"&&d.signal.thoughtChars>0&&!(d.signal.replyChars>0)){
           try{
-            const turns=collectTurns();
-            const lastA=[...turns].reverse().find(t=>t&&t.role==="assistant"&&t.text);
-            if(lastA&&lastA.text&&lastA.text.length>0)d.signal.replyChars=lastA.text.length;
+            const nodes=document.querySelectorAll("ms-chat-turn, .chat-turn-container, model-response, .model-response-text");
+            const lastN=nodes.length?nodes[nodes.length-1]:null;
+            const txt=lastN?String(lastN.innerText||lastN.textContent||"").trim():"";
+            if(txt.length>0)d.signal.replyChars=txt.length;
           }catch{}
         }
         Promise.resolve(chrome.runtime.sendMessage({type:"supervisor:net_event",signal:d.signal,fullReplyText:d.fullReplyText||""})).catch(()=>{});
@@ -3032,8 +3035,8 @@ if (bgCode) {
 
   const HISTORY_RE = /alkalimakersuite.*LoadCodeAssistantInteractionHistory/i;
   // Track ONLY generation/creation RPCs for stream lifecycle (exclude generic UI batchexecute & history reads)
-  const STREAM_RE = /(?:alkalimakersuite.*(?:StreamRunAgentTask|CodeAssistantOffline|CreateApplet|GenerateContent)|BardFrontendService\\/StreamGenerate)/i;
-  const RPC_RE = /(?:alkalimakersuite.*(?:LoadCodeAssistantInteractionHistory|StreamRunAgentTask|CodeAssistantOffline|CreateApplet|GenerateContent)|BardFrontendService\\/StreamGenerate)/i;
+  const STREAM_RE = /(?:alkalimakersuite.*(?:StreamRunAgentTask|CodeAssistantOffline|CreateApplet|GenerateContent)|(?:BardFrontendService\\/|BardChatUi\\/[^\\s?]*\\/)StreamGenerate)/i;
+  const RPC_RE = /(?:alkalimakersuite.*(?:LoadCodeAssistantInteractionHistory|StreamRunAgentTask|CodeAssistantOffline|CreateApplet|GenerateContent)|(?:BardFrontendService\\/|BardChatUi\\/[^\\s?]*\\/)StreamGenerate)/i;
   // Verified live against MakerSuiteService/LoadCodeAssistantInteractionHistory:
   //   Turn 1: "models/gemini-4-hydrogen",null,["16141","133"]           -> uncached=16141, out=133, cached=0   (total=16141)
   //   Turn 2: "models/gemini-4-hydrogen",null,["13871","23","2597"]     -> uncached=13871, out=23,  cached=2597 (total=16468)
@@ -3480,12 +3483,10 @@ if (bgCode) {
           if (quiesceTimer) clearTimeout(quiesceTimer);
           quiesceTimer = setTimeout(() => {
             if (doneEmitted) return;
+            // Never finalize an open readyState===3 stream during 15-45s Deep Think pauses;
+            // open streams finalize on readyState===4, mcp-turn-quiescent, or next_stream.
             if (this.readyState === 4) {
               finalizeXhr('poll_ready4');
-              return;
-            }
-            if (lastProgressBytes > 0 && lastProgressAt > 0 && (Date.now() - lastProgressAt) >= 4200) {
-              finalizeXhr('quiescent');
             }
           }, 4500);
         };

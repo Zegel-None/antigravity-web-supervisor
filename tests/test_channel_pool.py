@@ -270,6 +270,33 @@ def test_classify_health_protocol_signals() -> None:
     diag_l, _ = sup._classify_health(snap_lag, telem)
     assert diag_l == "done_sentinel", diag_l
 
+    # 5. Active Deep-Think generation (stopVisible=True, fresh watchdog idleMs=0, no DONE sentinel)
+    #    with stale/quiescent prior stream_completed_at >=15s MUST stay working_oom_warning (NOT oom_high_risk)!
+    snap_thinking_oom = {
+        "ok": True,
+        "responsive": True,
+        "state": "generating",
+        "stopVisible": True,
+        "busy": True,
+        "channelMode": "aistudio_build_app",
+        "turnCount": 166,
+        "oomRisk": "high",
+        "contextTokens": 211791,
+        "contextLimitTokens": 400000,
+        "watchdog": {"idleMs": 0, "lastEvent": "submit", "lastActivityAt": (now - 8.0) * 1000.0},
+        "network": NetworkSignal(
+            source="main_tap",
+            rpc_method="StreamRunAgentTask",
+            phase="completed",
+            http_status=200,
+            bytes_received=7461,
+            stream_completed_at=now - 22.0,
+        ).to_dict(),
+    }
+    assert sup._is_effective_active(snap_thinking_oom, now_ts=now) is True
+    diag_to, _ = sup._classify_health(snap_thinking_oom, telem, now_ts=now)
+    assert diag_to == "working_oom_warning", diag_to
+
 
 def test_bridge_net_event_and_full_reply_endpoints() -> None:
     import importlib.util
