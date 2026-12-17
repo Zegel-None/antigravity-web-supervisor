@@ -470,11 +470,11 @@ def test_v2_2_read_code_outline_and_patch_file_with_governance_guard() -> None:
             encoding="utf-8",
         )
         prev_mf = os.environ.get("WEB_SUPERVISOR_MODE_FILE")
-        prev_gd = os.environ.get("WEB_SUPERVISOR_GOVERNANCE_DIR")
+        prev_base = os.environ.get("MCP_SUPERASSISTANT_DIR")
         os.environ["WEB_SUPERVISOR_MODE_FILE"] = str(mode_file)
-        os.environ["WEB_SUPERVISOR_GOVERNANCE_DIR"] = str(gov_root)
+        os.environ["MCP_SUPERASSISTANT_DIR"] = str(gov_root)
         try:
-            gs.init_mission(str(contract_file))
+            gs.init_mission(str(contract_file), overwrite=True)
             mode_state.update_mode_state(mode="direct", mission_id="m-patch-guard", path=mode_file)
             blk = bridge_srv.handle_rpc_request(
                 client,
@@ -495,10 +495,10 @@ def test_v2_2_read_code_outline_and_patch_file_with_governance_guard() -> None:
                 os.environ.pop("WEB_SUPERVISOR_MODE_FILE", None)
             else:
                 os.environ["WEB_SUPERVISOR_MODE_FILE"] = prev_mf
-            if prev_gd is None:
-                os.environ.pop("WEB_SUPERVISOR_GOVERNANCE_DIR", None)
+            if prev_base is None:
+                os.environ.pop("MCP_SUPERASSISTANT_DIR", None)
             else:
-                os.environ["WEB_SUPERVISOR_GOVERNANCE_DIR"] = prev_gd
+                os.environ["MCP_SUPERASSISTANT_DIR"] = prev_base
 
 
 def test_v2_3_terminal_ansi_progress_cleaner_and_compact_json() -> None:
