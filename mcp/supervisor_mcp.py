@@ -65,7 +65,7 @@ DIRECTOR_FIRST_TURN_PREFLIGHT = (
     "2. Channel & Models: Call `web-supervisor.web_list_workers` — confirm `mode=direct`, live `directorTabId`/`workerTabId` (no stale tabs), "
     "`mcpConnected=true`, expected `contextModel` (`neon`/`carbon`/`hydrogen`), and `<400K` context headroom (rotate stale Build via `new_session`).\n"
     "3. Workspace & Spec: Call `webcodex.list_projects` to get exact project ID (never guess raw path), then verify active worktree/branch & frozen spec/HANDOFF.md.\n"
-    "4. Governance & Build Rules: If a mission contract is active, verify `[GOVERNANCE_ANCHOR]` / protected read-only assets (never edit locked tests or `git push`); "
+    "4. Governance & Build Rules: If a mission contract is active, verify the active governance anchor & protected read-only assets (never edit locked tests or `git push`); "
     "confirm Build's global Custom Instructions are clean/project-aligned (host-managed)."
 )
 
@@ -1991,6 +1991,12 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if (active_mid or (mstate.get("mode") == "direct" and profile == "gemini_iterative" and caller != "browser")) and not probe and inject_mode == "auto":
             probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
         is_fresh_session = bool(probe.get("ok") and int(probe.get("turnCount") or 0) == 0)
+        if active_mid and "[GOVERNANCE_ANCHOR" not in final_prompt and (inject_mode == "always" or is_fresh_session):
+            try:
+                anchor = gs.build_governance_anchor(active_mid)
+                final_prompt = f"{final_prompt}\n\n---\n{anchor}"
+            except Exception:
+                pass
         # Auto-inject compact First-Turn Director Preflight (skill self-check + channel/model/workspace/governance check)
         # on fresh Gemini Director sessions in direct mode (host-dispatched only; once only, never on turns > 0 or Build tabs).
         if (
@@ -2001,12 +2007,6 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             and "[DIRECTOR_FIRST_TURN_PREFLIGHT" not in final_prompt
         ):
             final_prompt = final_prompt + DIRECTOR_FIRST_TURN_PREFLIGHT
-        if active_mid and "[GOVERNANCE_ANCHOR" not in final_prompt and (inject_mode == "always" or is_fresh_session):
-            try:
-                anchor = gs.build_governance_anchor(active_mid)
-                final_prompt = f"{final_prompt}\n\n---\n{anchor}"
-            except Exception:
-                pass
         if append_sentinel and "[[SUPERVISOR_DONE]]" not in final_prompt:
             final_prompt = final_prompt + SENTINEL_INSTRUCTION
 
