@@ -1,22 +1,20 @@
-# Antigravity Web Supervisor (v1.4.0)
+# Antigravity Web Supervisor (v1.4.2)
 
-> Unified dual-mode web orchestration + deterministic Plan Contract Governance + protocol-level network stream monitoring & pluggable transport/channel pool for **Google AI Studio Build** and **Google Gemini Web** (zero third-party deps in `mcp/`, 0 GPU VRAM, 100% real-login browser reuse).
+> Unified dual-mode web orchestration + deterministic Plan Contract Governance + protocol-level network stream monitoring + zero-intelligence-loss quota optimization & bounded Gemini sub-agents for **Google AI Studio Build** and **Google Gemini Web** (zero third-party deps in `mcp/`, 0 GPU VRAM, 100% real-login browser reuse).
 
 [中文完整安装与实战教学](./README.md) | [Plan Contract Governance Architecture](./docs/GOVERNANCE_ARCHITECTURE_AND_PLAN.md) | [Direct Browser MCP Channel & Dual-Mode Guide (中文)](./docs/DIRECT_MCP_CHANNEL.md) | [Local DeepSeek / External Agent Guide (中文)](./docs/DEEPSEEK_ADAPTER_GUIDE.md)
 
 ---
 
-## What's New in v1.4.0
+## What's New in v1.4.2
 
-- **Deterministic Plan Contract Governance Kernel (`mcp/governance_*.py` + `web_governance`)**: Out-of-band root of trust under `~/mcp-superassistant/governance/<missionId>/`, SHA-256 protected asset locking (Git + non-Git), hash-chained `ledger.jsonl`, 0ms pre-write/pre-push guard (`governance_guard.py` + Git `pre-push` hook), independent E3 verifier (`cmd` / `http` / `metric_json` / `wrapped_runner` with output redaction and 2-strike circuit breaker), `--governance-auto-nudge` 0-token first-strike rejection loop, role-scoped `tools/list` projection, and browser shorthand sentinels (`[[GOV_CLAIM_DONE]]` / `[[GOV_REBUT]]` / `[[GOV_CR_T1]]`).
-- **Protocol-Level Network Stream Monitoring & Un-Truncated Replies**:
-  - **Tier 1 `NetworkStreamTap`** (zero infobar, zero browser restart): upgraded MAIN-world read-only XHR/fetch tap covering both AI Studio Build (`StreamRunAgentTask` / `CreateApplet` / `GenerateContent`) and Gemini Web (`StreamGenerate`), capturing real HTTP `429/503/403`, `Retry-After`, active streaming chunks, and true completion timestamps — paired with `bridge/server.py` (`supervisor-v2`) `/supervisor/net_event` + `/supervisor/full_reply` and `read_full_reply` RPC so sentinels are never lost to 300-char tail truncation.
-  - **Tier 2 Optional Read-Only CDP Observer (`mcp/transport/cdp_observer.py`)**: pure Python stdlib RFC 6455 loopback WebSocket client (zero Node/Puppeteer), supporting `DevToolsActivePort` / `--remote-debugging-port` discovery, `Emulation.setFocusEmulationEnabled(true)` against background-tab throttling, and `Inspector.targetCrashed` detection, degrading silently when debugging is off.
-- **Unified `WorkerTransportAdapter` & `ChannelPool` (`mcp/transport/*` + `mcp/channel_pool.py`)**:
-  - Backward-compatible `mode_state.py` `schemaVersion: 2` (synthesizes default slots automatically from `boundTabs` with zero extra config).
-  - Protocol-grade 429 cooldown classifier (`quota_policy.py`: Pacific midnight PST/PDT reset, `resets in` parser, minute windows, escalating backoff, and `rejectedSizeBytes` size-aware filtering).
-  - Pluggable host-only `OpenAICompatApiAdapter` (native `tool_calls`, mandatory 0ms `governance_guard`, standard `tool-telemetry.jsonl` emission, 2-strike HTTP 403 circuit breaker with automatic failover back to real-login `browser_ext`).
-- **14 Automated Test Suites**: Run via `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunTests` (plus optional `-PatchExtension -ExtensionDir "<path>"` to patch and run extension VM tests).
+- **Zero-Intelligence-Loss Quota Optimization Engine (P0/P1 + V2)**:
+  - **0-Token Server-Side Long-Poll & Busy Circuit-Breaker (`web_supervise_worker`)**: Holds browser Director polls up to 85s in Python at 0 LLM tokens while Build is actively working, then returns a `<600B` compact busy digest + `still_busy_stop_polling` directive to eliminate spin-polling loops.
+  - **Lossless WebCodex + Browser Schema Slimming (`~7,250` static tokens saved per session)**: Hides 7 verified zero-call upstream tools, losslessly slims verbose prose descriptions while keeping 100% of JSON Schema types/enums/constraints, switches `supervisor_mcp` to compact JSON (`separators=(",",":")`), strips ANSI escape codes & `\r` progress-bar spam from terminal outputs, enriches `unknown_project` errors with valid project IDs, and extends `observe_jobs` 2-stage waiting to 105s.
+  - **Safe Session-Scoped `read_files` Dedup (Zero Blind Truncation)**: Stubs exact unchanged re-reads (`>=12KB`, same `session_id` + line range + on-disk `(mtime_ns, size)`, 15-min TTL; instant bypass on edit, `new_session`, or `force_reread=true`), paired with 200K `costTier` milestone-boundary advisories and a 400K hard cap.
+  - **AST Symbol Outline `read_code_outline` & Adversarially Hardened `patch_file`**: Extracts compact 1.5KB class/function/line-range outlines before reading large files; replaces multi-KB `run_script` edits with atomic exact-match patching (strict UTF-8/surrogate handling, non-overlapping uniqueness, mixed CRLF/LF preservation, pre-write Python AST check, and fail-closed 0ms `governance_guard` enforcement).
+- **Bounded Sub-Agents (`web_subagent`) & Native Gemini Web Skills Self-Bootstrap**: Up to 2 concurrent read-only background Gemini tabs with role-based model routing (`auditor->carbon`, `scout/researcher->neon`, `mechanic->hydrogen`), archived native Gemini Web skills under `skills/gemini-web/`, MCP self-bootstrap via `web_intervene(action="get_gemini_skills")`, and automatic Turn-0 `[DIRECTOR_FIRST_TURN_PREFLIGHT]` injection.
+- **16 Automated Test Suites**: Run via `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunTests` (plus `-PatchExtension -ExtensionDir "<path>"` to patch and run real extension VM tests 19/19).
 
 ---
 

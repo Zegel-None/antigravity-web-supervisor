@@ -1,6 +1,6 @@
-# Antigravity Web Supervisor (v1.4.0)
+# Antigravity Web Supervisor (v1.4.2)
 
-> **真实登录网页 AI 自动编排 + 确定性计划契约治理 + 协议级网络观测与可插拔工位池**
+> **真实登录网页 AI 自动编排 + 确定性计划契约治理 + 协议级网络观测 + 无损降耗引擎与有界子智能体**
 >
 > 一套轻量底座（核心控制面纯 Python 标准库、0 VRAM、零重型容器依赖），支持两种零重启热切模式：
 > - **网页直连托管（`direct`，默认）**：Gemini 网页版当技术主脑、AI Studio Build 当程序员，本地宿主（DSH / Antigravity / Codex）仅做 **0-Token 通道运维、铁面契约验收与甲方接口**；
@@ -10,20 +10,18 @@
 
 ---
 
-## v1.4.0 重磅升级一览
+## v1.4.2 重磅升级一览
 
-1. **确定性计划契约治理内核（`mcp/governance_*.py` + `web_governance`）**
-   - **带外真相源**：合同、SHA-256 受保护资产清单、哈希链审计账本（`ledger.jsonl`）、独立验真凭据（`evidence/`）与只读 `STATUS.md` 独占存储在 `~/mcp-superassistant/governance/<missionId>/`，AI 无法篡改。
-   - **0ms 前置红线拦截（`governance_guard.py` + Git `pre-push` hook）**：物理阻断修改受保护测试资产、直接改主仓、切换禁改分支或偷偷 `git push`。
-   - **独立 E3 验真门禁 + 0-Token 自动打回（`--governance-auto-nudge`）**：拦截 Director 的 `[[SUPERVISOR_DONE]]`，独立跑通 `cmd` / `http` / `metric_json` / `wrapped_runner` 检查（支持 `redactOutput` 盲测防泄题、2-strike 熔断防死循环），首次机械失败自动以 0 宿主 Token 打回返工。
-   - **角色投影最小权限**：`tools/list` 按调用者身份自动裁剪 Schema，浏览器侧支持 0 税简写哨兵（`[[GOV_CLAIM_DONE]]` / `[[GOV_REBUT]]` / `[[GOV_CR_T1]]`）。
-2. **协议级网络流观测 + 无截断正文读取（Tier 1 默认 + Tier 2 可选 CDP）**
-   - **Tier 1 `NetworkStreamTap`（0 弹窗、0 重启）**：升级 MAIN-world 只读旁路（覆盖 AI Studio Build 与 Gemini Web），直接听底层生成流（`StreamRunAgentTask` / `StreamGenerate` 等），秒级捕获 HTTP `429/503/403`、`Retry-After`、真实流活跃/完成时刻，消除 DOM 假卡死；支持无截断正文拉取（`read_full_reply`），不再丢掉 300 字外的 `[[GOV_*]]` 哨兵。
-   - **Tier 2 可选只读 CDP 旁路（`mcp/transport/cdp_observer.py`）**：纯 Python 标准库 RFC 6455 WebSocket（零 Node/Puppeteer），自动发现已登录 Edge 的 `DevToolsActivePort` 或调试端口，开启 `Emulation.setFocusEmulationEnabled(true)` 消除后台标签页降频，捕获 `Inspector.targetCrashed` 与控制台未捕获异常；未开调试端口时静默零报错降级。
-3. **统一 `WorkerTransportAdapter` + `ChannelPool` 工位调度底盘（`mcp/transport/*` + `mcp/channel_pool.py`）**
-   - `supervisor-mode.json` 平滑升级至 `schemaVersion: 2`（100% 兼容旧版单 Edge 双槽 `boundTabs`，开箱即用零额外配置）。
-   - 移植精准 429 冷却分类机（`quota_policy.py`：太平洋时间次日 00:00 自动重置 + PST/PDT 精准换算、`resets in X hours, Y minutes`、分钟窗、指数退避与 `rejectedSizeBytes` 字节级过滤）。
-   - 内置可插拔 **`OpenAICompatApiAdapter`**（支持原生 `tool_calls`、前置 0ms `governance_guard`、写入标准 `tool-telemetry.jsonl` 与 2-strike HTTP 403 熔断自动回落真实浏览器，默认关闭、仅限宿主显式启用）。
+1. **零降智额度优化引擎（P0/P1 + V2 全栈，基于真实遥测与 Gemini 4 计费机理）**
+   - **0-Token 服务端长轮询与紧凑熔断（`web_supervise_worker`）**：浏览器主脑轮询忙碌态 Build 时，服务端以 0 LLM Token 静默等待最多 85s（完工立即秒回），连续空轮询返回 `<600B` 紧凑摘要与 `still_busy_stop_polling` 硬停指令，根治轮询死循环。
+   - **WebCodex 无损瘦身与 0-Token 长等（`bridge/server.py`）**：隐藏 7 个实测 0 调用工具并无损精简 Schema（叠加浏览器侧 `supervisor_mcp` 精简，每会话净省 **~7,250 静态 tokens**）；`observe_jobs` 两段式自动续等至 105s；`run_shell` 同步等待下限 55s；终端输出自动清洗 ANSI 颜色码与 `\r` 进度条刷屏；`unknown_project` 报错自动附带合法项目 ID；`supervisor_mcp` 切紧凑 JSON 序列化。
+   - **绝对安全的 `read_files` 会话级内容哈希去重（零截断）**：同一 `session_id` + 相同范围 + 磁盘 `(mtime_ns, size)` 未变 + 15 分钟内重复整读返回 260B 精确存根（修改/轮换/`force_reread=true` 100% 透传全文），配合 200K `costTier` 里程碑软预警与 400K 硬顶。
+   - **AST 代码骨架 `read_code_outline` + 对抗性加固 `patch_file`**：大文件先看 1.5KB AST 骨架再精准读行；极简原子补丁替代巨型 `run_script`（保留 UTF-8/BOM/LF/CRLF/混合行尾、唯一非重叠匹配、写入前 Python AST 语法校验、**0ms `governance_guard` Fail-Closed 红线守卫**）。
+2. **有界独立子智能体（`web_subagent`）与原生 Gemini Web Skills 首轮自举**
+   - `web_subagent(action="spawn"|"list"|"collect"|"close")`：最多 2 个并发只读后台 Gemini 标签页，自动按角色切档（`auditor->carbon`、`scout/researcher->neon`、`mechanic->hydrogen`）且受严格归属隔离。
+   - 归档两份 Gemini 网页端原生 Skills（`skills/gemini-web/{web-supervisor-director,web-supervisor-governance}/SKILL.md`），新增 `web_intervene(action="get_gemini_skills")` 与首轮自动注入 `[DIRECTOR_FIRST_TURN_PREFLIGHT]` 6 项自检清单。
+3. **确定性计划契约治理内核 + 协议级网络观测 + 可插拔工位池（v1.4.0/1.4.1 基座）**
+   - 带外契约与 SHA-256 受保护资产锁定（`mcp/governance_*.py`）、Tier-1 MAIN-world `NetworkStreamTap` + Tier-2 可选纯标准库 CDP 旁路、统一 `WorkerTransportAdapter` + `ChannelPool`（`schemaVersion: 2`）、太平洋时间次日 00:00（16:00 UTC+8）精准配额重置、**16 套全量自动化测试（含实机扩展 VM 19/19）**。
 
 ---
 
