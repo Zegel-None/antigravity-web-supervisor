@@ -1,4 +1,4 @@
-# Antigravity Web Supervisor (v1.4.2)
+# Antigravity Web Supervisor (v1.4.3)
 
 > Unified dual-mode web orchestration + deterministic Plan Contract Governance + protocol-level network stream monitoring + zero-intelligence-loss quota optimization & bounded Gemini sub-agents for **Google AI Studio Build** and **Google Gemini Web** (zero third-party deps in `mcp/`, 0 GPU VRAM, 100% real-login browser reuse).
 
@@ -6,15 +6,18 @@
 
 ---
 
-## What's New in v1.4.2
+## What's New in v1.4.3
 
-- **Zero-Intelligence-Loss Quota Optimization Engine (P0/P1 + V2)**:
-  - **0-Token Server-Side Long-Poll & Busy Circuit-Breaker (`web_supervise_worker`)**: Holds browser Director polls up to 85s in Python at 0 LLM tokens while Build is actively working, then returns a `<600B` compact busy digest + `still_busy_stop_polling` directive to eliminate spin-polling loops.
-  - **Lossless WebCodex + Browser Schema Slimming (`~7,250` static tokens saved per session)**: Hides 7 verified zero-call upstream tools, losslessly slims verbose prose descriptions while keeping 100% of JSON Schema types/enums/constraints, switches `supervisor_mcp` to compact JSON (`separators=(",",":")`), strips ANSI escape codes & `\r` progress-bar spam from terminal outputs, enriches `unknown_project` errors with valid project IDs, and extends `observe_jobs` 2-stage waiting to 105s.
-  - **Safe Session-Scoped `read_files` Dedup (Zero Blind Truncation)**: Stubs exact unchanged re-reads (`>=12KB`, same `session_id` + line range + on-disk `(mtime_ns, size)`, 15-min TTL; instant bypass on edit, `new_session`, or `force_reread=true`), paired with 200K `costTier` milestone-boundary advisories and a 400K hard cap.
-  - **AST Symbol Outline `read_code_outline` & Adversarially Hardened `patch_file`**: Extracts compact 1.5KB class/function/line-range outlines before reading large files; replaces multi-KB `run_script` edits with atomic exact-match patching (strict UTF-8/surrogate handling, non-overlapping uniqueness, mixed CRLF/LF preservation, pre-write Python AST check, and fail-closed 0ms `governance_guard` enforcement).
-- **Bounded Sub-Agents (`web_subagent`) & Native Gemini Web Skills Self-Bootstrap**: Up to 2 concurrent read-only background Gemini tabs with role-based model routing (`auditor->carbon`, `scout/researcher->neon`, `mechanic->hydrogen`), archived native Gemini Web skills under `skills/gemini-web/`, MCP self-bootstrap via `web_intervene(action="get_gemini_skills")`, and automatic Turn-0 `[DIRECTOR_FIRST_TURN_PREFLIGHT]` injection.
-- **16 Automated Test Suites**: Run via `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunTests` (plus `-PatchExtension -ExtensionDir "<path>"` to patch and run real extension VM tests 19/19).
+- **Unified Zero-Dependency Token Consumption Ledger & Live Dashboard (`mcp/token_ledger.py` + `scripts/token_report.py`)**:
+  - Persists every model turn (`uncached`/`cached`/`thoughts`/`reply`/`duration_ms`/`pricing_tier`/estimated USD) and every MCP tool call (`arg_tokens_est`/`resp_tokens_est`/`dedup_saved_tokens_est`) to `~/mcp-superassistant/token-ledger.jsonl` with 10MB rotation, cross-process `advisory_file_lock`, and monotonic collision-free `turn_uid`.
+  - Accessible via CLI (`python scripts/token_report.py --since-min 60`), authenticated HTTP (`GET /supervisor/token_stats`), and Host-only MCP (`web_intervene(action="token_stats")`, strictly hidden from browser callers).
+  - Deduplicates lagging history replays (`last_exact_sig`), backfills `thought_chars`/`reply_chars` before computing `char_ratio_split`, parses non-`Z` ISO-8601 timezones accurately, and guards `since_min` against `NaN`/`Inf`/`OverflowError`.
+- **Extension Patch 10 (Proxy Storm Elimination) & Patch 9 Quiescence Tap (`extension/patch_extension.mjs`)**:
+  - **Patch 10a/10b**: Eliminates the upstream 15s steady-state `connected` broadcast storm that triggered 364 redundant `tools/list + resources/list` pairs per 10 minutes on the localhost:3006 proxy (verified **0 steady-state pairs** live).
+  - **Patch 9 Hardening**: Expands `parseUsageFromText` tail scan to **1.5MB** (fixing frozen `contextTokens` on 100-turn Build sessions), adds 4.5s `progress` quiescence + next-stream + `mcp-turn-quiescent` completion fallbacks so `StreamRunAgentTask` turns are never silently dropped, computes `replyChars` from structured non-thought parts / DOM reply length instead of raw wire bytes, and cleanly separates immutable `pageSeq` from monotonic `bridgeSeq`.
+- **Two-Round Adversarial Red-Team Hardening (30+ P0/P1/P2 Fixes & 17 Isolated Test Suites)**:
+  - **Security & Governance**: Enforces `X-Supervisor-Token` on `/atp/inject` and `/supervisor/full_reply`; escalates browser-originated `acceptanceChecks`/`supersede_item` CRs to Tier-2 approval and requires `actor="user"` to supersede P0; makes `edit_project_files` & `patch_file` 0ms `governance_guard` fail-closed across all path aliases, escapes, and corrupted mode state; expands `orchestrator_guard` write-tool interception.
+  - **Bridge & Orchestration Robustness**: Supports `agent:<node>:<slug>` project IDs and WebCodex v0.5+ JSON `list_projects`; strips `webcodex.` prefix & forwards structured JSON-RPC errors cleanly in `read_tool_manifest` (including multi-local `tools` arrays); preserves pure Stage-2 JSON in `observe_jobs`; disables implicit `__default__` `read_files` dedup during concurrent multi-tab traffic; hardens `governance_verifier` (checkless non-P0 gate, `NaN`/`bool` metric rejection, TOCTOU fingerprint re-check); **17 Automated Test Suites** with verified zero production telemetry/log pollution.
 
 ---
 

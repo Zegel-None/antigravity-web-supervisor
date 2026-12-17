@@ -1,11 +1,11 @@
 ---
 name: web-supervisor-governance
-description: Enforce deterministic plan contracts, governance ledger boundaries, shorthand state tags, and gate rejection recovery for antigravity-web-supervisor v1.4.2. Use ONLY when a task binds a governance contract containing GOVERNANCE_ANCHOR, missionId, web_governance, GOV-GATE REJECTED, or protectedAssets read-only test redlines.
+description: Enforce deterministic plan contracts, governance ledger boundaries, shorthand state tags, and gate rejection recovery for antigravity-web-supervisor v1.4.3. Use ONLY when a task binds a governance contract containing GOVERNANCE_ANCHOR, missionId, web_governance, GOV-GATE REJECTED, or protectedAssets read-only test redlines.
 ---
 
 # web-supervisor-governance
 
-Compact governance contract and state-reporting rules for `antigravity-web-supervisor` v1.4.2 deterministic missions.
+Compact governance contract and state-reporting rules for `antigravity-web-supervisor` v1.4.3 deterministic missions.
 
 ## When to Use
 

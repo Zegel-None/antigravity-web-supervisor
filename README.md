@@ -1,4 +1,4 @@
-# Antigravity Web Supervisor (v1.4.2)
+# Antigravity Web Supervisor (v1.4.3)
 
 > **真实登录网页 AI 自动编排 + 确定性计划契约治理 + 协议级网络观测 + 无损降耗引擎与有界子智能体**
 >
@@ -10,18 +10,27 @@
 
 ---
 
-## v1.4.2 重磅升级一览
+## v1.4.3 重磅升级一览
 
-1. **零降智额度优化引擎（P0/P1 + V2 全栈，基于真实遥测与 Gemini 4 计费机理）**
-   - **0-Token 服务端长轮询与紧凑熔断（`web_supervise_worker`）**：浏览器主脑轮询忙碌态 Build 时，服务端以 0 LLM Token 静默等待最多 85s（完工立即秒回），连续空轮询返回 `<600B` 紧凑摘要与 `still_busy_stop_polling` 硬停指令，根治轮询死循环。
-   - **WebCodex 无损瘦身与 0-Token 长等（`bridge/server.py`）**：隐藏 7 个实测 0 调用工具并无损精简 Schema（叠加浏览器侧 `supervisor_mcp` 精简，每会话净省 **~7,250 静态 tokens**）；`observe_jobs` 两段式自动续等至 105s；`run_shell` 同步等待下限 55s；终端输出自动清洗 ANSI 颜色码与 `\r` 进度条刷屏；`unknown_project` 报错自动附带合法项目 ID；`supervisor_mcp` 切紧凑 JSON 序列化。
-   - **绝对安全的 `read_files` 会话级内容哈希去重（零截断）**：同一 `session_id` + 相同范围 + 磁盘 `(mtime_ns, size)` 未变 + 15 分钟内重复整读返回 260B 精确存根（修改/轮换/`force_reread=true` 100% 透传全文），配合 200K `costTier` 里程碑软预警与 400K 硬顶。
-   - **AST 代码骨架 `read_code_outline` + 对抗性加固 `patch_file`**：大文件先看 1.5KB AST 骨架再精准读行；极简原子补丁替代巨型 `run_script`（保留 UTF-8/BOM/LF/CRLF/混合行尾、唯一非重叠匹配、写入前 Python AST 语法校验、**0ms `governance_guard` Fail-Closed 红线守卫**）。
-2. **有界独立子智能体（`web_subagent`）与原生 Gemini Web Skills 首轮自举**
-   - `web_subagent(action="spawn"|"list"|"collect"|"close")`：最多 2 个并发只读后台 Gemini 标签页，自动按角色切档（`auditor->carbon`、`scout/researcher->neon`、`mechanic->hydrogen`）且受严格归属隔离。
-   - 归档两份 Gemini 网页端原生 Skills（`skills/gemini-web/{web-supervisor-director,web-supervisor-governance}/SKILL.md`），新增 `web_intervene(action="get_gemini_skills")` 与首轮自动注入 `[DIRECTOR_FIRST_TURN_PREFLIGHT]` 6 项自检清单。
-3. **确定性计划契约治理内核 + 协议级网络观测 + 可插拔工位池（v1.4.0/1.4.1 基座）**
-   - 带外契约与 SHA-256 受保护资产锁定（`mcp/governance_*.py`）、Tier-1 MAIN-world `NetworkStreamTap` + Tier-2 可选纯标准库 CDP 旁路、统一 `WorkerTransportAdapter` + `ChannelPool`（`schemaVersion: 2`）、太平洋时间次日 00:00（16:00 UTC+8）精准配额重置、**16 套全量自动化测试（含实机扩展 VM 19/19）**。
+1. **统一零依赖 Token 消费账本与实时看板（`mcp/token_ledger.py` + `scripts/token_report.py`）**
+   - 自动记录每一轮模型消耗（`uncached` / `cached` / `thoughts` / `reply` / `duration_ms` / `pricing_tier` / 估算 USD）及每一次 MCP 工具调用（`arg_tokens_est` / `resp_tokens_est` / `dedup_saved_tokens_est`），持久化至 `~/mcp-superassistant/token-ledger.jsonl`（10MB 自动轮转 + `advisory_file_lock` 跨进程写锁 + 原子单调 `turn_uid`）。
+   - 支持 **CLI 实时看板**（`python scripts/token_report.py --since-min 60`）、**HTTP 端点**（`GET /supervisor/token_stats`）与 **Host 侧 MCP 动作**（`web_intervene(action="token_stats")`，浏览器侧自动隐藏保持零静态 Token 膨胀）。
+   - 内置两段式无重复升级与滞后历史抑制（`last_exact_sig` 防超窗双重计费，先回填 `thought_chars/reply_chars` 再比例拆分思考 token，严格 UTC `datetime.fromisoformat` 时区过滤与 `since_min` 溢出防护）。
+2. **扩展 Patch 10 消除 3006 空转风暴 & Patch 9 流式终结兜底（`extension/patch_extension.mjs`）**
+   - **Patch 10a/10b**：根治上游扩展每 15s 稳态 `connected` 广播触发的 3x `tools/list + resources/list` 空转风暴（实测由 364 组/10min 降至 **0 组/10min**）。
+   - **Patch 9 深度加固**：`parseUsageFromText` 扫描窗口扩至 **1.5MB** 根治 AI Studio 长会话 `contextTokens` 卡死；新增 `StreamRunAgentTask` 4.5s `progress` 静默终结 + 下一流启动自动终结 + `mcp-turn-quiescent` 三重兜底，彻底解决实机正常流回合漏记；`estimateThoughtReplyChars` 仅统计结构化非思考文本片段并辅以 DOM 长度，消除线缆脚手架 300x 失真；彻底分离不可变 `pageSeq` 与单调 `bridgeSeq`。
+3. **两轮对抗性红队审计全面加固（30+ 项 P0/P1/P2 缺陷清零 + 17 套全量自动化测试）**
+   - **安全与治理边界**：17755 桥接 `/atp/inject` 与 `/supervisor/full_reply` 强制 `X-Supervisor-Token`；浏览器端 CR 引入 `acceptanceChecks` 或 `supersede_item` 强制升格 Tier-2 人工审批且禁止 Host 越权替批 P0；`edit_project_files` 与 `patch_file` 0ms `governance_guard` 全面 Fail-Closed（覆盖 `from_path`/`new_path`/越界遍历/损坏状态文件）；`orchestrator_guard` 补拦全部写工具并按契约工作树解析相对路径。
+   - **桥接与通道鲁棒性**：`resolve_project_root` 兼容 `agent:<node>:<slug>` 与 WebCodex v0.5+ JSON `list_projects`；`read_tool_manifest` 剥离 `webcodex.` 前缀、透传结构化 JSON-RPC `-32602` 错误并支持多本地工具批量查询；`observe_jobs` Stage-2 保留纯 JSON 契约且不丢失 Stage-1 输出；多工位并发活跃自动隔离无 `session_id` 的 `read_files` 隐式去重防跨工位误杀；`governance_verifier` 修复空 check 非 P0 死锁、NaN/bool 指标假绿与 TOCTOU；**17 套全量测试 100% 隔离、生产遥测/日志零污染**。
+
+<details>
+<summary>查看 v1.4.2 升级摘要（零降智额度引擎 / read_code_outline / patch_file / web_subagent）</summary>
+
+- **零降智额度优化引擎（P0/P1 + V2）**：`web_supervise_worker` 85s 0-Token 长轮询与紧凑熔断；WebCodex + 浏览器 Schema 无损瘦身净省 ~7,250 静态 tokens；`observe_jobs` 105s 续等与 `run_shell` 55s 下限；ANSI 进度条清洗；`read_files` 内容哈希去重；AST 骨架 `read_code_outline` 与原子 `patch_file`。
+- **有界独立子智能体（`web_subagent`）与原生 Gemini Web Skills 自举**：最多 2 个只读后台 Gemini 标签页与首轮 `[DIRECTOR_FIRST_TURN_PREFLIGHT]` 自动注入。
+- **确定性计划契约治理内核 + 协议级网络观测 + 可插拔工位池（v1.4.0/1.4.1 基座）**：带外 SHA-256 资产锁定、Tier-1 MAIN-world `NetworkStreamTap` + Tier-2 可选只读 CDP、`ChannelPool` 与太平洋时间 00:00（16:00 UTC+8）精准配额重置。
+
+</details>
 
 ---
 
