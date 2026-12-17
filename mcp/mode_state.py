@@ -629,6 +629,7 @@ def register_subagent(
     purpose: str = "",
     parent_tab_id: int | None = None,
     created_by: str = "host",
+    max_active: int | None = MAX_ACTIVE_SUBAGENTS,
     path: Path | None = None,
 ) -> dict[str, Any]:
     tid = parse_opt_tab_id(tab_id)
@@ -640,6 +641,8 @@ def register_subagent(
         if state.get("corrupted"):
             raise ValueError("mode_state_corrupted")
         subs = _normalize_subagents(state.get("subagents"))
+        if max_active is not None and str(tid) not in subs and len(subs) >= int(max_active):
+            raise ValueError(f"max_active_subagents_reached:{max_active}")
         subs[str(tid)] = {
             "tabId": tid,
             "role": str(role or "scout").strip().lower()[:32],

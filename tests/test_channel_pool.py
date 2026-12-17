@@ -587,7 +587,7 @@ def test_stale_bound_tab_rebind_hint_and_reload_extension_verify() -> None:
             rel = sup._handle_tool_call("web_intervene", {"action": "reload_extension"})
             assert rel["ok"] is True and rel["reconnected"] is True
             assert rel["bridgeVersion"] == "supervisor-v1"
-            assert rel["serverVersion"] == "1.4.0"
+            assert rel["serverVersion"] == sup.SERVER_VERSION
             assert "supervisor-v2" in rel["bridgeVersionWarning"]
     finally:
         sup._rpc = orig_rpc  # type: ignore[assignment]
@@ -682,6 +682,24 @@ def test_web_subagent_lifecycle_model_policy_and_build_prompt_hygiene() -> None:
             assert col["ok"] is True and col["closed"] is True and "Audit clean." in col["reply"]
             assert 501 not in mode_state.get_subagent_tab_ids(mode_state.load_mode_state(sf))
             assert 502 in mode_state.get_subagent_tab_ids(mode_state.load_mode_state(sf))
+
+            # 6. Regression Audit-F1: transient list_workers failure must NEVER prune registered subagent 502!
+            prev_rpc = sup._rpc
+            sup._rpc = lambda action, **kw: {"ok": False, "error": "extension_ack_timeout"} if action == "list_workers" else prev_rpc(action, **kw)  # type: ignore[assignment]
+            ls_fail = sup._handle_tool_call("web_subagent", {"action": "list"})
+            assert ls_fail["ok"] is False
+            assert 502 in mode_state.get_subagent_tab_ids(mode_state.load_mode_state(sf))
+
+            # 7. Regression Audit-F3: close_after_collect=True must NOT close a 0-turn empty subagent OR non-subagent Director tab (101)
+            sup._rpc = lambda action, **kw: ({"ok": True, "state": "idle", "busy": False, "turnCount": 0, "lastAssistantReply": ""} if action == "inspect" else ({"ok": True, "text": ""} if action == "read_full_reply" else prev_rpc(action, **kw)))  # type: ignore[assignment]
+            col_empty = sup._handle_tool_call("web_subagent", {"action": "collect", "tab_id": 502, "close_after_collect": True})
+            assert col_empty["ok"] is True and col_empty["closed"] is False
+            assert 502 in mode_state.get_subagent_tab_ids(mode_state.load_mode_state(sf))
+
+            os.environ["WEB_SUPERVISOR_CALLER"] = "host"
+            sup._rpc = prev_rpc
+            col_dir = sup._handle_tool_call("web_subagent", {"action": "collect", "tab_id": 101, "close_after_collect": True})
+            assert col_dir["ok"] is True and col_dir["closed"] is False
     finally:
         sup._rpc = orig_rpc  # type: ignore[assignment]
         sup._http_json = orig_http  # type: ignore[assignment]

@@ -42,6 +42,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
+SERVER_VERSION = "1.4.1"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -1828,7 +1829,13 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         tab_id = _require_positive_tab_id(args)
         if tab_id is None:
             return {"ok": False, "error": "invalid_tab_id"}
-        return _rpc("close_worker", tab_id=tab_id, timeout_sec=10.0)
+        res = _rpc("close_worker", tab_id=tab_id, timeout_sec=10.0)
+        if res.get("ok") and str(tab_id) in (mstate.get("subagents") or {}):
+            try:
+                mode_state.unregister_subagent(tab_id, updated_by=f"mcp:{caller}:close_worker")
+            except Exception:
+                pass
+        return res
 
     if name == "web_build_instructions":
         tab_id = _require_positive_tab_id(args)
@@ -2184,7 +2191,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 time.sleep(0.5)
             out_rel: dict[str, Any] = {
                 **res,
-                "serverVersion": "1.4.0",
+                "serverVersion": SERVER_VERSION,
                 "reconnected": reconnected,
                 "reconnectWaitSec": round(time.monotonic() - wait_t0, 2),
                 "bridgeVersion": str(health.get("bridgeVersion") or "unknown"),
@@ -2429,8 +2436,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         if action == "list":
             all_res = _rpc("list_workers", timeout_sec=12.0)
+            if not all_res.get("ok"):
+                # Never prune registered subagents when list_workers RPC transiently fails
+                return {
+                    "ok": False,
+                    "error": str(all_res.get("error") or "list_workers_failed"),
+                    "registeredSubagents": list(subs_map.values()),
+                }
             live_by_id: dict[int, dict[str, Any]] = {}
-            if all_res.get("ok") and isinstance(all_res.get("workers"), list):
+            if isinstance(all_res.get("workers"), list):
                 for w in all_res["workers"]:
                     if isinstance(w, dict) and isinstance(w.get("tabId"), int):
                         live_by_id[int(w["tabId"])] = w
@@ -2481,8 +2495,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
             # Prune any closed tabs from registry before enforcing MAX_ACTIVE_SUBAGENTS cap
             live_probe = _rpc("list_workers", timeout_sec=12.0)
+            live_ok = bool(live_probe.get("ok"))
             live_by_id = {}
-            if live_probe.get("ok") and isinstance(live_probe.get("workers"), list):
+            if live_ok and isinstance(live_probe.get("workers"), list):
                 for w in live_probe["workers"]:
                     if isinstance(w, dict) and isinstance(w.get("tabId"), int):
                         live_by_id[int(w["tabId"])] = w
@@ -2491,7 +2506,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 tid = mode_state.parse_opt_tab_id(meta.get("tabId") if isinstance(meta, dict) else k)
                 if tid is None:
                     continue
-                if live_by_id and tid not in live_by_id:
+                if live_ok and tid not in live_by_id:
                     mode_state.unregister_subagent(tid, updated_by=f"mcp:{caller}:prune")
                 else:
                     active_subs.append(tid)
@@ -2529,15 +2544,20 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if not opened.get("ok") or sub_tid is None:
                 return {"ok": False, "error": "subagent_open_failed", "detail": opened}
 
-            # 2. Register immediately in mode_state so browser callers can supervise/close it safely
-            mode_state.register_subagent(
-                sub_tid,
-                role=role,
-                model=target_model,
-                purpose=purpose,
-                parent_tab_id=dir_tid,
-                created_by=caller,
-            )
+            # 2. Register atomically under file lock (re-checks MAX_ACTIVE_SUBAGENTS to prevent concurrent spawn races)
+            try:
+                mode_state.register_subagent(
+                    sub_tid,
+                    role=role,
+                    model=target_model,
+                    purpose=purpose,
+                    parent_tab_id=dir_tid,
+                    created_by=caller,
+                    max_active=mode_state.MAX_ACTIVE_SUBAGENTS,
+                )
+            except ValueError as exc:
+                _rpc("close_worker", tab_id=sub_tid, timeout_sec=8.0)
+                return {"ok": False, "error": str(exc), "maxActive": mode_state.MAX_ACTIVE_SUBAGENTS}
 
             # 2b. Brief readiness wait so Gemini SPA & content script finish mounting before model switch
             for _attempt in range(5):
@@ -2611,7 +2631,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             full_res = _get_browser_adapter().read_full_reply(tab_id, timeout_sec=10.0) if insp.get("ok") else {"ok": False}
             reply_text = str(full_res.get("text") or insp.get("lastAssistantReply") or insp.get("lastReplyTail") or "")
             closed = False
-            if bool(args.get("close_after_collect", False)) and insp.get("ok") and not active_now:
+            is_managed_sub = str(tab_id) in subs_map
+            has_produced_reply = bool(reply_text.strip()) or int(insp.get("turnCount") or 0) > 0
+            if bool(args.get("close_after_collect", False)) and is_managed_sub and insp.get("ok") and not active_now and has_produced_reply:
                 cl = _rpc("close_worker", tab_id=tab_id, timeout_sec=10.0)
                 if cl.get("ok"):
                     mode_state.unregister_subagent(tab_id, updated_by=f"mcp:{caller}:collect_close")
@@ -2747,7 +2769,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
                 "result": {
                     "protocolVersion": client_proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "web-supervisor", "version": "1.4.0"},
+                    "serverInfo": {"name": "web-supervisor", "version": SERVER_VERSION},
                 },
             }
         )
@@ -2812,7 +2834,7 @@ def _dispatch_jsonrpc_msg(msg: dict[str, Any]) -> None:
 
 def main() -> None:
     _log(
-        "supervisor_mcp.py v1.3.1 started (bridge="
+        f"supervisor_mcp.py v{SERVER_VERSION} started (bridge="
         + BRIDGE_BASE
         + ", caller="
         + mode_state.get_caller_role()

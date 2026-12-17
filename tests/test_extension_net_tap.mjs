@@ -184,6 +184,18 @@ async function runNetTapVmTests() {
   assert.equal(emittedEvents.at(-1).signal.phase, 'idle');
   assert.equal(emittedEvents.at(-1).signal.errorMessage, 'stream_aborted');
 
+  // Regression Audit-F7: XHR with non-text responseType='arraybuffer' (where .responseText throws) still emits phase='completed'
+  const xhrBin = new sandbox.XMLHttpRequest();
+  xhrBin.responseType = 'arraybuffer';
+  Object.defineProperty(xhrBin, 'responseText', { get() { throw new Error('InvalidStateError'); } });
+  xhrBin.open('POST', 'https://alkalimakersuite-pa.clients6.google.com/$rpc/AppletGenerationService/StreamRunAgentTask');
+  xhrBin.send('bin-req');
+  xhrBin.readyState = 4;
+  xhrBin.status = 200;
+  xhrBin._emit('readystatechange');
+  assert.equal(emittedEvents.at(-1).signal.phase, 'completed');
+  assert.equal(emittedEvents.at(-1).signal.httpStatus, 200);
+
   // Test C: Rollback switch window.__mcpNetTapMode = 'token_only' suppresses net events while keeping token capture
   const countBefore = emittedEvents.length;
   sandbox.__mcpNetTapMode = 'token_only';

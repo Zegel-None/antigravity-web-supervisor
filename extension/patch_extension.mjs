@@ -741,6 +741,7 @@ const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
     version:"plan-b-v3",
     markActivity,
     resetSession,
+    hasStructuredToolResult:_hasStructuredToolResult,
     tick,
     dismissAlert:removeBanner,
     getStatus:()=>({version:"plan-b-v3",hasSessionActivity,lastActivityAt,idleMs:Date.now()-lastActivityAt,lastEvent,rescuedCards,rescuedInserts,rescuedSubmits,rescuedFormatNudges,consecutiveFormatNudges,prunedPanels,idleNotified,busy:isPageBusy(),persistedCount:persistedKeys.size})
@@ -1085,11 +1086,11 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const draft=readDraft(adapter);
     const chipList=typeof ve<"u"&&ve&&Array.isArray(ve.chips)?ve.chips:[];
     const _isRealToolResultText=(txt)=>{
+      if(typeof window<"u"&&window.__mcpWatchdog&&typeof window.__mcpWatchdog.hasStructuredToolResult==="function"){
+        return window.__mcpWatchdog.hasStructuredToolResult(txt);
+      }
       const s=String(txt||"");
-      if(!s.includes("<function_result"))return!1;
-      if(/<function_result\\s+[^>]*call_id\\s*=/i.test(s))return!0;
-      if(s.includes('"function_call_start"')||s.includes("WEBCODEX RULES")||s.includes("UNIVERSAL_ENGINEERING_RULES")||s.includes("Available tools"))return!1;
-      return /<function_result\\b[^>]*>[\\s\\S]{1,}/i.test(s);
+      return /<function_result\\s+[^>]*call_id\\s*=/i.test(s);
     };
     const composerHasResult=_isRealToolResultText(draft)||chipList.some(c=>c&&(c.source==="tool-result"||(c.source!=="instructions"&&_isRealToolResultText(c.text))));
     const hasInstructionsChip=chipList.some(c=>c&&c.source==="instructions");
@@ -3179,7 +3180,12 @@ if (bgCode) {
             if (this.readyState !== 4) return;
             doneEmitted = true;
             const status = Number(this.status || 0);
-            const txt = typeof this.responseText === 'string' ? this.responseText : '';
+            let txt = '';
+            try {
+              if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {
+                txt = this.responseText;
+              }
+            } catch {}
             if (txt) {
               const usage = parseUsageFromText(txt, tapUrl);
               if (usage) {
