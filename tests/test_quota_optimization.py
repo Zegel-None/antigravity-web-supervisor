@@ -524,6 +524,80 @@ def test_v2_3_terminal_ansi_progress_cleaner_and_compact_json() -> None:
         assert "AssertionError: x != 2" in cleaned_txt
 
 
+def test_v2_4_patch_file_adversarial_invariants() -> None:
+    """Permanent regressions from Adversarial Debugger differential audit of handle_patch_file."""
+    import governance_guard as gg
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        client = _FakeUpstreamClient(root)
+
+        # INV-1a: Non-UTF-8 binary file returns structured error (no UnicodeDecodeError crash)
+        (root / "bin.dat").write_bytes(b"\x80")
+        r_bin = bridge_srv.handle_patch_file(client, {"project": "RAG-Retrieval", "path": "bin.dat", "old_text": "a", "new_text": "b"})
+        assert r_bin["isError"] is True and "not valid UTF-8" in r_bin["content"][0]["text"]
+        assert (root / "bin.dat").read_bytes() == b"\x80"
+
+        # INV-1b: Lone surrogate in new_text returns structured error BEFORE ast.parse() crashes
+        (root / "sur.py").write_bytes(b"a")
+        r_sur = bridge_srv.handle_patch_file(client, {"project": "RAG-Retrieval", "path": "sur.py", "old_text": "a", "new_text": "\ud800"})
+        assert r_sur["isError"] is True and "invalid UTF-8" in r_sur["content"][0]["text"]
+        assert (root / "sur.py").read_bytes() == b"a"
+
+        # PRE-1: Passing BOTH edits and old_text/new_text is rejected (no silent drop!)
+        (root / "amb.py").write_bytes(b"x=1\ny=2\n")
+        r_amb = bridge_srv.handle_patch_file(
+            client,
+            {"project": "RAG-Retrieval", "path": "amb.py", "old_text": "x=1", "new_text": "x=9", "edits": [{"old_text": "y=2", "new_text": "y=8"}]},
+        )
+        assert r_amb["isError"] is True and "not both" in r_amb["content"][0]["text"]
+        assert (root / "amb.py").read_bytes() == b"x=1\ny=2\n"
+
+        # PRE-2: Non-boolean validate_syntax (e.g. string "false") is rejected (no truthy coercion!)
+        (root / "vs.py").write_bytes(b"x = 1\n")
+        r_vs = bridge_srv.handle_patch_file(
+            client,
+            {"project": "RAG-Retrieval", "path": "vs.py", "old_text": "x = 1", "new_text": "x = 2", "validate_syntax": "false"},
+        )
+        assert r_vs["isError"] is True and "boolean" in r_vs["content"][0]["text"]
+        assert (root / "vs.py").read_bytes() == b"x = 1\n"
+
+        # INV-2: Overlapping spans ("aa" in "aaa") are rejected as ambiguous
+        (root / "ov.txt").write_bytes(b"aaa\n")
+        r_ov = bridge_srv.handle_patch_file(client, {"project": "RAG-Retrieval", "path": "ov.txt", "old_text": "aa", "new_text": "bb"})
+        assert r_ov["isError"] is True and "overlapping" in r_ov["content"][0]["text"]
+        assert (root / "ov.txt").read_bytes() == b"aaa\n"
+
+        # INV-3: Mixed CRLF/LF file preserves untouched lines' exact line endings byte-for-byte
+        (root / "mix.py").write_bytes(b"a = 1\r\nb = 2\nc = 3\n")
+        r_mix = bridge_srv.handle_patch_file(client, {"project": "RAG-Retrieval", "path": "mix.py", "old_text": "b = 2", "new_text": "b = 20"})
+        assert r_mix["isError"] is False
+        assert json.loads(r_mix["content"][0]["text"])["eol"] == "MIXED"
+        assert (root / "mix.py").read_bytes() == b"a = 1\r\nb = 20\nc = 3\n"
+
+        # INV-4: Fail-closed governance check when an active mission exists and guard raises
+        (root / "fc.py").write_bytes(b"x = 1\n")
+        mf = root / "mode_fc.json"
+        mf.write_text(json.dumps({"missionId": "m-live"}), encoding="utf-8")
+        orig_check = gg.check_write_allowed
+        prev_mf = os.environ.get("WEB_SUPERVISOR_MODE_FILE")
+        os.environ["WEB_SUPERVISOR_MODE_FILE"] = str(mf)
+        try:
+            def _boom(_p: Any) -> dict[str, Any]:
+                raise RuntimeError("guard_io_error")
+
+            gg.check_write_allowed = _boom  # type: ignore[assignment]
+            r_fc = bridge_srv.handle_patch_file(client, {"project": "RAG-Retrieval", "path": "fc.py", "old_text": "x = 1", "new_text": "x = 2"})
+            assert r_fc["isError"] is True and "governance_guard_unavailable" in r_fc["content"][0]["text"]
+            assert (root / "fc.py").read_bytes() == b"x = 1\n"
+        finally:
+            gg.check_write_allowed = orig_check
+            if prev_mf is None:
+                os.environ.pop("WEB_SUPERVISOR_MODE_FILE", None)
+            else:
+                os.environ["WEB_SUPERVISOR_MODE_FILE"] = prev_mf
+
+
 def main() -> int:
     test_p0_1_browser_supervise_long_poll_and_compact_circuit_breaker()
     test_p0_2_observe_jobs_and_run_shell_wait_floors()
@@ -532,7 +606,8 @@ def main() -> int:
     test_v2_1_tools_list_slim_and_hide_zero_call_tools()
     test_v2_2_read_code_outline_and_patch_file_with_governance_guard()
     test_v2_3_terminal_ansi_progress_cleaner_and_compact_json()
-    print("ALL QUOTA OPTIMIZATION TESTS PASSED (7/7)!")
+    test_v2_4_patch_file_adversarial_invariants()
+    print("ALL QUOTA OPTIMIZATION TESTS PASSED (8/8)!")
     return 0
 
 

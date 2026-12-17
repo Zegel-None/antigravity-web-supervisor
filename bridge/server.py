@@ -1834,7 +1834,7 @@ def handle_read_code_outline(client: UpstreamClient, arguments: dict[str, Any]) 
 
 
 def _check_patch_file_governance(abs_path: Path) -> dict[str, Any]:
-    """Enforce 0ms governance_guard protectedAssets & worktree locks before patch_file writes."""
+    """Enforce 0ms governance_guard protectedAssets & worktree locks (fail-closed when mission active)."""
     mcp_candidates = [
         Path(__file__).resolve().parent.parent / "mcp",
         Path(os.environ.get("WEB_SUPERVISOR_REPO_DIR", "") or "") / "mcp",
@@ -1848,7 +1848,25 @@ def _check_patch_file_governance(abs_path: Path) -> dict[str, Any]:
     try:
         import governance_guard as gg  # type: ignore[import-not-found]
         return gg.check_write_allowed(abs_path)
-    except Exception:
+    except Exception as exc:
+        # Fail-closed if an active missionId is bound (or mode state file is unreadable/corrupted)
+        mode_path_env = (os.environ.get("WEB_SUPERVISOR_MODE_FILE") or "").strip()
+        mode_path = Path(mode_path_env).expanduser() if mode_path_env else (
+            Path(os.environ.get("MCP_SUPERASSISTANT_DIR") or (Path.home() / "mcp-superassistant")) / "supervisor-mode.json"
+        )
+        if mode_path.is_file():
+            try:
+                ms = json.loads(mode_path.read_text(encoding="utf-8"))
+                mid = str(ms.get("missionId") or "").strip() if isinstance(ms, dict) else "corrupted"
+            except Exception:
+                mid = "corrupted"
+            if mid:
+                return {
+                    "allowed": False,
+                    "missionId": mid,
+                    "error": "governance_guard_unavailable",
+                    "hint": f"Fail-closed: active governance mission ({mid}) cannot be verified ({exc}); refusing write.",
+                }
         return {"allowed": True, "missionId": ""}
 
 
@@ -1871,6 +1889,9 @@ def handle_patch_file(client: UpstreamClient, arguments: dict[str, Any]) -> dict
         return _error_result("'path' is required")
 
     edits_raw = arguments.get("edits")
+    has_single = "old_text" in arguments or "new_text" in arguments
+    if edits_raw is not None and has_single:
+        return _error_result("Pass EITHER 'edits' OR ('old_text','new_text'), not both simultaneously")
     if edits_raw is None:
         if "old_text" in arguments and "new_text" in arguments:
             edits_raw = [{"old_text": arguments["old_text"], "new_text": arguments["new_text"]}]
@@ -1903,11 +1924,16 @@ def handle_patch_file(client: UpstreamClient, arguments: dict[str, Any]) -> dict
 
     raw_bytes = abs_path.read_bytes()
     has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-    text = raw_bytes.decode("utf-8-sig" if has_bom else "utf-8")
-    uses_crlf = "\r\n" in text
-    norm = text.replace("\r\n", "\n")
+    try:
+        text = raw_bytes.decode("utf-8-sig" if has_bom else "utf-8")
+    except UnicodeDecodeError as exc:
+        return _error_result(f"File '{rel_path}' is not valid UTF-8 (byte {exc.start}): cannot apply text patch")
+    crlf_count = text.count("\r\n")
+    bare_lf_count = text.count("\n") - crlf_count
+    is_mixed_eol = crlf_count > 0 and bare_lf_count > 0
+    uses_crlf = crlf_count > 0 and not is_mixed_eol
 
-    updated = norm
+    updated = text if is_mixed_eol else text.replace("\r\n", "\n")
     applied = 0
     for idx, ed in enumerate(edits_raw):
         if not isinstance(ed, dict) or not isinstance(ed.get("old_text"), str) or not isinstance(ed.get("new_text"), str):
@@ -1916,24 +1942,54 @@ def handle_patch_file(client: UpstreamClient, arguments: dict[str, Any]) -> dict
         new_s = ed["new_text"].replace("\r\n", "\n")
         if not old_s:
             return _error_result(f"edits[{idx}].old_text must be non-empty")
-        cnt = updated.count(old_s)
-        if cnt == 0:
-            return _error_result(f"edits[{idx}].old_text not found in {rel_path}; verify exact whitespace/lines with read_files")
-        if cnt > 1:
-            return _error_result(f"edits[{idx}].old_text matched {cnt} times in {rel_path}; include 1-2 surrounding lines so it matches uniquely")
-        updated = updated.replace(old_s, new_s, 1)
+        if is_mixed_eol:
+            # Match old_s across mixed EOLs without rewriting untouched lines' line endings
+            pat = re.compile(r"\r?\n".join(re.escape(seg) for seg in old_s.split("\n")))
+            matches: list[re.Match[str]] = []
+            search_pos = 0
+            while True:
+                m = pat.search(updated, search_pos)
+                if m is None:
+                    break
+                matches.append(m)
+                if len(matches) > 1:
+                    break
+                search_pos = m.start() + 1
+            if not matches:
+                return _error_result(f"edits[{idx}].old_text not found in {rel_path}; verify exact whitespace/lines with read_files")
+            if len(matches) > 1:
+                return _error_result(f"edits[{idx}].old_text matched multiple (or overlapping) locations in {rel_path}; include 1-2 surrounding lines so it matches uniquely")
+            m0 = matches[0]
+            local_eol = "\r\n" if "\r\n" in m0.group(0) else "\n"
+            repl = new_s.replace("\n", local_eol)
+            updated = updated[: m0.start()] + repl + updated[m0.end() :]
+        else:
+            pos = updated.find(old_s)
+            if pos == -1:
+                return _error_result(f"edits[{idx}].old_text not found in {rel_path}; verify exact whitespace/lines with read_files")
+            if updated.find(old_s, pos + 1) != -1:
+                return _error_result(f"edits[{idx}].old_text matched multiple (or overlapping) locations in {rel_path}; include 1-2 surrounding lines so it matches uniquely")
+            updated = updated[:pos] + new_s + updated[pos + len(old_s) :]
         applied += 1
 
-    validate_syntax = bool(arguments.get("validate_syntax", True))
+    try:
+        updated.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return _error_result(f"Replacement text contains invalid UTF-8 character ({exc.reason}); file was NOT modified")
+
+    vs_raw = arguments.get("validate_syntax", True)
+    if not isinstance(vs_raw, bool):
+        return _error_result("'validate_syntax' must be a boolean (true/false)")
+    validate_syntax = vs_raw
     if validate_syntax and abs_path.suffix.lower() == ".py":
         try:
-            ast.parse(updated, filename=str(abs_path))
+            ast.parse(updated.replace("\r\n", "\n"), filename=str(abs_path))
         except SyntaxError as exc:
             return _error_result(
                 f"Python syntax validation failed at line {exc.lineno}: {exc.msg}. File was NOT modified."
             )
 
-    final_text = updated.replace("\n", "\r\n") if uses_crlf else updated
+    final_text = updated if is_mixed_eol else (updated.replace("\n", "\r\n") if uses_crlf else updated)
     final_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + final_text.encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".patch_file_", dir=str(abs_path.parent))
     try:
@@ -1954,7 +2010,7 @@ def handle_patch_file(client: UpstreamClient, arguments: dict[str, Any]) -> dict
         "edits_applied": applied,
         "bytes_before": len(raw_bytes),
         "bytes_after": len(final_bytes),
-        "eol": "CRLF" if uses_crlf else "LF",
+        "eol": "MIXED" if is_mixed_eol else ("CRLF" if uses_crlf else "LF"),
         "syntax_checked": validate_syntax and abs_path.suffix.lower() == ".py",
     }
     return {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
