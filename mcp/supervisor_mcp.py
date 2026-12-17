@@ -71,7 +71,7 @@ DIRECTOR_FIRST_TURN_PREFLIGHT = (
 
 DEFAULT_UNIVERSAL_BUILD_RULES = """[BUILD WORKER RULES — LOCAL WEBCODEX]
 1. Local-Only Tools: Read/edit/test ONLY via WebCodex MCP tools. NEVER call AI Studio's built-in remote workspace tools (write_to_file/run_command/compile_applet).
-2. Autonomous & Verified: Execute end-to-end without mid-way chatter; verify edits with real test output (never fake pass).
+2. Autonomous & Lean: Execute end-to-end; batch reads/tests into single calls and use search_project_texts + line ranges on large files (>40KB); verify with real test output.
 3. Sentinel: End final verified summary with plain [[SUPERVISOR_DONE]] (or [[SUPERVISOR_BLOCKED: reason]])."""
 
 CLOUD_PUBLISH_APP_RULES = """[BUILD WORKER RULES — CLOUD PUBLISH APP]
@@ -1015,10 +1015,36 @@ def _looks_like_quota_exhausted(inspect_data: dict[str, Any]) -> bool:
 
 
 CONTEXT_TOKEN_LIMIT = int((os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT") or "400000").strip() or "400000")
+LONG_CONTEXT_SOFT_THRESHOLD = 200_000
+ROTATE_NOW_THRESHOLD = 350_000
+_SUPERVISE_LONG_POLL_DEFAULT_SEC = 85
+_SUPERVISE_LONG_POLL_MAX_SEC = 95
+_SUPERVISE_LONG_POLL_STEP_SEC = 6.0
+_BROWSER_SUPERVISE_BUSY_STREAK: dict[int, dict[str, Any]] = {}
 _token_lock = threading.Lock()
 _CONTEXT_TOKEN_CACHE: dict[tuple[int, str, str], tuple[int, str]] = {}
 _TIKTOKEN_ENC: Any = None
 _TIKTOKEN_CHECKED = False
+
+
+def _attach_cost_tier(inspect_data: dict[str, Any]) -> None:
+    """Annotate inspect snapshot with Gemini 4 LongContext cost tier (200K soft warn / 350K rotate)."""
+    tok = int(inspect_data.get("contextTokens") or 0)
+    if tok >= min(ROTATE_NOW_THRESHOLD, CONTEXT_TOKEN_LIMIT):
+        inspect_data["costTier"] = "rotate_now(>=350K)"
+        inspect_data["costAdvisory"] = (
+            "Context is near the 400K hard cap (high OOM & cache-miss risk). "
+            "Finish the current atomic step, update HANDOFF.md, and rotate via new_session."
+        )
+    elif tok >= LONG_CONTEXT_SOFT_THRESHOLD:
+        inspect_data["costTier"] = "long_context_2x(200K-350K)"
+        inspect_data["costAdvisory"] = (
+            "Past 200K LongContext threshold (higher per-turn compute/cache-miss cost). "
+            "Do NOT rotate mid-edit; finish the current milestone cleanly, then update HANDOFF.md + new_session at the milestone boundary."
+        )
+    else:
+        inspect_data["costTier"] = "optimal(<200K)"
+        inspect_data.pop("costAdvisory", None)
 
 
 def _telemetry_age_lt(telemetry: dict[str, Any], max_age_sec: float) -> bool:
@@ -1170,6 +1196,7 @@ def _enrich_context_tokens(
             if not rpc_stale:
                 inspect_data["contextTokens"] = rpc_val
                 inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
+                _attach_cost_tier(inspect_data)
                 _reconcile_selected_model(inspect_data)
                 inspect_data.pop("contextText", None)
                 return inspect_data
@@ -1182,6 +1209,7 @@ def _enrich_context_tokens(
             inspect_data["contextTokens"] = 0
             inspect_data["contextTokenSource"] = "empty"
             inspect_data["contextHighRisk"] = False
+        _attach_cost_tier(inspect_data)
         _reconcile_selected_model(inspect_data)
         inspect_data.pop("contextText", None)
         return inspect_data
@@ -1192,6 +1220,7 @@ def _enrich_context_tokens(
     if cached is not None:
         tok, src = cached
         _apply_counted_tokens(inspect_data, tok, src, rpc_val, rpc_stale)
+        _attach_cost_tier(inspect_data)
         _reconcile_selected_model(inspect_data)
         inspect_data.pop("contextText", None)
         return inspect_data
@@ -1200,6 +1229,7 @@ def _enrich_context_tokens(
         if rpc_val is not None:
             inspect_data["contextTokens"] = rpc_val
             inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
+        _attach_cost_tier(inspect_data)
         _reconcile_selected_model(inspect_data)
         inspect_data.pop("contextText", None)
         return inspect_data
@@ -1231,6 +1261,7 @@ def _enrich_context_tokens(
         inspect_data["contextTokens"] = rpc_val
         inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
 
+    _attach_cost_tier(inspect_data)
     _reconcile_selected_model(inspect_data)
     inspect_data.pop("contextText", None)
     return inspect_data
@@ -1927,6 +1958,87 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     peer_active = _is_director_waiting_for_active_peer(tab_id, inspect_res, [peer_snap], mstate)
         diag, rec = _classify_health(inspect_res, telem, peer_active_in_direct=peer_active)
         mstate = _sync_build_quota_marker(inspect_res, diag, mstate)
+
+        # Quota-Burn Guard (P0-1): When a browser Director polls an actively working worker,
+        # hold in 0-LLM-token Python long-poll (up to 85s) on poll #1 and return a tiny compact
+        # busy digest + hard stop-polling guard on still-busy / consecutive polls (eliminates 39x spin-loops).
+        if caller == "browser" and inspect_res.get("ok") and diag.startswith("working") and _is_effective_active(inspect_res):
+            now_mono = time.monotonic()
+            sig_key = (int(inspect_res.get("turnCount") or 0), int(inspect_res.get("lastReplyLen") or 0))
+            prev = _BROWSER_SUPERVISE_BUSY_STREAK.get(tab_id)
+            if prev and prev.get("sig") == sig_key and (now_mono - float(prev.get("ts") or 0.0)) < 600.0:
+                streak = int(prev.get("count") or 1) + 1
+            else:
+                streak = 1
+
+            wait_if_busy = args.get("wait_if_busy", True)
+            req_wait = args.get("max_wait_sec")
+            if req_wait is None:
+                wait_budget = _SUPERVISE_LONG_POLL_DEFAULT_SEC
+            else:
+                try:
+                    wait_budget = max(0, min(_SUPERVISE_LONG_POLL_MAX_SEC, int(req_wait)))
+                except (TypeError, ValueError):
+                    wait_budget = _SUPERVISE_LONG_POLL_DEFAULT_SEC
+
+            waited_sec = 0.0
+            finished_during_wait = False
+            if streak == 1 and bool(wait_if_busy) and wait_budget > 0:
+                t_start = time.monotonic()
+                deadline = t_start + float(wait_budget)
+                step = max(0.05, float(_SUPERVISE_LONG_POLL_STEP_SEC))
+                while time.monotonic() < deadline:
+                    sleep_for = min(step, max(0.0, deadline - time.monotonic()))
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                    probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
+                    if not isinstance(probe, dict) or not probe.get("ok"):
+                        finished_during_wait = True
+                        break
+                    probe = _enrich_network_signals(tab_id, probe)
+                    new_sig = (int(probe.get("turnCount") or 0), int(probe.get("lastReplyLen") or 0))
+                    if not _is_effective_active(probe) or new_sig[0] != sig_key[0]:
+                        finished_during_wait = True
+                        break
+                waited_sec = round(time.monotonic() - t_start, 1)
+
+            if finished_during_wait:
+                _BROWSER_SUPERVISE_BUSY_STREAK.pop(tab_id, None)
+                inspect_res = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": recent_turns}, timeout_sec=15.0)
+                inspect_res = _enrich_context_tokens(tab_id, inspect_res, fetch_if_missing=True)
+                inspect_res = _enrich_network_signals(tab_id, inspect_res)
+                telem = _read_telemetry_summary(telemetry_minutes)
+                diag, rec = _classify_health(inspect_res, telem, peer_active_in_direct=False)
+                mstate = _sync_build_quota_marker(inspect_res, diag, mstate)
+            else:
+                _BROWSER_SUPERVISE_BUSY_STREAK[tab_id] = {"sig": sig_key, "count": streak, "ts": time.monotonic()}
+                net_obj = inspect_res.get("network") if isinstance(inspect_res.get("network"), dict) else {}
+                compact_status = "still_busy_stop_polling" if streak >= 2 else "still_busy"
+                return {
+                    "ok": True,
+                    "tabId": tab_id,
+                    "diagnosis": diag,
+                    "status": compact_status,
+                    "compactBusyMode": True,
+                    "consecutiveBusyPolls": streak,
+                    "waitedSec": waited_sec,
+                    "worker": {
+                        "state": inspect_res.get("state"),
+                        "turnCount": inspect_res.get("turnCount"),
+                        "contextTokens": inspect_res.get("contextTokens"),
+                        "contextLimitTokens": inspect_res.get("contextLimitTokens"),
+                        "costTier": inspect_res.get("costTier"),
+                        "contextModel": inspect_res.get("contextModel"),
+                        "networkPhase": net_obj.get("phase"),
+                    },
+                    "nextAction": (
+                        "STOP POLLING NOW. Worker is actively executing; end your turn immediately without calling "
+                        "web_supervise_worker again. Host watch_worker.py monitors Build at 0 LLM tokens and will wake you on completion."
+                    ),
+                }
+        else:
+            _BROWSER_SUPERVISE_BUSY_STREAK.pop(tab_id, None)
+
         out_sup: dict[str, Any] = {
             "ok": bool(inspect_res.get("ok")),
             "tabId": tab_id,
@@ -2019,8 +2131,6 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         gemini_tool = str(args.get("gemini_tool") or "none").strip().lower()
         thinking_level = str(args.get("thinking_level") or "auto").strip().lower()
-        if thinking_level == "auto" and channel_mode == "aistudio_build_landing":
-            thinking_level = "max"
         dispatch_payload = {
             "prompt": final_prompt,
             "injectInstructions": str(args.get("inject_instructions") or "auto"),
@@ -2771,6 +2881,47 @@ _BROWSER_INTERVENE_HOST_ONLY_PROPS = frozenset(
 _BROWSER_DISPATCH_HOST_ONLY_PROPS = frozenset({"image_paths", "file_paths"})
 
 
+_BROWSER_SLIM_TOOL_DESC: dict[str, str] = {
+    "web_list_workers": "List bound worker tabs with live status, contextTokens, costTier, contextModel, and protocol network state.",
+    "web_dispatch_task": "Dispatch a coding/review task to the bound Build worker. Always pass wait_mode='async' and end your turn immediately.",
+    "web_supervise_worker": "Inspect bound Build worker reply/state. Holds up to 85s at 0 tokens if busy; stop polling if status is still_busy.",
+    "web_intervene": "Safe browser worker actions: nudge, rescue, stop, reload, new_session, select_model, start_research, dismiss_alert, get_mode, get_gemini_skills.",
+    "web_subagent": "Manage up to 2 read-only background Gemini subagents (spawn, list, collect with close_after_collect=true, close).",
+    "web_governance": "Mission governance (only when contract bound): get_status, claim_done, submit_cr, rebut_alert.",
+}
+
+_BROWSER_SLIM_PROP_DESC: dict[str, str] = {
+    "tab_id": "Target bound Chrome/Edge tabId.",
+    "prompt": "Task prompt to dispatch.",
+    "wait_mode": "Always pass 'async' from browser Director to prevent deadlocks.",
+    "profile": "Execution profile ('auto', 'aistudio_autonomous', 'gemini_iterative').",
+    "inject_instructions": "'auto' (first turn only), 'always', or 'never'.",
+    "append_sentinel": "Append [[SUPERVISOR_DONE]] completion convention.",
+    "gemini_tool": "Optional Gemini tool ('none', 'deep_research', 'search', 'canvas', 'thinking').",
+    "thinking_level": "Thinking budget ('auto', 'low', 'medium', 'high', 'max').",
+    "force_overwrite_draft": "Overwrite non-empty composer draft.",
+    "recent_turns": "Recent turns to inspect (default 3).",
+    "telemetry_minutes": "Telemetry lookback window in minutes (default 10).",
+    "action": "Permitted action.",
+    "model": "Model tier: 'neon', 'carbon', 'hydrogen' (or 'auto'/'inherit' for subagent).",
+    "message": "Optional message for nudge/rescue.",
+    "role": "Subagent role: 'auditor' (carbon), 'scout'/'researcher' (neon), 'mechanic' (hydrogen).",
+    "close_after_collect": "Close subagent tab after collecting reply (recommended true).",
+    "mission_id": "Active missionId.",
+    "item_ids": "Plan item IDs for claim_done.",
+    "note": "Concise note.",
+    "tier": "CR tier (1=auto, 2=host approval).",
+    "target_id": "Target itemId.",
+    "change_type": "CR change type.",
+    "reason": "Concise justification.",
+    "patch": "CR patch object.",
+    "gate_impact": "Gate impact summary.",
+    "fingerprint": "Drift alert fingerprint.",
+    "timebox_min": "Rebuttal timebox in minutes (5-45).",
+    "exit_cond": "Verifiable exit condition.",
+}
+
+
 def _tools_for_caller(caller: str | None = None, mode: str | None = None) -> list[dict[str, Any]]:
     """Project role-scoped minimal tool schemas so browser sessions never pay host-only schema token tax."""
     eff_caller = (caller or mode_state.get_caller_role()).strip().lower()
@@ -2786,25 +2937,27 @@ def _tools_for_caller(caller: str | None = None, mode: str | None = None) -> lis
         if tname not in mode_state.BROWSER_ALLOWED_TOOLS:
             continue
         tcopy = json.loads(json.dumps(tool))
+        if tname in _BROWSER_SLIM_TOOL_DESC:
+            tcopy["description"] = _BROWSER_SLIM_TOOL_DESC[tname]
         props = tcopy.get("inputSchema", {}).get("properties", {})
         if tname == "web_governance":
-            tcopy["description"] = (
-                "Compact browser governance tool (direct mode): "
-                "'get_status', 'claim_done', 'submit_cr', 'rebut_alert'."
-            )
-            tcopy["inputSchema"]["properties"] = {k: v for k, v in props.items() if k in _BROWSER_GOV_PROPS}
-            if "action" in tcopy["inputSchema"]["properties"]:
-                tcopy["inputSchema"]["properties"]["action"]["enum"] = sorted(mode_state.BROWSER_ALLOWED_GOVERNANCE_ACTIONS)
+            props = {k: v for k, v in props.items() if k in _BROWSER_GOV_PROPS}
+            if "action" in props:
+                props["action"]["enum"] = sorted(mode_state.BROWSER_ALLOWED_GOVERNANCE_ACTIONS)
         elif tname == "web_intervene":
-            tcopy["inputSchema"]["properties"] = {
-                k: v for k, v in props.items() if k not in _BROWSER_INTERVENE_HOST_ONLY_PROPS
-            }
-            if "action" in tcopy["inputSchema"]["properties"]:
-                tcopy["inputSchema"]["properties"]["action"]["enum"] = sorted(mode_state.BROWSER_ALLOWED_INTERVENE_ACTIONS)
+            props = {k: v for k, v in props.items() if k not in _BROWSER_INTERVENE_HOST_ONLY_PROPS}
+            if "action" in props:
+                props["action"]["enum"] = sorted(mode_state.BROWSER_ALLOWED_INTERVENE_ACTIONS)
         elif tname == "web_dispatch_task":
-            tcopy["inputSchema"]["properties"] = {
-                k: v for k, v in props.items() if k not in _BROWSER_DISPATCH_HOST_ONLY_PROPS
-            }
+            props = {k: v for k, v in props.items() if k not in _BROWSER_DISPATCH_HOST_ONLY_PROPS}
+        elif tname == "web_supervise_worker":
+            props["wait_if_busy"] = {"type": "boolean", "description": "0-token long-poll up to 85s if worker is busy (default true)."}
+            props["max_wait_sec"] = {"type": "integer", "description": "Max 0-token wait seconds (0-95, default 85)."}
+        for pk, pv in props.items():
+            if isinstance(pv, dict) and pk in _BROWSER_SLIM_PROP_DESC:
+                pv["description"] = _BROWSER_SLIM_PROP_DESC[pk]
+        if "inputSchema" in tcopy and isinstance(tcopy["inputSchema"], dict):
+            tcopy["inputSchema"]["properties"] = props
         projected.append(tcopy)
     return projected
 

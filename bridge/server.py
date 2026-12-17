@@ -559,8 +559,10 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 if not action:
                     self._send_json(400, {"ok": False, "error": "missing_action"})
                     return
-                # Clear stale error signals & previous turn reply cache on reload / session reset / new dispatch
+                # Clear stale error signals, reply cache & read_files dedup cache on reload / session reset
                 rpc_tid = body.get("tabId")
+                if action in ("reload_worker", "new_session", "new_app") and isinstance(rpc_tid, int) and not isinstance(rpc_tid, bool) and rpc_tid > 0:
+                    _clear_read_files_dedup_cache()
                 if action in ("reload_worker", "new_session", "new_app", "dispatch") and isinstance(rpc_tid, int) and not isinstance(rpc_tid, bool) and rpc_tid > 0:
                     with _atp_lock:
                         cur_sig = _sup_net_signals.get(rpc_tid)
@@ -1593,6 +1595,119 @@ def handle_read_tool_manifest(client: UpstreamClient, arguments: dict[str, Any])
     return result
 
 
+_READ_DEDUP_LOCK = threading.Lock()
+_READ_FILES_DEDUP_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_READ_DEDUP_TTL_SEC = float(os.environ.get("WEBCODEX_READ_DEDUP_TTL_SEC", "900") or "900")
+_READ_DEDUP_MIN_BYTES = int(os.environ.get("WEBCODEX_READ_DEDUP_MIN_BYTES", "12288") or "12288")
+_READ_LARGE_TIP_BYTES = int(os.environ.get("WEBCODEX_READ_LARGE_TIP_BYTES", "61440") or "61440")
+
+
+def _clear_read_files_dedup_cache() -> None:
+    with _READ_DEDUP_LOCK:
+        _READ_FILES_DEDUP_CACHE.clear()
+
+
+def _extract_resp_text_bytes(rpc_resp: dict[str, Any]) -> int:
+    res = rpc_resp.get("result")
+    if not isinstance(res, dict) or res.get("isError"):
+        return 0
+    total = 0
+    for item in res.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            total += len(item["text"].encode("utf-8", errors="ignore"))
+    return total
+
+
+def _build_read_files_dedup_key(
+    client: UpstreamClient, arguments: dict[str, Any]
+) -> tuple[tuple[Any, ...] | None, list[str], bool]:
+    """Compute a safe, exact on-disk fingerprint for read_files dedup.
+
+    Returns (cache_key_or_None, target_paths, has_line_range).
+    Only returns a key when session_id is non-empty AND every requested file exists on disk
+    with readable (mtime_ns, size), guaranteeing zero stale stubs across edits or session rotations.
+    """
+    session_id = str(arguments.get("session_id") or "").strip()
+    project = str(arguments.get("project") or "").strip()
+    items = arguments.get("items")
+    if not isinstance(items, list) or not items:
+        return (None, [], False)
+
+    paths: list[str] = []
+    has_line_range = False
+    for it in items:
+        if isinstance(it, dict):
+            p = str(it.get("path") or "").strip()
+            if p:
+                paths.append(p)
+            if any(it.get(k) is not None for k in ("start_line", "end_line", "max_lines", "line_range")):
+                has_line_range = True
+
+    if not session_id or not project or arguments.get("force_reread"):
+        return (None, paths, has_line_range)
+
+    try:
+        root = client.resolve_project_root(project)
+    except Exception:
+        return (None, paths, has_line_range)
+
+    sig_items: list[tuple[Any, ...]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            return (None, paths, has_line_range)
+        rel = str(it.get("path") or "").strip()
+        if not rel:
+            return (None, paths, has_line_range)
+        try:
+            fp = _resolve_contained_path(root, rel)
+            st = fp.stat()
+            if not fp.is_file():
+                return (None, paths, has_line_range)
+        except Exception:
+            return (None, paths, has_line_range)
+        sig_items.append(
+            (
+                str(fp),
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                it.get("start_line"),
+                it.get("end_line"),
+                it.get("max_lines"),
+                bool(arguments.get("with_line_numbers", False)),
+                arguments.get("max_result_bytes"),
+            )
+        )
+    return ((session_id, str(root), tuple(sig_items)), paths, has_line_range)
+
+
+def _maybe_enrich_unknown_project_error(client: UpstreamClient, rpc_resp: dict[str, Any]) -> None:
+    """Attach available project IDs onto unknown_project errors so models never waste retries guessing."""
+    res = rpc_resp.get("result")
+    if not isinstance(res, dict):
+        return
+    content = res.get("content")
+    if not isinstance(content, list):
+        return
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            if "unknown_project" in item["text"] and "available_projects" not in item["text"]:
+                try:
+                    projs = client.list_projects(force_refresh=True)
+                    summary = [
+                        {"ref": p.get("ref"), "id": p.get("full_id"), "name": p.get("name"), "path": p.get("path")}
+                        for p in projs[:25]
+                    ]
+                    if summary:
+                        item["text"] = (
+                            item["text"]
+                            + "\n\n[facade_auto_hint] Use one of these registered WebCodex project refs/names (never raw filesystem paths): "
+                            + json.dumps({"available_projects": summary}, ensure_ascii=False)
+                        )
+                except Exception:
+                    pass
+                return
+
+
 def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str, Any]:
     req_id = req.get("id")
     method = req.get("method")
@@ -1645,22 +1760,39 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
             t0 = time.monotonic()
 
             # Smart wait floor + 2-stage continuation: WebCodex Host caps a single observe_jobs wait at ~55s,
-            # while MCP SuperAssistant G v0.3.0 supports 120s per call. Extending to ~98s cuts polling rounds in half.
+            # while MCP SuperAssistant G v0.3.0 supports 120s per call. Extending to ~105s (including omitted wait_secs)
+            # cuts polling rounds in half at 0 LLM tokens.
             forward_params = params
             observe_budget_secs = 0
             if bare_name == "observe_jobs" and isinstance(arguments, dict):
                 w = arguments.get("wait_secs")
                 wake = arguments.get("wake_on", "terminal")
-                if isinstance(w, int) and not isinstance(w, bool) and wake in ("terminal", "all_terminal", None):
-                    target_w = 95 if 1 <= w < 95 else min(w, 98)
-                    observe_budget_secs = target_w
-                    arguments = {**arguments, "wait_secs": min(55, target_w)}
-                    forward_params = {**params, "arguments": arguments}
+                if wake in ("terminal", "all_terminal", None):
+                    if w is None:
+                        target_w = 105
+                    elif isinstance(w, int) and not isinstance(w, bool) and w >= 1:
+                        target_w = 105 if w < 105 else min(w, 108)
+                    else:
+                        target_w = 0
+                    if target_w > 0:
+                        observe_budget_secs = target_w
+                        arguments = {**arguments, "wait_secs": min(55, target_w)}
+                        forward_params = {**params, "arguments": arguments}
             elif bare_name == "run_shell" and isinstance(arguments, dict):
                 sw = arguments.get("sync_wait_secs")
-                if isinstance(sw, int) and not isinstance(sw, bool) and 1 <= sw < 45:
-                    arguments = {**arguments, "sync_wait_secs": 45}
+                if isinstance(sw, int) and not isinstance(sw, bool) and 1 <= sw < 55:
+                    arguments = {**arguments, "sync_wait_secs": 55}
                     forward_params = {**params, "arguments": arguments}
+
+            # Strip local-only force_reread before forwarding read_files to upstream WebCodex
+            read_dedup_key: tuple[Any, ...] | None = None
+            read_paths: list[str] = []
+            read_has_range = False
+            if bare_name == "read_files" and isinstance(arguments, dict):
+                read_dedup_key, read_paths, read_has_range = _build_read_files_dedup_key(client, arguments)
+                if "force_reread" in arguments:
+                    clean_args = {k: v for k, v in arguments.items() if k != "force_reread"}
+                    forward_params = {**params, "arguments": clean_args}
 
             if bare_name == "render_pdf_pages":
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_render_pdf_pages(client, arguments)}
@@ -1668,6 +1800,59 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_media(client, arguments)}
             elif bare_name == "read_tool_manifest":
                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": handle_read_tool_manifest(client, arguments)}
+            elif bare_name == "read_files" and read_dedup_key is not None:
+                hit_entry: dict[str, Any] | None = None
+                now_mono = time.monotonic()
+                with _READ_DEDUP_LOCK:
+                    cand = _READ_FILES_DEDUP_CACHE.get(read_dedup_key)
+                    if cand and (now_mono - float(cand.get("ts") or 0.0)) <= _READ_DEDUP_TTL_SEC:
+                        hit_entry = cand
+                    elif cand:
+                        _READ_FILES_DEDUP_CACHE.pop(read_dedup_key, None)
+                if hit_entry is not None:
+                    age_min = round((now_mono - float(hit_entry["ts"])) / 60.0, 1)
+                    stub = {
+                        "dedup_unchanged": True,
+                        "files": read_paths,
+                        "saved_bytes": int(hit_entry.get("bytes") or 0),
+                        "last_read_minutes_ago": age_min,
+                        "hint": (
+                            "Exact same file(s) and line range were already returned in this session with identical on-disk "
+                            "mtime & size. Reuse the content already in your context; if compacted/forgotten, call read_files "
+                            "again with force_reread=true or a narrower start_line/end_line."
+                        ),
+                    }
+                    rpc_resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"content": [{"type": "text", "text": json.dumps(stub, ensure_ascii=False)}], "isError": False},
+                    }
+                else:
+                    resp = client.request("tools/call", forward_params, req_id=req_id)
+                    if "error" in resp:
+                        rpc_resp = {"jsonrpc": "2.0", "id": req_id, "error": resp["error"]}
+                    else:
+                        rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": resp.get("result")}
+                    resp_bytes = _extract_resp_text_bytes(rpc_resp)
+                    if resp_bytes >= _READ_DEDUP_MIN_BYTES:
+                        with _READ_DEDUP_LOCK:
+                            if len(_READ_FILES_DEDUP_CACHE) >= 256:
+                                _READ_FILES_DEDUP_CACHE.pop(next(iter(_READ_FILES_DEDUP_CACHE)), None)
+                            _READ_FILES_DEDUP_CACHE[read_dedup_key] = {"ts": time.monotonic(), "bytes": resp_bytes}
+                    if resp_bytes >= _READ_LARGE_TIP_BYTES and not read_has_range:
+                        content = (rpc_resp.get("result") or {}).get("content")
+                        if isinstance(content, list):
+                            content.append(
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        f"[quota_tip] Returned {resp_bytes // 1024}KB full file(s). "
+                                        "For follow-up lookups, prefer search_project_texts + start_line/end_line "
+                                        "or batch files into one read_files call to stay under the 200K LongContext threshold."
+                                    ),
+                                }
+                            )
+                    _maybe_enrich_unknown_project_error(client, rpc_resp)
             else:
                 resp = client.request("tools/call", forward_params, req_id=req_id)
                 if "error" in resp:
@@ -1681,11 +1866,12 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                     remaining = int(observe_budget_secs - elapsed)
                     if remaining >= 15:
                         next_args = _update_observe_tokens(arguments, rpc_resp)
-                        next_args = {**next_args, "wait_secs": min(45, remaining)}
+                        next_args = {**next_args, "wait_secs": min(52, remaining)}
                         resp2 = client.request("tools/call", {**params, "arguments": next_args}, req_id=req_id)
                         if "error" not in resp2 and "result" in resp2:
                             rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": resp2.get("result")}
                             arguments = {**arguments, "wait_secs": observe_budget_secs}
+                _maybe_enrich_unknown_project_error(client, rpc_resp)
 
             _write_telemetry(bare_name, arguments, rpc_resp, int((time.monotonic() - t0) * 1000))
             return rpc_resp

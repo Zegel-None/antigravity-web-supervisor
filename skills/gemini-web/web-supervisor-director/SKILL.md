@@ -45,11 +45,14 @@ Use `webcodex.*` only within whitelisted local projects, and restrict `web-super
 - Never write local business source code back into the AI Studio browser preview sandbox.
 - Never run `git push` or mutate the main branch on behalf of the human user.
 
-### 3. Manage Build Scheduling, 400K Context Rotation, and Model Routing
+### 3. Manage Build Scheduling, 400K Cap, Quota Hygiene, and Model Routing
 
-- **One Project One App & 400K Token Cap**: Both Director and Build tabs share a strict **400,000 tokens** ceiling. Whenever either tab approaches 400K or reports `oomRisk == "high"`:
-  1. Update `<project>/HANDOFF.md` with structured state first.
-  2. Call `web-supervisor.web_intervene(tab_id=<id>, action="new_session")` to start a fresh 0-token thread in place (clicks `+` inside Build; never call `new_app`, which triggers `CreateApplet 429`).
+- **One Project One App, 200K Sweet Spot & 400K Hard Cap**: Both Director and Build tabs share a hard **400,000 tokens** ceiling and a **200,000 tokens** `costTier` soft threshold (`optimal(<200K)` → `long_context_2x(200K-350K)` → `rotate_now(>=350K)`):
+  - **Milestone-Boundary Rotation**: Once past 200K, do **NOT** rotate mid-edit (which causes handoff rework). Finish the current milestone cleanly, update `<project>/HANDOFF.md`, and rotate via `web-supervisor.web_intervene(tab_id=<id>, action="new_session")` at the milestone boundary (clicks `+` inside Build; never call `new_app`). Always rotate immediately if approaching 350K–400K or `oomRisk == "high"`.
+- **Zero-Waste Quota & Cache Discipline** (thinking tokens cost 100× cached input!):
+  - **NEVER spin-poll `web_supervise_worker`**: After `web_dispatch_task(..., wait_mode="async")`, END YOUR TURN immediately. If `web_supervise_worker` returns `status: "still_busy"` or `"still_busy_stop_polling"`, stop calling it immediately — `watch_worker.py` monitors Build at 0 tokens and wakes you on completion.
+  - **Batch reads & checks into 1 turn**: Combine multiple files into a single `read_files(items=[...])` or one diagnostic `run_script` rather than 5 separate micro-turns; prefer `search_project_texts` + `start_line`/`end_line` over re-reading >40KB files in full.
+  - **Never sacrifice reasoning quality**: Keep `carbon` + full thinking on hard architecture, core algorithm debugging, and red-team audits; save quota by eliminating empty polls, redundant full-file dumps, and error retries—not by rushing complex work.
 - **Model Tier Routing**: Switch models via `web-supervisor.web_intervene(tab_id=<id>, action="select_model", model="neon"|"carbon"|"hydrogen")`. Always re-verify `contextModel` after `new_session` rather than assuming defaults:
   - `neon`: Default tier for daily development, standard analysis, and routine task dispatch.
   - `carbon`: Complex architecture, core algorithm refactoring, hard bug root-causing, and red-team code audits.
