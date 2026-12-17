@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import datetime
+
 import sys
 from pathlib import Path
 
@@ -470,8 +472,100 @@ def main() -> int:
     )
     assert ev_dp_f2 == "worker_oom_high_risk" and code_dp_f2 == 2, (ev_dp_f2, code_dp_f2)
 
-    print("ALL WATCH WORKER TESTS PASSED (27/27)!")
+    # 28. Regression v1.4.7: Compaction MCP tool-declaration-loss detection & guarded auto-reinject
+    snap_0701_build = {
+        "ok": True,
+        "mcpConnected": True,
+        "channelMode": "aistudio_build_app",
+        "state": "stalled",
+        "turnCount": 50,
+        "sentinel": "BLOCKED",
+        "sentinelReason": "AI Studio auto-compaction resume stripped webcodex MCP tool declarations; send a continuation prompt via Web-MCP to re-inject webcodex tools and resume Exp-B2-Data from exp_b2_corpus_ws compilation",
+    }
+    snap_0045_brain = {
+        "ok": True,
+        "mcpConnected": True,
+        "channelMode": "gemini",
+        "state": "idle",
+        "turnCount": 44,
+        "sentinel": "BLOCKED",
+        "sentinelReason": "webcodex and web-supervisor tools are not available in this execution environment",
+    }
+    snap_gate_blocked = {
+        "ok": True,
+        "mcpConnected": True,
+        "channelMode": "aistudio_build_app",
+        "state": "idle",
+        "turnCount": 342,
+        "sentinel": "BLOCKED",
+        "sentinelReason": "G-HOLDOUT neg_fpr=0.30 exceeds 0.05 floor; awaiting human decision",
+    }
+    snap_proxy_down = {**snap_0701_build, "mcpConnected": False}
+    assert ww.sup.is_tool_declaration_loss_block(snap_0701_build) is True
+    assert ww.sup.is_tool_declaration_loss_block(snap_0045_brain) is True
+    assert ww.sup.is_tool_declaration_loss_block(snap_gate_blocked) is False
+    assert ww.sup.is_tool_declaration_loss_block(snap_proxy_down) is False
+    assert ww.sup.has_server_compaction_drift(
+        {"turnCount": 50, "contextRpcStale": True, "contextRpcRawTokens": 30702, "contextTextChars": 935238}
+    ) is True
+    assert ww.sup.has_server_compaction_drift(
+        {"turnCount": 5, "contextRpcStale": True, "contextRpcRawTokens": 30702, "contextTextChars": 935238}
+    ) is False
+
+    dispatched_calls = []
+    orig_rpc = ww.sup._rpc
+    try:
+        def _fake_rpc(action, tab_id=None, payload=None, timeout_sec=15.0):
+            dispatched_calls.append((action, tab_id, payload))
+            return {"ok": True, "inserted": True, "submitted": True, "instructionsInjected": True}
+
+        ww.sup._rpc = _fake_rpc
+        cr_state = {}
+        ok_gate, _ = ww._attempt_compaction_tool_reinject(1069054338, snap_gate_blocked, cr_state, role="worker", now_ts=2000.0)
+        assert ok_gate is False and len(dispatched_calls) == 0
+        ok_cr1, msg_cr1 = ww._attempt_compaction_tool_reinject(1069054338, snap_0701_build, cr_state, role="worker", now_ts=2000.0)
+        assert ok_cr1 is True and "compaction-reinject" in msg_cr1
+        assert len(dispatched_calls) == 1 and dispatched_calls[0][2]["injectInstructions"] == "always"
+        ok_cool, _ = ww._attempt_compaction_tool_reinject(1069054338, snap_0701_build, cr_state, role="worker", now_ts=2015.0)
+        assert ok_cool is True and len(dispatched_calls) == 1
+        ok_same_turn_esc, msg_esc1 = ww._attempt_compaction_tool_reinject(1069054338, snap_0701_build, cr_state, role="worker", now_ts=2060.0)
+        assert ok_same_turn_esc is False and "without turn progress" in msg_esc1
+        ok_cr2, _ = ww._attempt_compaction_tool_reinject(1069054338, {**snap_0701_build, "turnCount": 92}, cr_state, role="worker", now_ts=2400.0)
+        assert ok_cr2 is True and len(dispatched_calls) == 2
+        ok_cr3, msg_esc3 = ww._attempt_compaction_tool_reinject(1069054338, {**snap_0701_build, "turnCount": 130}, cr_state, role="worker", now_ts=2700.0)
+        assert ok_cr3 is False and "rate-limit reached" in msg_esc3 and len(dispatched_calls) == 2
+    finally:
+        ww.sup._rpc = orig_rpc
+
+    print("ALL WATCH WORKER TESTS PASSED (28/28)!")
     return 0
+
+
+def test_v146_v147_datetime_and_compaction_reinject():
+    # Works in any Python/pytest venv (even without optional tiktoken)
+    t_start = datetime.datetime(2026, 12, 17, 17, 28, 0, tzinfo=datetime.timezone.utc).timestamp()
+    seen0, errs0 = ww._collect_new_wake_errors(
+        {"recentCalls": [{"ts": "2026-12-17T17:17:57Z", "tool": "observe_jobs", "status": "rpc_error", "error": "unknown field"}]},
+        None,
+        watcher_start_ts=t_start,
+    )
+    assert errs0 == []
+    _, errs1 = ww._collect_new_wake_errors(
+        {"recentCalls": [{"ts": "2026-12-17T17:29:10Z", "tool": "run_shell", "status": "rpc_error", "error": "missing required field"}]},
+        seen0,
+        watcher_start_ts=t_start,
+    )
+    assert len(errs1) == 1
+    snap_blk = {
+        "ok": True,
+        "mcpConnected": True,
+        "channelMode": "aistudio_build_app",
+        "turnCount": 50,
+        "sentinel": "BLOCKED",
+        "sentinelReason": "AI Studio auto-compaction resume stripped webcodex MCP tool declarations",
+    }
+    assert ww.sup.is_tool_declaration_loss_block(snap_blk) is True
+    assert ww.sup.is_tool_declaration_loss_block({**snap_blk, "sentinelReason": "G-HOLDOUT neg_fpr=0.30 > 0.05"}) is False
 
 
 if __name__ == "__main__":

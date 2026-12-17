@@ -45,7 +45,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
-SERVER_VERSION = "1.4.6"
+SERVER_VERSION = "1.4.7"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -442,6 +442,12 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Optional for action='nudge': whether to overwrite an existing unsent draft.",
+                },
+                "inject_instructions": {
+                    "type": "string",
+                    "enum": ["auto", "always", "never"],
+                    "default": "auto",
+                    "description": "Optional for action='nudge': re-inject MCP tool instructions ('auto' re-injects on 0-turn tabs, tool-declaration-loss BLOCKED tabs, or server-compacted sessions).",
                 },
             },
             "required": ["action"],
@@ -1402,6 +1408,49 @@ def _is_effective_active(inspect_data: dict[str, Any], *, now_ts: float | None =
     return state in ACTIVE_WORKER_STATES or bool(inspect_data.get("busy"))
 
 
+_TOOL_LOSS_SUBJECT_RE = re.compile(
+    r"(?:webcodex|web-supervisor|mcp|superassistant|tool\s+declarations?|tools?|工具声明|工具)",
+    re.IGNORECASE,
+)
+_TOOL_LOSS_PREDICATE_RE = re.compile(
+    r"(?:auto-?compaction|compaction\s+resume|stripped|not\s+available|unavailable|missing|lost|re-?inject|unmounted|not\s+mounted|no\s+executable\s+tool|未挂载|未提供|没有注入|缺失|丢失|剥离|不可用)",
+    re.IGNORECASE,
+)
+_GENUINE_BLOCKER_EXCLUSION_RE = re.compile(
+    r"(?:g-holdout|neg_fpr|api[_-]?key|password|credential|permission\s+denied|merge\s+conflict|quota\s+exhausted|human\s+decision)",
+    re.IGNORECASE,
+)
+
+
+def is_tool_declaration_loss_block(inspect_data: dict[str, Any]) -> bool:
+    """Return True when a tab halted with BLOCKED specifically due to stripped/missing MCP tool declarations (e.g. post-compaction)."""
+    if not isinstance(inspect_data, dict):
+        return False
+    if inspect_data.get("mcpConnected") is False:
+        return False
+    sentinel = str(inspect_data.get("sentinel") or "")
+    reason = str(inspect_data.get("sentinelReason") or "")
+    tail = str(inspect_data.get("lastReplyTail") or inspect_data.get("lastAssistantReply") or "")
+    if sentinel != "BLOCKED" and "[[SUPERVISOR_BLOCKED" not in tail:
+        return False
+    combined = f"{reason} {tail}"
+    if _GENUINE_BLOCKER_EXCLUSION_RE.search(combined):
+        return False
+    return bool(_TOOL_LOSS_SUBJECT_RE.search(combined) and _TOOL_LOSS_PREDICATE_RE.search(combined))
+
+
+def has_server_compaction_drift(inspect_data: dict[str, Any]) -> bool:
+    """Return True when server prompt tokens compressed far below retained DOM text (>=2x token gap after 12+ turns)."""
+    if not isinstance(inspect_data, dict):
+        return False
+    turn_count = int(inspect_data.get("turnCount") or 0)
+    if turn_count < 12 or not bool(inspect_data.get("contextRpcStale")):
+        return False
+    rpc_raw = int(inspect_data.get("contextRpcRawTokens") or 0)
+    text_chars = int(inspect_data.get("contextTextChars") or 0)
+    return rpc_raw > 0 and text_chars >= (rpc_raw * 8)
+
+
 def _classify_health(
     inspect_data: dict[str, Any],
     telemetry: dict[str, Any],
@@ -1529,6 +1578,12 @@ def _classify_health(
         return ("error_loop", f"{consec_err} consecutive WebCodex tool errors in recent telemetry; inspect errors and send a Debug nudge.")
     if sentinel == "BLOCKED":
         reason = inspect_data.get("sentinelReason") or "unspecified"
+        if is_tool_declaration_loss_block(inspect_data):
+            return (
+                "blocked_sentinel",
+                f"Worker reported MCP tool-declaration loss after context compaction ({reason}); "
+                "re-inject MCP instructions via web_dispatch_task(..., inject_instructions='always') or let watch_worker auto-heal.",
+            )
         return ("blocked_sentinel", f"Worker explicitly reported BLOCKED ({reason}); review and decide next action with user.")
     if _looks_like_quota_exhausted(inspect_data):
         mode = str(inspect_data.get("channelMode") or "")
@@ -2244,9 +2299,18 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         # Auto-inject compact Governance Anchor on fresh/rotated web sessions so 200K rotations never lose contract context
         inject_mode = str(args.get("inject_instructions") or "auto").strip().lower()
         active_mid = str(mstate.get("missionId") or "").strip()
-        if (active_mid or (mstate.get("mode") == "direct" and profile == "gemini_iterative" and caller != "browser")) and not probe and inject_mode == "auto":
-            probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
+        if not probe and inject_mode == "auto":
+            probe_res = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
+            if isinstance(probe_res, dict) and probe_res.get("ok"):
+                probe = probe_res
+        if probe.get("ok"):
+            probe = _enrich_context_tokens(tab_id, dict(probe), fetch_if_missing=False)
         is_fresh_session = bool(probe.get("ok") and int(probe.get("turnCount") or 0) == 0)
+        compaction_tool_reinject = bool(
+            inject_mode == "auto"
+            and not is_fresh_session
+            and (is_tool_declaration_loss_block(probe) or has_server_compaction_drift(probe))
+        )
         if active_mid and "[GOVERNANCE_ANCHOR" not in final_prompt and (inject_mode == "always" or is_fresh_session):
             try:
                 anchor = gs.build_governance_anchor(active_mid)
@@ -2275,9 +2339,12 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         gemini_tool = str(args.get("gemini_tool") or "none").strip().lower()
         thinking_level = str(args.get("thinking_level") or "auto").strip().lower()
+        effective_inject_instructions = (
+            "always" if compaction_tool_reinject else str(args.get("inject_instructions") or "auto")
+        )
         dispatch_payload = {
             "prompt": final_prompt,
-            "injectInstructions": str(args.get("inject_instructions") or "auto"),
+            "injectInstructions": effective_inject_instructions,
             "files": encoded_files,
             "geminiTool": gemini_tool,
             "thinkingLevel": thinking_level,
@@ -2285,6 +2352,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "forceOverwriteDraft": bool(args.get("force_overwrite_draft", False)),
         }
         disp = _rpc("dispatch", tab_id=tab_id, payload=dispatch_payload, timeout_sec=28.0)
+        if compaction_tool_reinject and isinstance(disp, dict):
+            disp["instructionsAutoUpgraded"] = "compaction_or_tool_loss"
         if not disp.get("ok"):
             return {"ok": False, "profile": profile, "dispatch": disp}
 
@@ -2570,17 +2639,37 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             msg = str(args.get("message") or "").strip()
             if not msg:
                 return {"ok": False, "error": "missing_nudge_message"}
-            return _rpc(
+            req_nudge_inj = str(args.get("inject_instructions") or "auto").strip().lower()
+            if req_nudge_inj not in ("auto", "always", "never"):
+                req_nudge_inj = "auto"
+            eff_nudge_inj = req_nudge_inj
+            auto_upgraded = False
+            if req_nudge_inj == "auto":
+                eff_nudge_inj = "never"
+                nprobe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
+                if isinstance(nprobe, dict) and nprobe.get("ok"):
+                    nprobe = _enrich_context_tokens(tab_id, dict(nprobe), fetch_if_missing=False)
+                    if (
+                        int(nprobe.get("turnCount") or 0) == 0
+                        or is_tool_declaration_loss_block(nprobe)
+                        or has_server_compaction_drift(nprobe)
+                    ):
+                        eff_nudge_inj = "always"
+                        auto_upgraded = True
+            nres = _rpc(
                 "dispatch",
                 tab_id=tab_id,
                 payload={
                     "prompt": msg,
-                    "injectInstructions": "never",
+                    "injectInstructions": eff_nudge_inj,
                     "autoSubmit": True,
                     "forceOverwriteDraft": bool(args.get("force_overwrite_draft", False)),
                 },
                 timeout_sec=28.0,
             )
+            if auto_upgraded and isinstance(nres, dict):
+                nres["instructionsAutoUpgraded"] = "compaction_or_tool_loss"
+            return nres
         if action in ("rescue", "retry_error", "stop", "dismiss_alert", "start_research"):
             return _rpc("intervene", tab_id=tab_id, payload={"interveneAction": action}, timeout_sec=26.0)
         return {"ok": False, "error": f"unsupported_action:{action}"}

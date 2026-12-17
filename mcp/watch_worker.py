@@ -25,6 +25,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import sys
 import time
@@ -210,6 +211,89 @@ def _attempt_region_failover(
             retry_detail = f"reload_failed:{exc}"
 
     msg = f"[clash-failover] tab={tab_id} switched {prev_n} -> {new_n} ({d_ms}ms) and {retry_detail}"
+    print(msg, file=sys.stderr, flush=True)
+    return True, msg
+
+
+def _attempt_compaction_tool_reinject(
+    tab_id: int,
+    snap: dict[str, Any],
+    reinject_state: dict[str, Any],
+    *,
+    role: str = "worker",
+    now_ts: float | None = None,
+) -> tuple[bool, str]:
+    """Autonomous MCP tool re-injection when server-side context compaction strips tool declarations.
+
+    Guarded by:
+      - Strict tool-declaration-loss classifier (ignores genuine gate/credential/code BLOCKED sentinels)
+      - Same-turn progress guard (45s cooldown; escalates if turnCount never advances)
+      - Per-tab sliding rate limit (max 2 auto-reinjections per 15 minutes)
+    """
+    if not sup.is_tool_declaration_loss_block(snap):
+        return False, ""
+    now = time.time() if now_ts is None else float(now_ts)
+    tabs_map = reinject_state.setdefault("tabs", {})
+    tentry = tabs_map.setdefault(int(tab_id), {"timestamps": [], "last_turn": None, "last_ts": 0.0})
+    turn_count = int(snap.get("turnCount") or 0)
+
+    if tentry.get("last_turn") == turn_count:
+        since_last = now - float(tentry.get("last_ts") or 0.0)
+        if since_last < 45.0:
+            return True, f"Compaction tool re-inject cooldown on turn {turn_count} (waiting for generation)."
+        return (
+            False,
+            f"Compaction tool re-inject already attempted on turn {turn_count} without turn progress; escalating to host.",
+        )
+
+    recent_ts = [float(t) for t in tentry.get("timestamps", []) if (now - float(t)) < 900.0]
+    tentry["timestamps"] = recent_ts
+    if len(recent_ts) >= 2:
+        return (
+            False,
+            "Compaction tool re-inject rate-limit reached (2 re-injections in 15m); escalating to host.",
+        )
+
+    ch_mode = str(snap.get("channelMode") or "").lower()
+    if role == "director" or ch_mode == "gemini":
+        prompt = (
+            "MCP tool declarations (webcodex.* / web-supervisor.*) have been automatically re-injected after "
+            "context compaction. Inspect live worker/repo state and continue orchestrating from the latest verified checkpoint."
+        )
+    else:
+        prompt = (
+            "MCP tool declarations (webcodex.*) have been automatically re-injected after server-side context compaction. "
+            "Verify your latest disk checkpoint and resume autonomously from where you paused without redoing completed steps."
+            + sup.SENTINEL_INSTRUCTION
+        )
+
+    try:
+        disp = sup._rpc(
+            "dispatch",
+            tab_id=tab_id,
+            payload={
+                "prompt": prompt,
+                "injectInstructions": "always",
+                "autoSubmit": True,
+                "forceOverwriteDraft": False,
+            },
+            timeout_sec=28.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Compaction tool re-inject RPC exception ({exc}); host intervention needed."
+
+    if not (isinstance(disp, dict) and disp.get("ok") and disp.get("submitted")):
+        err = disp.get("error") if isinstance(disp, dict) else disp
+        return False, f"Compaction tool re-inject dispatch failed ({err}); host intervention needed."
+
+    recent_ts.append(now)
+    tentry["timestamps"] = recent_ts
+    tentry["last_turn"] = turn_count
+    tentry["last_ts"] = now
+    msg = (
+        f"[compaction-reinject] tab={tab_id} role={role} turn={turn_count} "
+        f"instructionsInjected={disp.get('instructionsInjected')}"
+    )
     print(msg, file=sys.stderr, flush=True)
     return True, msg
 
@@ -880,6 +964,7 @@ def run_watcher(
     last_auto_rescue_at = 0.0
     auto_rescue_attempts = 0
     region_failover_state: dict[str, Any] = {"timestamps": []}
+    compaction_reinject_state: dict[str, Any] = {}
     # Single-worker mode runs tamper/drift probes only; sub-task DONE does NOT trigger full mission gate
     gov_mon = GovernanceMonitor(
         mission_id=mission_id,
@@ -949,6 +1034,17 @@ def run_watcher(
                 last_progress_at = time.time()
             else:
                 rec = f"{rec} {rf_msg}"
+
+        if event == "blocked_sentinel" and auto_rescue:
+            ok_cr, cr_msg = _attempt_compaction_tool_reinject(
+                tab_id, snap, compaction_reinject_state, role="worker", now_ts=now
+            )
+            if ok_cr:
+                event, code = None, None
+                idle_since = None
+                last_progress_at = time.time()
+            elif cr_msg:
+                rec = f"{rec} {cr_msg}"
 
         if event != "needs_rescue":
             auto_rescue_attempts = 0
@@ -1075,6 +1171,7 @@ def run_direct_pair_watcher(
     seen_error_keys: set[str] | None = None
     new_error_calls: list[dict[str, Any]] = []
     region_failover_state: dict[str, Any] = {"timestamps": []}
+    compaction_reinject_state: dict[str, Any] = {}
     gov_mon = GovernanceMonitor(
         mission_id=mission_id,
         probe_every_polls=governance_probe_polls,
@@ -1167,6 +1264,26 @@ def run_direct_pair_watcher(
                 both_idle_since = None
             else:
                 rec = f"{rec} {rf_msg}"
+
+        if event in ("worker_blocked_sentinel", "director_blocked_sentinel"):
+            cr_is_worker = event == "worker_blocked_sentinel"
+            cr_tid = worker_tab_id if cr_is_worker else director_tab_id
+            cr_snap = w_snap if cr_is_worker else d_snap
+            cr_role = "worker" if cr_is_worker else "director"
+            ok_cr, cr_msg = _attempt_compaction_tool_reinject(
+                cr_tid, cr_snap, compaction_reinject_state, role=cr_role, now_ts=now
+            )
+            if ok_cr:
+                event, code = None, None
+                both_idle_since = None
+                if cr_is_worker:
+                    w_idle_since = None
+                    w_last_progress_at = time.time()
+                else:
+                    d_idle_since = None
+                    d_last_progress_at = time.time()
+            elif cr_msg:
+                rec = f"{rec} {cr_msg}"
 
         if event is None and code is None and new_error_calls:
             event, code, primary_diag = "mcp_tool_error", 2, "mcp_tool_error"

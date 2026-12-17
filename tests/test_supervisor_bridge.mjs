@@ -873,4 +873,21 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(ncRes.error, 'in_app_new_chat_did_not_reset');
 }
 
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (19/19, including P0/P1 regressions)!');
+// Test 20 (v1.4.7): Mid-session dispatch with injectInstructions='auto' re-injects yw() ONLY on tool-declaration-loss BLOCKED sentinel
+{
+  const u1 = new MockEl('div', { class: 'bubble user' }, 'Run Exp-B2');
+  const aNormal = new MockEl('div', { class: 'bubble' }, 'Step 1 completed.');
+  const { handle: hNorm, calls: cNorm } = makeSandbox({ siteMode: 'aistudio_build', turns: [u1, aNormal] });
+  const rNorm = await hNorm('dispatch', { prompt: 'Next step', injectInstructions: 'auto' });
+  assert.equal(rNorm.ok, true);
+  assert.equal(rNorm.instructionsInjected, false);
+  assert.equal(cNorm.insertText.length, 1);
+  const aBlocked = new MockEl('div', { class: 'bubble' }, 'Compaction stripped schemas.\n[[SUPERVISOR_BLOCKED: AI Studio auto-compaction resume stripped webcodex MCP tool declarations]]');
+  const { handle: hBlk, calls: cBlk } = makeSandbox({ siteMode: 'aistudio_build', turns: [u1, aBlocked] });
+  const rBlk = await hBlk('dispatch', { prompt: 'Resume Exp-B2 from checkpoint', injectInstructions: 'auto' });
+  assert.equal(rBlk.ok, true);
+  assert.equal(rBlk.instructionsInjected, true);
+  assert.equal(cBlk.insertText.length, 2);
+  assert.equal(cBlk.insertText[0].opts.source, 'instructions');
+}
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (20/20, including P0/P1/v1.4.7 regressions)!');

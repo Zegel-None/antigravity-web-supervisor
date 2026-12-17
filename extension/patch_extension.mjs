@@ -1334,7 +1334,8 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       return {ok:!1,error:"composer_has_user_draft",draftLen:pre.composerDraftLen,draftPreview:readDraft(adapter).trim().slice(0,120)};
     }
     const injMode=String(pl.injectInstructions||"auto").toLowerCase();
-    const shouldInject=injMode==="always"||(injMode==="auto"&&pre.turnCount===0&&!pre.hasInstructionsChip);
+    const toolLossBlocked=!pre.hasInstructionsChip&&pre.sentinel==="BLOCKED"&&/(?:webcodex|web-supervisor|mcp|superassistant|tool|工具)[\\s\\S]{0,140}(?:compaction|stripped|not\\s+available|unavailable|missing|lost|re-?inject|未挂载|未提供|没有注入|缺失|丢失|剥离|不可用)/i.test(String(pre.sentinelReason||"")+" "+String(pre.lastReplyTail||""));
+    const shouldInject=injMode==="always"||(injMode==="auto"&&((pre.turnCount===0&&!pre.hasInstructionsChip)||toolLossBlocked));
     let instructionsInjected=!1;
     if(shouldInject&&typeof yw==="function"){
       try{
