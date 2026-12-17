@@ -1,4 +1,4 @@
-# Antigravity Web Supervisor (v1.4.3)
+# Antigravity Web Supervisor (v1.4.4)
 
 > Unified dual-mode web orchestration + deterministic Plan Contract Governance + protocol-level network stream monitoring + zero-intelligence-loss quota optimization & bounded Gemini sub-agents for **Google AI Studio Build** and **Google Gemini Web** (zero third-party deps in `mcp/`, 0 GPU VRAM, 100% real-login browser reuse).
 
@@ -6,18 +6,17 @@
 
 ---
 
-## What's New in v1.4.3
+## What's New in v1.4.4
 
-- **Unified Zero-Dependency Token Consumption Ledger & Live Dashboard (`mcp/token_ledger.py` + `scripts/token_report.py`)**:
-  - Persists every model turn (`uncached`/`cached`/`thoughts`/`reply`/`duration_ms`/`pricing_tier`/estimated USD) and every MCP tool call (`arg_tokens_est`/`resp_tokens_est`/`dedup_saved_tokens_est`) to `~/mcp-superassistant/token-ledger.jsonl` with 10MB rotation, cross-process `advisory_file_lock`, and monotonic collision-free `turn_uid`.
-  - Accessible via CLI (`python scripts/token_report.py --since-min 60`), authenticated HTTP (`GET /supervisor/token_stats`), and Host-only MCP (`web_intervene(action="token_stats")`, strictly hidden from browser callers).
-  - Deduplicates lagging history replays (`last_exact_sig`), backfills `thought_chars`/`reply_chars` before computing `char_ratio_split`, parses non-`Z` ISO-8601 timezones accurately, and guards `since_min` against `NaN`/`Inf`/`OverflowError`.
-- **Extension Patch 10 (Proxy Storm Elimination) & Patch 9 Quiescence Tap (`extension/patch_extension.mjs`)**:
-  - **Patch 10a/10b**: Eliminates the upstream 15s steady-state `connected` broadcast storm that triggered 364 redundant `tools/list + resources/list` pairs per 10 minutes on the localhost:3006 proxy (verified **0 steady-state pairs** live).
-  - **Patch 9 Hardening**: Expands `parseUsageFromText` tail scan to **1.5MB** (fixing frozen `contextTokens` on 100-turn Build sessions), adds 4.5s `progress` quiescence + next-stream + `mcp-turn-quiescent` completion fallbacks so `StreamRunAgentTask` turns are never silently dropped, computes `replyChars` from structured non-thought parts / DOM reply length instead of raw wire bytes, and cleanly separates immutable `pageSeq` from monotonic `bridgeSeq`.
-- **Two-Round Adversarial Red-Team Hardening (30+ P0/P1/P2 Fixes & 17 Isolated Test Suites)**:
-  - **Security & Governance**: Enforces `X-Supervisor-Token` on `/atp/inject` and `/supervisor/full_reply`; escalates browser-originated `acceptanceChecks`/`supersede_item` CRs to Tier-2 approval and requires `actor="user"` to supersede P0; makes `edit_project_files` & `patch_file` 0ms `governance_guard` fail-closed across all path aliases, escapes, and corrupted mode state; expands `orchestrator_guard` write-tool interception.
-  - **Bridge & Orchestration Robustness**: Supports `agent:<node>:<slug>` project IDs and WebCodex v0.5+ JSON `list_projects`; strips `webcodex.` prefix & forwards structured JSON-RPC errors cleanly in `read_tool_manifest` (including multi-local `tools` arrays); preserves pure Stage-2 JSON in `observe_jobs`; disables implicit `__default__` `read_files` dedup during concurrent multi-tab traffic; hardens `governance_verifier` (checkless non-P0 gate, `NaN`/`bool` metric rejection, TOCTOU fingerprint re-check); **17 Automated Test Suites** with verified zero production telemetry/log pollution.
+- **AI Studio / Gemini Region-Block Auto-Failover via Clash / Mihomo (`mcp/clash_region_failover.py`)**:
+  - Pure Python stdlib controller supporting both **Clash Verge Rev 2.x Windows Named Pipes** (`\\.\pipe\verge-mihomo-...`) and standard TCP HTTP controllers, auto-discovering `secret`, `mixed-port`, and the active Selector group routing `aistudio.google.com` / `google`.
+  - Excludes blocked/info/MITM entries (HK/CN/MO/RU/etc.), ranks AI-Studio-safe regions (`US -> SG -> TW -> JP -> Other`), runs concurrent `/proxies/<node>/delay` probes, switches to the fastest reachable node, closes only stale Google/AI Studio connections, verifies `https://aistudio.google.com/` does not redirect to `/docs/available-regions`, and blacklists dirty IPs for 30 minutes.
+  - Extension detects `regionBlocked` / `hasRetryButton` / `state="region_blocked"` (ignoring historical earlier-turn error cards once recovered) and supports clicking inline **`Retry`** buttons (`action="retry_error"`); `watch_worker.py` performs autonomous 0-token Clash failover + Retry recovery in both single-worker and direct modes; Host-only `web_intervene(action="switch_clash_node")` exposed for manual control.
+- **5 Verified Live-Combat Gaps Closed**:
+  - **Gemini Silent Downgrade Detection**: Reads Gemini's live mode-picker DOM label (`liveDomModelLabel`) and triggers `modelDowngraded=true` -> `quota_exhausted` if Carbon/Pro silently drops to `Gemini Auto / Fast`, while matching quota reset banners.
+  - **Zero-Noise Watchdog Filtering**: Suppresses self-healed transient tool errors in `_collect_new_wake_errors`, prevents explicit 0-turn tabs from being misdiagnosed as `error_loop` via shared telemetry, and debounces transient `<15s` reload-window `oom_high_risk` flickers.
+  - **Sentinel & Session Reset Hardening**: `parseSentinel` strips Gemini trailing suggestion footers and enforces standalone-line `[[SUPERVISOR_DONE]]`/`[[SUPERVISOR_BLOCKED]]`; `rescue` uses structured `_hasStructuredToolResult`; Gemini `new_session` verifies URL & `turnCount === 0` (`verifiedReset`).
+  - **18 Automated Test Suites** (`tests/test_clash_region_failover.py` added; `tests/test_watch_worker.py` expanded to 26/26).
 
 ---
 

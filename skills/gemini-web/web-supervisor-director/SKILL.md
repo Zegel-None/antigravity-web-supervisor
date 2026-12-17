@@ -1,11 +1,11 @@
 ---
 name: web-supervisor-director
-description: Orchestrate and supervise local coding projects via antigravity-web-supervisor v1.4.3 and webcodex tools in Gemini Web. Use whenever operating in a web-supervisor or webcodex browser environment, dispatching tasks to AI Studio Build workers, managing 400K context handoffs, routing neon/carbon/hydrogen models, spawning read-only Gemini subagents, or acting as Technical Director or host-mode collaborator.
+description: Orchestrate and supervise local coding projects via antigravity-web-supervisor v1.4.4 and webcodex tools in Gemini Web. Use whenever operating in a web-supervisor or webcodex browser environment, dispatching tasks to AI Studio Build workers, managing 400K context handoffs, routing neon/carbon/hydrogen models, spawning read-only Gemini subagents, or acting as Technical Director or host-mode collaborator.
 ---
 
 # web-supervisor-director
 
-Orchestrate AI Studio Build coding workers, read-only Gemini subagents, and local `webcodex.*` project tools under `antigravity-web-supervisor` v1.4.3 with strict mode awareness, 400K context hygiene, and dual-pool quota discipline.
+Orchestrate AI Studio Build coding workers, read-only Gemini subagents, and local `webcodex.*` project tools under `antigravity-web-supervisor` v1.4.4 with strict mode awareness, 400K context hygiene, and dual-pool quota discipline.
 
 ## When to Use
 

@@ -1,4 +1,4 @@
-# Antigravity Web Supervisor (v1.4.3)
+# Antigravity Web Supervisor (v1.4.4)
 
 > **真实登录网页 AI 自动编排 + 确定性计划契约治理 + 协议级网络观测 + 无损降耗引擎与有界子智能体**
 >
@@ -10,18 +10,26 @@
 
 ---
 
-## v1.4.3 重磅升级一览
+## v1.4.4 重磅升级一览
 
-1. **统一零依赖 Token 消费账本与实时看板（`mcp/token_ledger.py` + `scripts/token_report.py`）**
-   - 自动记录每一轮模型消耗（`uncached` / `cached` / `thoughts` / `reply` / `duration_ms` / `pricing_tier` / 估算 USD）及每一次 MCP 工具调用（`arg_tokens_est` / `resp_tokens_est` / `dedup_saved_tokens_est`），持久化至 `~/mcp-superassistant/token-ledger.jsonl`（10MB 自动轮转 + `advisory_file_lock` 跨进程写锁 + 原子单调 `turn_uid`）。
-   - 支持 **CLI 实时看板**（`python scripts/token_report.py --since-min 60`）、**HTTP 端点**（`GET /supervisor/token_stats`）与 **Host 侧 MCP 动作**（`web_intervene(action="token_stats")`，浏览器侧自动隐藏保持零静态 Token 膨胀）。
-   - 内置两段式无重复升级与滞后历史抑制（`last_exact_sig` 防超窗双重计费，先回填 `thought_chars/reply_chars` 再比例拆分思考 token，严格 UTC `datetime.fromisoformat` 时区过滤与 `since_min` 溢出防护）。
-2. **扩展 Patch 10 消除 3006 空转风暴 & Patch 9 流式终结兜底（`extension/patch_extension.mjs`）**
-   - **Patch 10a/10b**：根治上游扩展每 15s 稳态 `connected` 广播触发的 3x `tools/list + resources/list` 空转风暴（实测由 364 组/10min 降至 **0 组/10min**）。
-   - **Patch 9 深度加固**：`parseUsageFromText` 扫描窗口扩至 **1.5MB** 根治 AI Studio 长会话 `contextTokens` 卡死；新增 `StreamRunAgentTask` 4.5s `progress` 静默终结 + 下一流启动自动终结 + `mcp-turn-quiescent` 三重兜底，彻底解决实机正常流回合漏记；`estimateThoughtReplyChars` 仅统计结构化非思考文本片段并辅以 DOM 长度，消除线缆脚手架 300x 失真；彻底分离不可变 `pageSeq` 与单调 `bridgeSeq`。
-3. **两轮对抗性红队审计全面加固（30+ 项 P0/P1/P2 缺陷清零 + 17 套全量自动化测试）**
-   - **安全与治理边界**：17755 桥接 `/atp/inject` 与 `/supervisor/full_reply` 强制 `X-Supervisor-Token`；浏览器端 CR 引入 `acceptanceChecks` 或 `supersede_item` 强制升格 Tier-2 人工审批且禁止 Host 越权替批 P0；`edit_project_files` 与 `patch_file` 0ms `governance_guard` 全面 Fail-Closed（覆盖 `from_path`/`new_path`/越界遍历/损坏状态文件）；`orchestrator_guard` 补拦全部写工具并按契约工作树解析相对路径。
-   - **桥接与通道鲁棒性**：`resolve_project_root` 兼容 `agent:<node>:<slug>` 与 WebCodex v0.5+ JSON `list_projects`；`read_tool_manifest` 剥离 `webcodex.` 前缀、透传结构化 JSON-RPC `-32602` 错误并支持多本地工具批量查询；`observe_jobs` Stage-2 保留纯 JSON 契约且不丢失 Stage-1 输出；多工位并发活跃自动隔离无 `session_id` 的 `read_files` 隐式去重防跨工位误杀；`governance_verifier` 修复空 check 非 P0 死锁、NaN/bool 指标假绿与 TOCTOU；**17 套全量测试 100% 隔离、生产遥测/日志零污染**。
+1. **AI Studio / Gemini 地区限制检测与 Clash/Mihomo 零依赖自动切节点兜底（`mcp/clash_region_failover.py`）**
+   - 纯 Python 标准库同时支持 **Clash Verge Rev 2.x 默认 Windows Named Pipe（`\\.\pipe\verge-mihomo-...`）** 与标准 TCP HTTP 控制器，自动发现 `secret`、`mixed-port` 与路由 `aistudio.google.com` / `google` 的活跃 Selector 策略组。
+   - 过滤香港/中国/澳门/俄罗斯及信息/MITM 节点，按 **`US → SG → TW → JP → 其他安全区`** 优先级并发测速（`/proxies/<node>/delay?url=https://aistudio.google.com/generate_204`），切节点后仅清理 Google/AI Studio 旧连接并实测 `https://aistudio.google.com/` 确认非 `/docs/available-regions`，脏 IP 自动拉黑 30 分钟顺延下一节点。
+   - 扩展侧新增 `regionBlocked` / `hasRetryButton` / `state="region_blocked"` 识别（自动过滤历史旧轮次错误卡片）与内嵌 **`Retry` / `重试`** 按钮点击（`action="retry_error"`）；`watch_worker.py` 单/双工位全自动 0-Token 切节点 + 重试恢复（10 分钟上限 3 次防抖）；新增 Host-only `web_intervene(action="switch_clash_node")`。
+2. **实机调试 5 项高危缺口彻底闭合**
+   - **Gemini 静默降级检测**：`readUiSelectedModel(mode)` 实时读取 Gemini 模式选择器按钮 DOM 文本（`liveDomModelLabel`），一旦从 `Carbon/Pro` 静默跌回「Gemini 自动 / Fast」，立即置 `modelDowngraded=true` 并触发 `quota_exhausted` 熔断（`QUOTA_CARD_RE` 同步覆盖「用量限额重置时间」）。
+   - **零噪声唤醒防抖**：`watch_worker` 自动过滤同工具后续已 `status=ok` 自愈的瞬态参数错；`turnCount==0` 空工位不再因共享遥测误判 `error_loop`；单工位 `oom_high_risk` 增加 15s 稳态 `idle` 防抖防重载瞬态误报。
+   - **哨兵与会话重置加固**：`parseSentinel` 剥离 Gemini 末尾「后续可用操作」并要求 `[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]` 独占一行；`rescue` 改用结构化 `_hasStructuredToolResult`；Gemini `new_session` 导航后实测复核 URL 与 `turnCount`（输出 `verifiedReset`）。
+   - **全量自动化测试扩至 18 套**（新增 `tests/test_clash_region_failover.py`，`test_watch_worker.py` 增至 26/26）。
+
+<details>
+<summary>查看 v1.4.3 升级摘要（统一 Token 消费账本 / Patch 10 消除 3006 风暴 / 两轮红队加固）</summary>
+
+- **统一零依赖 Token 消费账本与看板（`mcp/token_ledger.py` + `scripts/token_report.py`）**：持久化模型轮次与工具调用 Token/USD 消耗至 `token-ledger.jsonl`（10MB 轮转 + 跨进程写锁 + CLI/HTTP/Host MCP 查询）。
+- **Patch 10a/10b & Patch 9 静默终结**：彻底消除 3006 代理 15s `tools/list` 空转风暴（364→0）；1.5MB token 扫描窗口 + `StreamRunAgentTask` 三重终结兜底 + 不可变 `pageSeq`/`bridgeSeq` 分离。
+- **两轮红队安全与稳定性加固（30+ 项修复）**：17755 强 Token 鉴权、浏览器 CR 权限升格、`edit_project_files`/`patch_file` 0ms Fail-Closed 守卫、双工位隐式去重隔离、`observe_jobs` 纯 JSON Stage-2 续等。
+
+</details>
 
 <details>
 <summary>查看 v1.4.2 升级摘要（零降智额度引擎 / read_code_outline / patch_file / web_subagent）</summary>
