@@ -367,6 +367,30 @@ def main() -> int:
     )
     assert len(errs2) == 1 and errs2[0]["tool"] == "run_shell"
 
+    # 25b. watcher_start_ts suppresses historical errors prior to watcher start even on later polls
+    hist_start = datetime.datetime(2026, 12, 17, 17, 28, 0, tzinfo=datetime.timezone.utc).timestamp()
+    seen_h0, errs_h0 = ww._collect_new_wake_errors(
+        {
+            "recentCalls": [
+                {"ts": "2026-12-17T17:17:57Z", "tool": "observe_jobs", "status": "rpc_error", "error": "items[0].tail_lines: unknown field"},
+            ]
+        },
+        None,
+        watcher_start_ts=hist_start,
+    )
+    assert errs_h0 == []
+    _, errs_h1 = ww._collect_new_wake_errors(
+        {
+            "recentCalls": [
+                {"ts": "2026-12-17T17:17:57Z", "tool": "observe_jobs", "status": "rpc_error", "error": "items[0].tail_lines: unknown field"},
+                {"ts": "2026-12-17T17:29:10Z", "tool": "run_shell", "status": "rpc_error", "error": "project: missing required field"},
+            ]
+        },
+        seen_h0,
+        watcher_start_ts=hist_start,
+    )
+    assert len(errs_h1) == 1 and errs_h1[0]["tool"] == "run_shell"
+
     # 26. oom_high_risk transient idle flicker (<15s) is debounced; settled idle (>=15s) wakes
     ev_o1, code_o1, _, _ = _eval(
         {"ok": True, "mcpConnected": True, "state": "idle", "oomRisk": "high", "turnCount": 97},

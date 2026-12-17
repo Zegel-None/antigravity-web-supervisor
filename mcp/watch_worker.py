@@ -89,13 +89,42 @@ def _error_fingerprint(call: dict[str, Any]) -> str:
     return "|".join(str(call.get(k) or "") for k in ("ts", "tool", "status", "error"))
 
 
+def _parse_call_ts_epoch(ts_val: Any) -> float | None:
+    if ts_val is None or ts_val == "":
+        return None
+    if isinstance(ts_val, (int, float)):
+        v = float(ts_val)
+        return v / 1000.0 if v > 1e12 else v
+    s = str(ts_val).strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+        return v / 1000.0 if v > 1e12 else v
+    except ValueError:
+        pass
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
 def _collect_new_wake_errors(
-    telem: dict[str, Any], seen: set[str] | None
+    telem: dict[str, Any],
+    seen: set[str] | None,
+    watcher_start_ts: float | None = None,
 ) -> tuple[set[str], list[dict[str, Any]]]:
     """Initialize seen errors on the first poll; afterwards return only newly observed unhealed errors.
 
-    If a subsequent call to the same tool in `recentCalls` already succeeded (`status == 'ok'`),
-    treat the earlier error as self-healed and suppress noisy host wakes.
+    Any error whose timestamp precedes `watcher_start_ts` is recorded into `seen` only and never
+    returned as a new wake error after watcher restarts. If a subsequent call to the same tool in
+    `recentCalls` already succeeded (`status == 'ok'`), treat the earlier error as self-healed and
+    suppress noisy host wakes.
     """
     recent = telem.get("recentCalls")
     calls = [c for c in recent if isinstance(c, dict)] if isinstance(recent, list) else []
@@ -118,6 +147,10 @@ def _collect_new_wake_errors(
         fp = _error_fingerprint(c)
         if fp in seen:
             continue
+        if watcher_start_ts is not None:
+            call_ts = _parse_call_ts_epoch(c.get("ts"))
+            if call_ts is not None and call_ts < watcher_start_ts:
+                continue
         tname = str(c.get("tool") or "").strip()
         if tname and last_ok_idx_by_tool.get(tname, -1) > idx:
             continue
@@ -864,7 +897,7 @@ def run_watcher(
         snap = sup._enrich_network_signals(tab_id, snap)
         snap = sup._enrich_context_tokens(tab_id, snap, fetch_if_missing=True)
         telem = sup._read_telemetry_summary(10)
-        seen_error_keys, new_error_calls = _collect_new_wake_errors(telem, seen_error_keys)
+        seen_error_keys, new_error_calls = _collect_new_wake_errors(telem, seen_error_keys, t0)
 
         if not snap.get("ok"):
             unresponsive_streak += 1
@@ -1078,7 +1111,7 @@ def run_direct_pair_watcher(
         w_snap = sup._enrich_network_signals(worker_tab_id, w_snap)
         w_snap = sup._enrich_context_tokens(worker_tab_id, w_snap, fetch_if_missing=True)
         telem = sup._read_telemetry_summary(10)
-        seen_error_keys, new_error_calls = _collect_new_wake_errors(telem, seen_error_keys)
+        seen_error_keys, new_error_calls = _collect_new_wake_errors(telem, seen_error_keys, t0)
 
         if not d_snap.get("ok"):
             d_unresponsive += 1
