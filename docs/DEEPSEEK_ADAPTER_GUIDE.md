@@ -34,7 +34,7 @@
 
 ## 2. 接入第 1 步：挂载标准 MCP Server（`mcp/supervisor_mcp.py`）
 
-`mcp/supervisor_mcp.py` 是纯标准库实现的无状态 stdio MCP Server（可选 `tiktoken` 用于离线 Gemini 200K 分词计数）。
+`mcp/supervisor_mcp.py` 是纯标准库实现的无状态 stdio MCP Server（可选 `tiktoken` 用于离线 Gemini 400K 分词计数）。
 
 ### 2.1 标准 MCP 配置片段（通用 JSON）
 将 `<PATH_TO_REPO>` 替换为本仓库实际绝对路径，加入到你的 Agent 宿主（如 DeepSeek Harness / DSH 的 MCP bundle 或宿主 `mcp_config.json`）：
@@ -46,7 +46,7 @@
       "command": "python",
       "args": ["<PATH_TO_REPO>/mcp/supervisor_mcp.py"],
       "env": {
-        "WEB_SUPERVISOR_CONTEXT_LIMIT": "200000"
+        "WEB_SUPERVISOR_CONTEXT_LIMIT": "400000"
       }
     }
   }
@@ -60,7 +60,7 @@
 | `MCP_SUPERASSISTANT_DIR` | `~/mcp-superassistant` | 共享状态目录（存放 `supervisor-bridge.token`、`supervisor-mode.json`、`tool-telemetry.jsonl`） |
 | `WEB_SUPERVISOR_MODE_FILE` | `<MCP_SUPERASSISTANT_DIR>/supervisor-mode.json` | 全局双模式状态文件路径（可选独立覆盖） |
 | `WEB_SUPERVISOR_CALLER` | `host` | 调用方身份：本地宿主保持默认 `host`；3006 浏览器代理必须设为 `browser` 以启用服务端最小权限锁 |
-| `WEB_SUPERVISOR_CONTEXT_LIMIT` | `200000` | 双端触发换窗告警的上下文 Token 上限 |
+| `WEB_SUPERVISOR_CONTEXT_LIMIT` | `400000` | 双端触发换窗告警的上下文 Token 上限 |
 | `WEB_SUPERVISOR_RESET_HOUR_LOCAL` | *(自动按 00:00 PT)* | 可选覆盖每日重置小时；默认自动按 `America/Los_Angeles` 午夜（自动适配冬/夏令时） |
 | `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`） | *(空)* | 可选。配置后 Gemini 网页端优先调 Google 官方免费 `countTokens` API（3,000 RPM 免费，不扣推理额度）；未配置时自动使用本地 `tiktoken`（`o200k_base`）真实分词 |
 
@@ -73,7 +73,9 @@
 | `web_supervise_worker` | `tab_id`, `recent_turns`, `telemetry_minutes` | 获取最新回复、`sentinel`（`DONE`/`BLOCKED`）、精确 `contextTokens`（AI Studio 服务端 `uncached + cached`；Gemini `countTokens`/`tiktoken`）、`contextHighRisk`、`quotaExhausted`、`envVarRequired`、`hasImmersivePanel` |
 | `web_wait_until_settled` | `tab_id`, `timeout_sec` (≤140), `settle_grace_sec` | 适合 `<2` 分钟短任务等待；遇到异常/完成立即提前返回 |
 | `web_intervene` | `tab_id`（`get_mode`/`set_mode`/`reload_extension` 可省略）, `action` (`set_mode`/`get_mode`/`select_model`/`nudge`/`rescue`/`stop`/`reload`/`reload_extension`/`new_session`/`new_app`/`start_research`/`dismiss_alert`/`focus`), `mode`, `director_tab_id`, `worker_tab_id`, `handoff_path`, `message`, `model` | **重要**：`set_mode` 可零重启热切 `direct`/`host` 并绑定白名单；在 AI Studio 项目应用 (`/apps/<id>`) 内调用 `new_session` 会点击应用内右上角 **`+`（新对话）** 原地开 0 上下文空线程（保留 Max、不调 `CreateApplet`）；仅启动全新项目时才用 `new_app`。`select_model` 用 `model` 选 `neon`/`carbon`/`hydrogen` |
-| `web_build_instructions` | `tab_id`, `action` (`get`/`set_project`/`clear_project`/`set_raw`/`reset`), `project_name`, `project_instructions`, `mode_preset` (`local_webcodex`/`cloud_publish_app`) | 读写 AI Studio Build **全局** Custom Instructions（必须在进入 `/apps/<id>` 后调用；切换或结束项目必须 `clear_project`） |
+| `web_build_instructions` | `tab_id`, `action` (`get`/`set_project`/`clear_project`/`set_raw`/`reset`), `project_name`, `project_instructions`, `mode_preset` (`local_webcodex`/`cloud_publish_app`) | 读写 AI Studio Build **账号级全局** Custom Instructions（必须在进入 `/apps/<id>` 后调用；**每次新开/换绑 Build 工位必须 `set_project`（极简 `<=800` 字）或 `reset` 清空防串味**） |
+| `web_subagent` | `action` (`spawn`/`list`/`collect`/`close`), `role` (`auditor`/`scout`/`mechanic`/`researcher`), `model` (`auto`/`inherit`/`neon`/`carbon`/`hydrogen`), `prompt`, `tab_id`, `close_after_collect` | 派生/回收独立只读 Gemini 子代理（上限 2 个并发；自动显式切换模型档位），用于独立红队审校与大文件/日志侦察省主对话上下文 |
+| `web_governance` | `action`, `mission_id`, `contract_path`, `item_ids`, ... | 确定性计划契约治理（带外锁、SHA-256 资产校验、独立 E3 验收与 CR 审批） |
 | `web_download_media` | `tab_id`, `save_dir`, `include_canvas`, `max_items`, `filename_prefix` | 导出 Gemini / AI Studio 生成的图片、视频、音频、Canvas 或 Deep Research 沉浸式长报告（`immersive_report.md`） |
 | `web_open_worker` | `channel` (`aistudio_build`/`gemini`), `url`, `background` | 后台打开新工位标签页（已有副屏工位时优先复用，勿乱开新标签） |
 | `web_close_worker` | `tab_id` | 关闭指定受控标签页（仅在确认无未保存工作时调用） |
@@ -138,11 +140,11 @@ Antigravity 通过 `hooks/orchestrator_guard.py` 防止长对话压缩后主模�
    - Gemini Web 仅用于 3 类场景：① Gemini 独占能力（`Deep Research`/`Canvas`/联网/生图视频音乐）；② 单次极轻秒回检查；③ Build 当日额度耗尽后的降级接力。
    - **跨 16:00 自动回切**：若因 Build 耗尽转到了 Gemini，在跨过下一个 16:00 且当前 Gemini 里程碑收口后，先对停放的 Build 页 `reload` 清缓存横幅，再切回 Build。
    - **双池均耗尽 → 必须停机**：写好 `HANDOFF.md` 向人类汇报，**绝不退回本地主模型代写业务源码**。
-3. **一项目一 App + 200K 上下文上限 + 换线程前必写 HANDOFF**：
+3. **一项目一 App + 400K 上下文上限 + 换线程前必写 HANDOFF**：
    - 每个项目只建/复用 **1 个** AI Studio Build App（`/apps/<uuid>`），绝不反复回 `/apps` 新建垃圾应用（否则触发 `CreateApplet 429`）。
-   - **双端上下文上限均为 200,000 tokens**（AI Studio Build 精确服务端真值；Gemini 免费 `countTokens` 或本地 `tiktoken`）。触达 200K 或 `oomRisk == "high"` 时，**必须先写/更新 `HANDOFF.md`**，再调用 `web_intervene(action="new_session")` 开新线程（AI Studio 内自动点 `+`，Gemini 内原地开新对话）。
-4. **AI Studio 全局指令隔离 & 禁止静默吞错**：
-   - 开工调用 `web_build_instructions(action="set_project", ...)` 写入项目根目录与红线；换项目或完工必须 `clear_project`。
+   - **双端上下文上限均为 400,000 tokens**（AI Studio Build 精确服务端真值；Gemini 免费 `countTokens` 或本地 `tiktoken`）。触达 400K 或 `oomRisk == "high"` 时，**必须先写/更新 `HANDOFF.md`**，再调用 `web_intervene(action="new_session")` 开新线程（AI Studio 内自动点 `+`，Gemini 内原地开新对话）。
+4. **AI Studio 全局指令隔离（极简防串味）& 禁止静默吞错**：
+   - 开工或每次新开/换绑 Build 工位时，必须调用 `web_build_instructions(action="set_project", ...)` 写入**极简项目规则（<=800 字，仅含根目录、硬红线、验证命令）**或 `action="reset"` 清空；换项目或完工必须 `reset`/`clear_project`。
    - 任何 `ok: false`、warning、`landing_submit_rejected_or_rate_limited`、`env_var_required` 或重载失败，**必须显式上报人类**，禁止静默跳过。
 5. **保护用户标签页与已置顶应用**：
    - 复用副屏已有工作标签页，不乱开新标签、不抢前台焦点；
@@ -164,7 +166,7 @@ Antigravity 通过 `hooks/orchestrator_guard.py` 防止长对话压缩后主模�
 
 请按你当前宿主环境（DeepSeek Harness / 本地 Agent）的官方插件/MCP/Skill 规范，为自己完成适配，让你也能稳定编排和监督浏览器里的 Google AI Studio Build 与 Google Gemini 网页端：
 1. 挂载标准 stdio MCP Server：`<PATH_TO_REPO>/mcp/supervisor_mcp.py`（复用本机已在运行的 `127.0.0.1:17755` 桥与扩展，不要另起第二个 bridge，不要改动扩展目录）。
-2. 为自己配置配套的 Skill / 规则与会话级纯编排护栏（覆盖：Build 每日 16:00 重置优先与回切、一项目一 App + 先写 HANDOFF 再用 `new_session` 点应用内 `+`、双端 200K 上下文换窗门禁、长任务挂 `mcp/watch_worker.py` 0-Token 哨兵、双池耗尽硬停、禁止碰用户受保护标签页与运行中扩展）。
+2. 为自己配置配套的 Skill / 规则与会话级纯编排护栏（覆盖：Build 每日 16:00 重置优先与回切、一项目一 App + 先写 HANDOFF 再用 `new_session` 点应用内 `+`、双端 400K 上下文换窗门禁、新开/换绑 Build 必重设极简系统提示词、独立子代理 `web_subagent`、长任务挂 `mcp/watch_worker.py` 0-Token 哨兵、双池耗尽硬停、禁止碰用户受保护标签页与运行中扩展）。
 3. 严格按文档 §6 的 6 步冒烟检查清单逐项实测验证，每步附上真实命令/工具回执后再向我汇报完成。
 ```
 
@@ -175,9 +177,9 @@ Antigravity 通过 `hooks/orchestrator_guard.py` 防止长对话压缩后主模�
 DeepSeek 完成自我适配后，必须逐项跑通以下 6 步（全部真实执行并核验输出）：
 
 1. **桥接健康探测**：请求 `GET http://127.0.0.1:17755/supervisor/health` 返回 `200 OK` 且 `ok: true`，确认共享令牌文件 `~/mcp-superassistant/supervisor-bridge.token` 存在可读。
-2. **MCP 工具发现**：宿主成功加载 `web-supervisor` MCP，工具清单包含全部 9 个 `web_*` 工具且 `web_intervene.action` 包含 `new_session`、`new_app` 与 `select_model`。
+2. **MCP 工具发现**：宿主成功加载 `web-supervisor` MCP，工具清单包含全部 11 个 `web_*` 工具且 `web_intervene.action` 包含 `new_session`、`new_app` 与 `select_model`。
 3. **只读工位枚举**：调用 `web_list_workers`，确认能看到在线的 AI Studio Build / Gemini 标签页且无报错（确认识别并避开人类受保护标签页）。
-4. **200K 精确 Token 通道验证**：对一个工作标签页调用 `web_supervise_worker`，确认返回 `contextTokens`（AI Studio 侧 `contextTokenSource == "aistudio_server_rpc"`；Gemini 侧 `gemini_count_tokens_api` 或 `local_tiktoken_o200k`）与 `contextLimitTokens == 200000`。
+4. **400K 精确 Token 通道验证**：对一个工作标签页调用 `web_supervise_worker`，确认返回 `contextTokens`（AI Studio 侧 `contextTokenSource == "aistudio_server_rpc"`；Gemini 侧 `gemini_count_tokens_api` 或 `local_tiktoken_o200k`）与 `contextLimitTokens == 400000`。
 5. **0-Token 哨兵单次探针**：终端运行 `python <PATH_TO_REPO>/mcp/watch_worker.py --tab-id <TAB_ID> --once`，确认正常输出单条紧凑 JSON 且无 Python 异常。
 6. **最小无破坏派发与护栏校验**：
    - 在非保护测试标签页上（或用户指定的空测试线程）验证一次最小 `web_dispatch_task(prompt="Reply ONLY with OK [[SUPERVISOR_DONE]]")` 并读回 `DONE`；

@@ -99,6 +99,8 @@ Server web-supervisor has 9 tools
 | `web-supervisor.web_dispatch_task` | `direct` 允许（强制 `async`、禁本地附件、限已绑定标签页） | 向对方已绑定标签页异步发送任务或消息 |
 | `web-supervisor.web_supervise_worker` | `direct` 允许（限已绑定标签页） | 非阻塞读取对方标签页最新回复、诊断与工具结果 |
 | `web-supervisor.web_intervene` | `direct` 允许安全动作（限已绑定标签页；硬禁 `new_app` / `reload_extension` / `focus` / `set_mode`） | `nudge`、`rescue`、`stop`、`reload`、`new_session`、`select_model`、`start_research`、`dismiss_alert`、`get_mode` |
+| `web-supervisor.web_governance` | `direct` 允许最小集合（`get_status`/`claim_done`/`submit_cr`/`rebut_alert`） | 查询治理状态、声明子项完成、提交变更申请、限时反驳告警 |
+| `web-supervisor.web_subagent` | `direct` 允许（上限 2 个并发子代理，且 `collect`/`close` 仅限受控子代理标签页） | 派生独立只读 Gemini 子代理做红队审校（`auditor`/Carbon）、大仓日志侦察省上下文（`scout`/Neon）、机械核对（`mechanic`/Hydrogen）或联网深研（`researcher`） |
 | `web-supervisor.web_wait_until_settled` | **网页端硬禁止**（仅宿主可用） | 防止两个网页互相阻塞 140 秒造成死锁 |
 | `web-supervisor.web_open_worker` / `web_close_worker` | **网页端硬禁止**（仅宿主可用） | 打开/关闭受控标签页 |
 | `web-supervisor.web_build_instructions` | **网页端硬禁止**（仅宿主可用） | 读写 AI Studio Build 全局自定义指令 |
@@ -119,8 +121,9 @@ Server web-supervisor has 9 tools
 以下边界由 `mcp/mode_state.py` 在服务端强制拦截（同时提示词仍应写明以减少无效试错）：
 
 - 一个项目只使用一个 AI Studio App。`web_intervene` 的 `new_app` 会回到 `/apps` 创建新 App，只在明确启动全新项目时使用；已有项目严禁使用。需要新会话时，用 `new_session` 在同一个 App 内点 `+` 新对话。
-- 当前上下文达到 200K Token 或页面显示高 OOM 风险时，先写或更新 `HANDOFF.md`，再在同一个 App 内用 `new_session` 换新会话，然后把新会话指向交接文件。不要把新任务继续塞进旧会话。
-- 只操作已绑定的两个标签页。不要调用 `web_open_worker` 打开无关标签页，也不要对受保护的用户标签页调用 `web_close_worker` 或 `web_intervene`。
+- 当前上下文达到 400K Token 或页面显示高 OOM 风险时，先写或更新 `HANDOFF.md`，再在同一个 App 内用 `new_session` 换新会话，然后把新会话指向交接文件。不要把新任务继续塞进旧会话。
+- 只操作已绑定的工作标签页与通过 `web-supervisor.web_subagent` 派生的临时子代理。不要调用 `web_open_worker` 打开无关标签页，也不要对受保护的用户标签页调用 `web_close_worker` 或 `web_intervene`。
+- 每次新开或换绑 AI Studio Build 工位时，宿主必须用 `web_build_instructions(action="set_project")` 写入极简项目规则（推荐 `<= 800` 字符，绝不重复冗长 MCP JSONL 语法）或 `action="reset"` 清空旧项目残留。
 - 不要继续使用 `[[TO_BUILD]]`、`[[ASK_USER:...]]` 之类由宿主转发的标记。这些标记在直连模式下没有消费者；直接调用对方的 MCP 工具即可。
 - 宿主只做通道巡检和一次性引导，不替两个网页决定技术方案。技术判断、派活和验收由 Gemini 与 Build 直接完成。
 
@@ -132,7 +135,7 @@ AI Studio Build 的底层模型由 AI Studio Build 页面的 `设置` 对话框�
 - 只用 `Gemini 4 Hydrogen` 执行重复、机械、判断量很小的任务。
 - 复杂代码、非常复杂的逻辑和长程推理使用 `Gemini 4 Carbon`。
 - 页面和宿主都可以调用 `web_intervene(tab_id=<目标>, action="select_model", model="neon"|"carbon"|"hydrogen")`。对 AI Studio Build，它打开 `设置 → Select the model for chat` 并选中对应项；对 Gemini Web，它打开模式选择器并选中 `4 Neon`、`4 Hydrogen` 或 `4 Carbon`。返回结果里的 `before` 和 `after` 用于确认切换结果，之后仍用 `web_list_workers` 的 `contextModel` 复核。
-- 旧会话已经超过 200K 时，不要继续向旧会话加工作；轮换到新会话后先确认模型符合任务要求。
+- 旧会话已经超过 400K 时，不要继续向旧会话加工作；轮换到新会话后先确认模型符合任务要求。
 
 ## 宿主的职责
 
@@ -159,13 +162,14 @@ web-supervisor.web_intervene。
 然后结束本轮，不要同步等待。
 
 不要再使用 [[TO_BUILD]] 或其他宿主转发标记。规则：一个项目只用一个 AI Studio App，
-严禁 web_intervene(action="new_app")；只在已绑定的两个标签页之间通信；上下文达到 200K 时，
+严禁 web_intervene(action="new_app")；只在已绑定的工作标签页与受控子代理之间通信；上下文达到 400K 时，
 先写 HANDOFF，再在同一个 App 内用 new_session 换新会话。切换模型时调用
 web_intervene(action="select_model", model="neon"|"carbon"|"hydrogen")；日常默认 Neon，
-机械重复用 Hydrogen，复杂代码或长程推理用 Carbon。
+机械重复用 Hydrogen，复杂代码或长程推理用 Carbon。需要独立代码审校或消化大文件/长日志以节约主对话上下文时，
+调用 web-supervisor.web_subagent(action="spawn", role="auditor"|"scout"|"mechanic"|"researcher", model="auto"|"inherit", prompt=...) 派只读子代理（上限 2 个），完成后用 collect(..., close_after_collect=true) 回收。
 ```
 
-宿主发送过一次工具说明后，不要为了“提醒规则”反复转发。规则已经进入网页对话上下文；再次长提示会增加 200K 上下文压力。
+宿主发送过一次工具说明后，不要为了“提醒规则”反复转发。规则已经进入网页对话上下文；再次长提示会增加 400K 上下文压力。
 
 ## 验证与排障
 
@@ -192,7 +196,7 @@ web_intervene(action="select_model", model="neon"|"carbon"|"hydrogen")；日常�
 
 - **安全边界（`WEB_SUPERVISOR_CALLER=browser`）**：
   - `host` 模式：服务端立即硬拦截所有浏览器端 `web-supervisor.*` 调用（返回 `direct_channel_disabled_in_host_mode`）；状态文件异常/损坏时采用 **fail-closed** 策略默认回落至 `host` 模式。
-  - `direct` 模式：仅放行 `web_list_workers`、`web_dispatch_task`（强制 `async`、禁本地附件）、`web_supervise_worker`、`web_intervene`（安全子动作）；硬拦截 `web_wait_until_settled`、`web_open_worker`、`web_close_worker`、`web_download_media`、`web_build_instructions` 及 `new_app`/`reload_extension`/`focus`/`set_mode`。
+  - `direct` 模式：仅放行 `web_list_workers`、`web_dispatch_task`（强制 `async`、禁本地附件）、`web_supervise_worker`、`web_intervene`（安全子动作）、`web_governance`（最小集合）与 `web_subagent`（上限 2 个并发、仅可回收受控子代理标签页）；硬拦截 `web_wait_until_settled`、`web_open_worker`、`web_close_worker`、`web_download_media`、`web_build_instructions` 及 `new_app`/`reload_extension`/`focus`/`set_mode`。
   - 未绑定白名单时，网页端无法操作任何标签页（`bound_tabs_not_configured`）且 `web_list_workers` 返回空列表；绑定 `(directorTabId, workerTabId)` 后，浏览器端严格隔离在该工作对内。
 
 请仍保持 3006 与 17755 仅绑定本机回环（`127.0.0.1`），不暴露至局域网或公网。
@@ -200,7 +204,7 @@ web_intervene(action="select_model", model="neon"|"carbon"|"hydrogen")；日常�
 ## 相关文件
 
 - `mcp/mode_state.py`：零重启热态模式状态机、绑定白名单、最小权限拦截器与 16:00 每日重置判断。
-- `mcp/supervisor_mcp.py`：9 个工具和 stdio MCP 入口（含 `set_mode`/`get_mode`/`select_model`、stale-RPC 兜底与 `waiting_for_peer` 诊断）。
+- `mcp/supervisor_mcp.py`：11 个工具和 stdio MCP 入口（含 `web_governance`、`web_subagent`、`set_mode`/`get_mode`/`select_model`、协议级网络信号与 `waiting_for_peer` 诊断）。
 - `bridge/server.py`：17755 HTTP/SSE 桥，以及可选的 WebCodex stdio 门面。
 - `mcp/watch_worker.py`：供宿主后台运行的 0-Token 工位哨兵（支持单工位 `--tab-id` 与直连双工位 `--mode direct`）。
 - `scripts/enable_direct_mcp.py`：写入、移除和检查代理配置（自动注入 `WEB_SUPERVISOR_CALLER=browser`）。

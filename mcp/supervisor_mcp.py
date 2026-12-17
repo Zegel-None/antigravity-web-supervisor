@@ -56,19 +56,55 @@ SENTINEL_INSTRUCTION = (
     "若遇到必须由人类拍板或无法自行解决的阻塞，请立即说明原因并在最后一行直接输出纯文本 [[SUPERVISOR_BLOCKED: 简短原因]]。"
 )
 
-DEFAULT_UNIVERSAL_BUILD_RULES = """=== UNIVERSAL_ENGINEERING_RULES (MODE: LOCAL_WEBCODEX) ===
-1. Local Workspace First: When working on local repositories via MCP SuperAssistant (WebCodex), perform ALL reads, edits, builds, and tests in the local workspace via WebCodex tools. Do NOT create throwaway code in AI Studio's browser preview sandbox unless explicitly asked to build a web preview applet.
-2. Continuous 0% -> 100% Autonomy: When given a plan or Spec Packet (e.g. docs/plans/PLAN_*.md), read it completely and execute end-to-end autonomously without pausing mid-way for progress chatter or unnecessary confirmations.
-3. Strict MCP Tool Protocol: Always emit valid 4-line JSONL tool calls (function_call_start / description / parameter / function_call_end). Use rtk output compression for verbose read-only/test CLI commands and observe_jobs(wait_secs: 75) for long jobs.
-4. Red-Green Verification: For features and bug fixes, establish verifiable tests (Red -> Green) and run regression checks before finishing. Never claim verification passed without real command output.
-5. Completion Sentinel: Once 100% complete and verified, output a concise delivery summary (changed files, verification outputs, metrics) and end with plain text [[SUPERVISOR_DONE]] on the last line (no backticks). If genuinely blocked by a requirement conflict or human decision, stop and end with [[SUPERVISOR_BLOCKED: brief reason]]."""
+DEFAULT_UNIVERSAL_BUILD_RULES = """[BUILD WORKER RULES — LOCAL WEBCODEX]
+1. Local-Only Tools: Read/edit/test ONLY via WebCodex MCP tools. NEVER call AI Studio's built-in remote workspace tools (write_to_file/run_command/compile_applet).
+2. Autonomous & Verified: Execute end-to-end without mid-way chatter; verify edits with real test output (never fake pass).
+3. Sentinel: End final verified summary with plain [[SUPERVISOR_DONE]] (or [[SUPERVISOR_BLOCKED: reason]])."""
 
-CLOUD_PUBLISH_APP_RULES = """=== UNIVERSAL_ENGINEERING_RULES (MODE: CLOUD_PUBLISH_APP) ===
-1. Native AI Studio Build Web App: Build a complete, responsive, production-ready web application directly inside AI Studio Build's native app workspace so it can be deployed via one-click Publish (public URL with private chat/code).
-2. Continuous 0% -> 100% Delivery: Execute the full specification end-to-end from UI layout, state management, error/loading states, and optional Google Workspace Integrations (Drive/Sheets/Gmail/Calendar) to self-check in the live preview without stopping mid-way for unnecessary confirmations.
-3. Clean Architecture & Security: Never hardcode secrets or personal tokens; separate configuration cleanly; handle empty states, invalid inputs, and API failures gracefully with clear user-facing feedback.
-4. Verification Before Done: Confirm zero runtime/console errors in the preview and verify all primary user flows end-to-end.
-5. Completion Sentinel: Output a concise summary (implemented features, required Integrations/env configuration if any, and readiness for Publish) and end with plain text [[SUPERVISOR_DONE]] on the last line (no backticks). If blocked by a design decision or missing external endpoint, end with [[SUPERVISOR_BLOCKED: brief reason]]."""
+CLOUD_PUBLISH_APP_RULES = """[BUILD WORKER RULES — CLOUD PUBLISH APP]
+1. Native App Workspace: Build and verify the web app directly in AI Studio Build's native workspace for one-click Publish.
+2. Clean & Autonomous: Execute end-to-end; never hardcode secrets; confirm zero preview/console errors.
+3. Sentinel: End final summary with plain [[SUPERVISOR_DONE]] (or [[SUPERVISOR_BLOCKED: reason]])."""
+
+BUILD_INSTRUCTIONS_RECOMMENDED_MAX_CHARS = 1500
+
+SUBAGENT_ROLE_PREAMBLES: dict[str, str] = {
+    "auditor": (
+        "[SUBAGENT: INDEPENDENT AUDITOR — READ-ONLY]\n"
+        "You are a fresh, zero-bias independent reviewer spawned by the Director. "
+        "Inspect real diffs/files/test outputs via WebCodex read-only tools; DO NOT modify source files or run git push. "
+        "Report ONLY concrete bugs, hidden invariants, regressions, or missing tests concisely, then end with [[SUPERVISOR_DONE]]."
+    ),
+    "scout": (
+        "[SUBAGENT: CODEBASE/LOG SCOUT — READ-ONLY]\n"
+        "You are an independent scout spawned to save the Director's main context window. "
+        "Read the requested files/logs via WebCodex read-only tools (DO NOT edit source files), distill exact file paths, line numbers, symbols, and a <=25-line structured summary, then end with [[SUPERVISOR_DONE]]."
+    ),
+    "mechanic": (
+        "[SUBAGENT: MECHANICAL CHECKER — READ-ONLY]\n"
+        "Run the requested mechanical/formatting/inventory check via read-only tools (DO NOT edit files unless explicitly instructed), output a compact checklist of findings, then end with [[SUPERVISOR_DONE]]."
+    ),
+    "researcher": (
+        "[SUBAGENT: INDEPENDENT RESEARCHER]\n"
+        "Perform focused external/technical research on the topic below and return a concise, citation-backed synthesis so the Director stays lean, then end with [[SUPERVISOR_DONE]]."
+    ),
+}
+
+SUBAGENT_DEFAULT_MODEL_BY_ROLE: dict[str, str] = {
+    "auditor": "carbon",
+    "scout": "neon",
+    "mechanic": "hydrogen",
+    "researcher": "neon",
+}
+
+
+def _infer_model_tier_from_name(raw_model: str) -> str | None:
+    low = str(raw_model or "").strip().lower()
+    for m in mode_state.VALID_MODELS:
+        if m in low:
+            return m
+    return None
+
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -647,6 +683,69 @@ TOOLS: list[dict[str, Any]] = [
                 "note": {
                     "type": "string",
                     "description": "Optional note for 'claim_done' or 'approve_cr'.",
+                },
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_subagent",
+        "description": (
+            "Spawn, list, collect full replies from, and close bounded independent Gemini Web sub-agent tabs "
+            "(max 2 active sub-agents). Ideal for read-only independent code audits, large codebase/log scouting "
+            "to save the Director's main context window, or parallel research. "
+            "Model policy: fresh Gemini tabs inherit the browser's last-selected tier, so action='spawn' explicitly "
+            "switches the new tab to 'model' ('inherit' = match Director's current model, 'auto' = role default "
+            "[auditor->carbon, scout/researcher->neon, mechanic->hydrogen], or explicit 'neon'|'carbon'|'hydrogen')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["spawn", "list", "collect", "close"],
+                    "description": (
+                        "'spawn': open a background Gemini Web sub-agent tab, switch its model tier, register it, and dispatch 'prompt' asynchronously; "
+                        "'list': inspect active managed sub-agents; "
+                        "'collect': read un-truncated reply & status from a managed sub-agent (optionally closing it when settled); "
+                        "'close': close a managed sub-agent tab and remove it from registry."
+                    ),
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Required for action='collect' or 'close': managed sub-agent tabId returned by 'spawn'.",
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["auditor", "scout", "mechanic", "researcher"],
+                    "default": "scout",
+                    "description": "For action='spawn': role framing & default model tier (auditor=carbon, scout/researcher=neon, mechanic=hydrogen).",
+                },
+                "model": {
+                    "type": "string",
+                    "enum": ["inherit", "auto", "neon", "carbon", "hydrogen"],
+                    "default": "auto",
+                    "description": "For action='spawn': 'auto' uses role default tier; 'inherit' matches Director's current model; or force 'neon'|'carbon'|'hydrogen'.",
+                },
+                "purpose": {
+                    "type": "string",
+                    "description": "Short label describing the sub-agent's job (for list/audit tracking).",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Required for action='spawn': concise, self-contained task prompt for the sub-agent.",
+                },
+                "gemini_tool": {
+                    "type": "string",
+                    "enum": ["none", "deep_research", "search", "canvas"],
+                    "default": "none",
+                    "description": "Optional for action='spawn': enable a native Gemini tool on the sub-agent tab.",
+                },
+                "close_after_collect": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "For action='collect': if True and sub-agent is settled/idle, automatically close its tab after reading the full reply.",
                 },
             },
             "required": ["action"],
@@ -1715,7 +1814,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "url": str(args.get("url") or "").strip(),
             "background": args.get("background", True) is not False,
         }
-        return _rpc("open_worker", payload=payload, timeout_sec=20.0)
+        res = _rpc("open_worker", payload=payload, timeout_sec=20.0)
+        if res.get("ok") and channel.startswith("aistudio"):
+            res["buildInstructionsActionRequired"] = True
+            res["buildInstructionsHint"] = (
+                "AI Studio Build Custom Instructions are account-global. Before dispatching to this new Build worker, "
+                "call web_build_instructions(tab_id=<id>, action='set_project', ...) with an ultra-short (<800 chars) "
+                "project prompt, OR action='reset' to clear stale rules from any previous project."
+            )
+        return res
 
     if name == "web_close_worker":
         tab_id = _require_positive_tab_id(args)
@@ -1757,10 +1864,23 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             res = _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": combined}, timeout_sec=18.0)
             res["projectName"] = pname
             res["modePreset"] = mode_preset
+            res["instructionsChars"] = len(combined)
+            if len(combined) > BUILD_INSTRUCTIONS_RECOMMENDED_MAX_CHARS:
+                res["lengthWarning"] = (
+                    f"Build Custom Instructions is {len(combined)} chars (recommended <= {BUILD_INSTRUCTIONS_RECOMMENDED_MAX_CHARS}). "
+                    "It is sent on EVERY turn after Google's system prompt; trim prose and keep only root path, hard red lines, and verify command."
+                )
             return res
         if act == "set_raw":
             raw_text = str(args.get("instructions") or "")
-            return _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": raw_text}, timeout_sec=18.0)
+            res = _rpc("custom_instructions", tab_id=tab_id, payload={"mode": "set", "instructions": raw_text}, timeout_sec=18.0)
+            res["instructionsChars"] = len(raw_text)
+            if len(raw_text) > BUILD_INSTRUCTIONS_RECOMMENDED_MAX_CHARS:
+                res["lengthWarning"] = (
+                    f"Build Custom Instructions is {len(raw_text)} chars (recommended <= {BUILD_INSTRUCTIONS_RECOMMENDED_MAX_CHARS}); "
+                    "keep it ultra-short to avoid per-turn attention overhead."
+                )
+            return res
         return {"ok": False, "error": f"unsupported_build_instructions_action:{act}"}
 
     if name == "web_supervise_worker":
@@ -1970,6 +2090,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "buildDailyResetReady": mode_state.has_passed_next_daily_reset(cur.get("buildQuotaExhaustedAt", "")),
             }
         if action == "set_mode":
+            prev_worker_tid = (mstate.get("boundTabs") or {}).get("workerTabId")
             req_mode = args.get("mode")
             try:
                 updated = mode_state.update_mode_state(
@@ -1988,7 +2109,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 )
             except ValueError as exc:
                 return {"ok": False, "error": str(exc), "allowedModes": list(mode_state.VALID_MODES)}
-            return {
+            out_mode: dict[str, Any] = {
                 "ok": True,
                 "caller": caller,
                 "stateFile": str(mode_state.get_mode_state_path()),
@@ -2000,6 +2121,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     else "已即时切换为宿主主导模式（零重启生效）：所有网页端 web-supervisor.* 调用已被服务端硬拦截。"
                 ),
             }
+            new_worker_tid = (updated.get("boundTabs") or {}).get("workerTabId")
+            if new_worker_tid is not None and new_worker_tid != prev_worker_tid:
+                out_mode["buildInstructionsActionRequired"] = True
+                out_mode["buildInstructionsHint"] = (
+                    f"Build worker switched ({prev_worker_tid} -> {new_worker_tid}). "
+                    "Verify and reset or replace AI Studio Build's account-global Custom Instructions via "
+                    f"web_build_instructions(tab_id={new_worker_tid}, action='set_project'|'reset') so stale project rules never leak."
+                )
+            return out_mode
         if action == "pool_status":
             cur = mode_state.load_mode_state()
             return {
@@ -2075,7 +2205,14 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if action == "new_session":
             return _rpc("new_session", tab_id=tab_id, payload={}, timeout_sec=20.0)
         if action == "new_app":
-            return _rpc("new_app", tab_id=tab_id, payload={}, timeout_sec=20.0)
+            res = _rpc("new_app", tab_id=tab_id, payload={}, timeout_sec=20.0)
+            if res.get("ok"):
+                res["buildInstructionsActionRequired"] = True
+                res["buildInstructionsHint"] = (
+                    "Opened a fresh Build App. After entering /apps/<id>, reset or replace AI Studio Build's "
+                    "account-global Custom Instructions via web_build_instructions(action='set_project'|'reset')."
+                )
+            return res
         if action == "focus":
             return _rpc("focus_worker", tab_id=tab_id, timeout_sec=10.0)
         if action == "select_model":
@@ -2285,6 +2422,230 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": f"unsupported_governance_action:{action}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    if name == "web_subagent":
+        action = str(args.get("action") or "").strip().lower()
+        subs_map = dict(mstate.get("subagents") or {})
+
+        if action == "list":
+            all_res = _rpc("list_workers", timeout_sec=12.0)
+            live_by_id: dict[int, dict[str, Any]] = {}
+            if all_res.get("ok") and isinstance(all_res.get("workers"), list):
+                for w in all_res["workers"]:
+                    if isinstance(w, dict) and isinstance(w.get("tabId"), int):
+                        live_by_id[int(w["tabId"])] = w
+            telem = _read_telemetry_summary(10)
+            items_out: list[dict[str, Any]] = []
+            for k, meta in list(subs_map.items()):
+                tid = mode_state.parse_opt_tab_id(meta.get("tabId") if isinstance(meta, dict) else k)
+                if tid is None:
+                    continue
+                live = live_by_id.get(tid)
+                if live is None:
+                    # Prune dead/closed subagent automatically
+                    mode_state.unregister_subagent(tid, updated_by=f"mcp:{caller}:prune")
+                    continue
+                enriched = _enrich_network_signals(tid, _enrich_context_tokens(tid, dict(live), fetch_if_missing=False))
+                diag, rec = _classify_health(enriched, telem)
+                items_out.append(
+                    {
+                        **meta,
+                        "alive": True,
+                        "state": enriched.get("state"),
+                        "diagnosis": diag,
+                        "recommendedAction": rec,
+                        "turnCount": enriched.get("turnCount"),
+                        "contextTokens": enriched.get("contextTokens"),
+                        "contextModel": enriched.get("contextModel"),
+                        "sentinel": enriched.get("sentinel"),
+                        "lastReplyTail": str(enriched.get("lastReplyTail") or "")[-240:],
+                    }
+                )
+            return {
+                "ok": True,
+                "activeCount": len(items_out),
+                "maxActive": mode_state.MAX_ACTIVE_SUBAGENTS,
+                "subagents": items_out,
+            }
+
+        if action == "spawn":
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                return {"ok": False, "error": "missing_subagent_prompt"}
+            role = str(args.get("role") or "scout").strip().lower()
+            if role not in SUBAGENT_ROLE_PREAMBLES:
+                role = "scout"
+            purpose = str(args.get("purpose") or f"{role}_subtask").strip()[:200]
+            req_model = str(args.get("model") or "auto").strip().lower()
+            gemini_tool = str(args.get("gemini_tool") or "none").strip().lower()
+
+            # Prune any closed tabs from registry before enforcing MAX_ACTIVE_SUBAGENTS cap
+            live_probe = _rpc("list_workers", timeout_sec=12.0)
+            live_by_id = {}
+            if live_probe.get("ok") and isinstance(live_probe.get("workers"), list):
+                for w in live_probe["workers"]:
+                    if isinstance(w, dict) and isinstance(w.get("tabId"), int):
+                        live_by_id[int(w["tabId"])] = w
+            active_subs: list[int] = []
+            for k, meta in list(subs_map.items()):
+                tid = mode_state.parse_opt_tab_id(meta.get("tabId") if isinstance(meta, dict) else k)
+                if tid is None:
+                    continue
+                if live_by_id and tid not in live_by_id:
+                    mode_state.unregister_subagent(tid, updated_by=f"mcp:{caller}:prune")
+                else:
+                    active_subs.append(tid)
+            if len(active_subs) >= mode_state.MAX_ACTIVE_SUBAGENTS:
+                return {
+                    "ok": False,
+                    "error": "max_active_subagents_reached",
+                    "activeSubagentTabIds": active_subs,
+                    "maxActive": mode_state.MAX_ACTIVE_SUBAGENTS,
+                    "hint": "已达并发子代理上限（2 个）；请先调用 web_subagent(action='collect', tab_id=..., close_after_collect=true) 或 action='close' 回收已完成的子代理。",
+                }
+
+            # Resolve target model tier deterministically (explicit > inherit from Director > role default)
+            bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
+            dir_tid = mode_state.parse_opt_tab_id(bt.get("directorTabId"))
+            target_model: str
+            if req_model in mode_state.VALID_MODELS:
+                target_model = req_model
+            elif req_model == "inherit":
+                inferred = None
+                if dir_tid is not None and dir_tid in live_by_id:
+                    dir_w = live_by_id[dir_tid]
+                    inferred = _infer_model_tier_from_name(str(dir_w.get("contextModel") or dir_w.get("uiSelectedModel") or ""))
+                target_model = inferred or SUBAGENT_DEFAULT_MODEL_BY_ROLE.get(role, "neon")
+            else:  # "auto"
+                target_model = SUBAGENT_DEFAULT_MODEL_BY_ROLE.get(role, "neon")
+
+            # 1. Open fresh background Gemini Web tab
+            opened = _rpc(
+                "open_worker",
+                payload={"channel": "gemini", "url": "https://gemini.google.com/app", "background": True},
+                timeout_sec=20.0,
+            )
+            sub_tid = mode_state.parse_opt_tab_id(opened.get("tabId"))
+            if not opened.get("ok") or sub_tid is None:
+                return {"ok": False, "error": "subagent_open_failed", "detail": opened}
+
+            # 2. Register immediately in mode_state so browser callers can supervise/close it safely
+            mode_state.register_subagent(
+                sub_tid,
+                role=role,
+                model=target_model,
+                purpose=purpose,
+                parent_tab_id=dir_tid,
+                created_by=caller,
+            )
+
+            # 2b. Brief readiness wait so Gemini SPA & content script finish mounting before model switch
+            for _attempt in range(5):
+                ready_probe = _rpc("inspect", tab_id=sub_tid, payload={"summaryOnly": True}, timeout_sec=6.0)
+                if ready_probe.get("ok"):
+                    break
+                time.sleep(0.8)
+
+            # 3. Explicitly switch model tier so it does not silently stay on a random last-used tier
+            model_res = _rpc(
+                "intervene",
+                tab_id=sub_tid,
+                payload={"interveneAction": "select_model", "model": target_model},
+                timeout_sec=40.0,
+            )
+
+            # 4. Compose compact role-framed prompt (+ governance anchor if mission is active)
+            preamble = SUBAGENT_ROLE_PREAMBLES[role]
+            full_prompt = f"{preamble}\n\n[TASK]\n{prompt}"
+            active_mid = str(mstate.get("missionId") or "").strip()
+            if active_mid and "[GOVERNANCE_ANCHOR" not in full_prompt:
+                try:
+                    anchor = gs.build_governance_anchor(active_mid)
+                    full_prompt = f"{full_prompt}\n\n---\n{anchor}"
+                except Exception:
+                    pass
+            if "[[SUPERVISOR_DONE]]" not in full_prompt:
+                full_prompt += SENTINEL_INSTRUCTION
+
+            disp = _rpc(
+                "dispatch",
+                tab_id=sub_tid,
+                payload={
+                    "prompt": full_prompt,
+                    "injectInstructions": "always",
+                    "files": [],
+                    "geminiTool": gemini_tool,
+                    "thinkingLevel": "auto",
+                    "autoSubmit": True,
+                    "forceOverwriteDraft": True,
+                },
+                timeout_sec=28.0,
+            )
+            return {
+                "ok": bool(disp.get("ok")),
+                "tabId": sub_tid,
+                "role": role,
+                "requestedModel": req_model,
+                "appliedModel": target_model,
+                "modelSwitch": {"ok": bool(model_res.get("ok")), "before": model_res.get("before"), "after": model_res.get("after")},
+                "purpose": purpose,
+                "mode": "async",
+                "dispatch": disp,
+                "nextHint": (
+                    f"Independent {role} sub-agent spawned on tabId={sub_tid} (model={target_model}). "
+                    f"Continue main work or check progress with web_subagent(action='collect', tab_id={sub_tid}, close_after_collect=true)."
+                ),
+            }
+
+        if action == "collect":
+            tab_id = _require_positive_tab_id(args)
+            if tab_id is None:
+                return {"ok": False, "error": "missing_or_invalid_tab_id"}
+            if str(tab_id) not in subs_map and caller == "browser":
+                return {"ok": False, "error": "tab_not_managed_subagent", "tabId": tab_id}
+            insp = _rpc("inspect", tab_id=tab_id, payload={"recentTurns": 2}, timeout_sec=15.0)
+            insp = _enrich_network_signals(tab_id, _enrich_context_tokens(tab_id, insp, fetch_if_missing=False))
+            telem = _read_telemetry_summary(10)
+            diag, rec = _classify_health(insp, telem)
+            active_now = _is_effective_active(insp)
+            full_res = _get_browser_adapter().read_full_reply(tab_id, timeout_sec=10.0) if insp.get("ok") else {"ok": False}
+            reply_text = str(full_res.get("text") or insp.get("lastAssistantReply") or insp.get("lastReplyTail") or "")
+            closed = False
+            if bool(args.get("close_after_collect", False)) and insp.get("ok") and not active_now:
+                cl = _rpc("close_worker", tab_id=tab_id, timeout_sec=10.0)
+                if cl.get("ok"):
+                    mode_state.unregister_subagent(tab_id, updated_by=f"mcp:{caller}:collect_close")
+                    closed = True
+            return {
+                "ok": bool(insp.get("ok")),
+                "tabId": tab_id,
+                "meta": subs_map.get(str(tab_id)),
+                "active": active_now,
+                "settled": bool(insp.get("ok") and not active_now),
+                "diagnosis": diag,
+                "recommendedAction": rec,
+                "sentinel": insp.get("sentinel"),
+                "replyLength": len(reply_text),
+                "reply": reply_text,
+                "closed": closed,
+            }
+
+        if action == "close":
+            tab_id = _require_positive_tab_id(args)
+            if tab_id is None:
+                return {"ok": False, "error": "missing_or_invalid_tab_id"}
+            if str(tab_id) not in subs_map:
+                return {
+                    "ok": False,
+                    "error": "tab_not_managed_subagent",
+                    "tabId": tab_id,
+                    "hint": "Refusing to close a tab not registered in mode_state.subagents.",
+                }
+            cl = _rpc("close_worker", tab_id=tab_id, timeout_sec=10.0)
+            mode_state.unregister_subagent(tab_id, updated_by=f"mcp:{caller}:close")
+            return {"ok": bool(cl.get("ok")), "tabId": tab_id, "closed": bool(cl.get("ok")), "detail": cl}
+
+        return {"ok": False, "error": f"unsupported_subagent_action:{action}"}
 
     return {"ok": False, "error": f"unknown_tool:{name}"}
 

@@ -602,6 +602,99 @@ def test_stale_bound_tab_rebind_hint_and_reload_extension_verify() -> None:
             os.environ["WEB_SUPERVISOR_CALLER"] = orig_caller
 
 
+def test_web_subagent_lifecycle_model_policy_and_build_prompt_hygiene() -> None:
+    orig_rpc = sup._rpc
+    orig_http = sup._http_json
+    orig_env = os.environ.get("WEB_SUPERVISOR_MODE_FILE")
+    orig_caller = os.environ.get("WEB_SUPERVISOR_CALLER")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "supervisor-mode.json"
+            os.environ["WEB_SUPERVISOR_MODE_FILE"] = str(sf)
+            os.environ["WEB_SUPERVISOR_CALLER"] = "host"
+            st = mode_state.update_mode_state(mode="direct", director_tab_id=101, worker_tab_id=202, path=sf)
+
+            # 1. Switching Build worker triggers buildInstructionsActionRequired hint; long build instructions triggers lengthWarning
+            calls: list[tuple[str, Any, Any]] = []
+            next_sub_tid = {"n": 500}
+
+            def _mock_rpc(action: str, tab_id: int | None = None, payload: Any = None, timeout_sec: float = 25.0) -> dict[str, Any]:
+                calls.append((action, tab_id, payload))
+                if action == "list_workers":
+                    workers = [
+                        {"tabId": 101, "site": "Gemini", "channelMode": "gemini", "contextModel": "models/gemini-4-carbon", "responsive": True, "ok": True, "state": "idle"},
+                        {"tabId": 202, "site": "AI Studio", "channelMode": "aistudio_build", "responsive": True, "ok": True, "state": "idle"},
+                    ]
+                    for sid in mode_state.get_subagent_tab_ids(mode_state.load_mode_state(sf)):
+                        workers.append({"tabId": sid, "site": "Gemini", "channelMode": "gemini", "responsive": True, "ok": True, "state": "idle", "sentinel": "DONE", "lastAssistantReply": "Audit clean.\n[[SUPERVISOR_DONE]]"})
+                    return {"ok": True, "workers": workers}
+                if action == "open_worker":
+                    next_sub_tid["n"] += 1
+                    return {"ok": True, "tabId": next_sub_tid["n"]}
+                if action == "inspect":
+                    return {"ok": True, "state": "idle", "busy": False, "sentinel": "DONE", "lastAssistantReply": "Audit clean.\n[[SUPERVISOR_DONE]]"}
+                if action == "read_full_reply":
+                    return {"ok": True, "text": "Audit clean.\n[[SUPERVISOR_DONE]]"}
+                if action == "intervene":
+                    return {"ok": True, "before": "neon", "after": (payload or {}).get("model")}
+                if action in ("dispatch", "close_worker", "custom_instructions"):
+                    return {"ok": True}
+                return {"ok": True}
+
+            sup._rpc = _mock_rpc  # type: ignore[assignment]
+            sup._http_json = lambda *a, **k: {"ok": False}  # type: ignore[assignment]
+
+            sw_mode = sup._handle_tool_call("web_intervene", {"action": "set_mode", "worker_tab_id": 203})
+            assert sw_mode["ok"] is True and sw_mode.get("buildInstructionsActionRequired") is True
+            mode_state.update_mode_state(worker_tab_id=202, path=sf)
+
+            bi_long = sup._handle_tool_call(
+                "web_build_instructions",
+                {"tab_id": 202, "action": "set_project", "project_name": "p", "project_instructions": "x" * 1600},
+            )
+            assert bi_long["ok"] is True and "lengthWarning" in bi_long
+
+            # 2. Browser Director spawns auditor (auto -> carbon) & scout (inherit -> carbon from Director 101)
+            os.environ["WEB_SUPERVISOR_CALLER"] = "browser"
+            sp1 = sup._handle_tool_call(
+                "web_subagent",
+                {"action": "spawn", "role": "auditor", "model": "auto", "purpose": "review diff", "prompt": "Audit S1 diff"},
+            )
+            assert sp1["ok"] is True and sp1["tabId"] == 501 and sp1["appliedModel"] == "carbon"
+
+            sp2 = sup._handle_tool_call(
+                "web_subagent",
+                {"action": "spawn", "role": "scout", "model": "inherit", "purpose": "read logs", "prompt": "Summarize logs"},
+            )
+            assert sp2["ok"] is True and sp2["tabId"] == 502 and sp2["appliedModel"] == "carbon"
+
+            # 3. 3rd concurrent sub-agent is hard-capped (max 2)
+            sp3 = sup._handle_tool_call("web_subagent", {"action": "spawn", "role": "mechanic", "prompt": "too many"})
+            assert sp3["ok"] is False and sp3["error"] == "max_active_subagents_reached"
+
+            # 4. Browser caller CANNOT close Director (101), Build (202), or unbound personal tab (999) via web_subagent!
+            for forbidden_tid in (101, 202, 999):
+                blk = sup._handle_tool_call("web_subagent", {"action": "close", "tab_id": forbidden_tid})
+                assert blk["ok"] is False and blk["error"] == "tab_not_managed_subagent"
+
+            # 5. Collect with close_after_collect=True reads full reply and reclaims subagent 501
+            col = sup._handle_tool_call("web_subagent", {"action": "collect", "tab_id": 501, "close_after_collect": True})
+            assert col["ok"] is True and col["closed"] is True and "Audit clean." in col["reply"]
+            assert 501 not in mode_state.get_subagent_tab_ids(mode_state.load_mode_state(sf))
+            assert 502 in mode_state.get_subagent_tab_ids(mode_state.load_mode_state(sf))
+    finally:
+        sup._rpc = orig_rpc  # type: ignore[assignment]
+        sup._http_json = orig_http  # type: ignore[assignment]
+        if orig_env is None:
+            os.environ.pop("WEB_SUPERVISOR_MODE_FILE", None)
+        else:
+            os.environ["WEB_SUPERVISOR_MODE_FILE"] = orig_env
+        if orig_caller is None:
+            os.environ.pop("WEB_SUPERVISOR_CALLER", None)
+        else:
+            os.environ["WEB_SUPERVISOR_CALLER"] = orig_caller
+
+
 if __name__ == "__main__":
     tests = [
         test_v1_state_synthesizes_default_pool,
@@ -612,6 +705,7 @@ if __name__ == "__main__":
         test_watch_worker_progress_sig_and_full_reply_extraction,
         test_bug_regressions_ui_lag_stale_429_and_secret_strip,
         test_stale_bound_tab_rebind_hint_and_reload_extension_verify,
+        test_web_subagent_lifecycle_model_policy_and_build_prompt_hygiene,
     ]
     for fn in tests:
         fn()

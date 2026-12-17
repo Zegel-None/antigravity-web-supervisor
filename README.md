@@ -235,17 +235,18 @@ web_intervene({ "action": "clear_cooldown", "slot_id": "slot-worker-tab-202" })
 
 ---
 
-## 核心 MCP 工具全表（10 个工具）
+## 核心 MCP 工具全表（11 个工具）
 
 | 工具名 | 权限范围 | 核心作用 |
 | :--- | :--- | :--- |
-| `web_list_workers` | Host / Browser（仅见已绑定槽位） | 枚举标签页实时状态、协议级网络流信号、精确 `contextTokens`、诊断建议；Host 额外可见 `poolSummary` 与 `cdpStatus` |
+| `web_list_workers` | Host / Browser（仅见已绑定槽位） | 枚举标签页实时状态、协议级网络流信号、精确 `contextTokens`（400K 阈值）、失效绑定提示（`staleBoundTabs`/`rebindHint`）；Host 额外可见 `poolSummary` 与 `cdpStatus` |
 | `web_dispatch_task` | Host / Browser（强制 async、禁本地附件） | 派发任务，支持文件/图片原生附件、Gemini 原生工具、思考档位与新鲜会话自动注入 `[GOVERNANCE_ANCHOR]` |
 | `web_supervise_worker` | Host / Browser（仅限已绑定槽位） | 非阻塞读取工位快照、协议级网络信号、400K 风险、限额状态与近期工具遥测 |
+| `web_subagent` | Host / Browser（上限 2 个并发，仅限受控子代理） | 派生独立只读 Gemini 子代理做红队代码审校（`auditor`/Carbon）、大仓日志侦察省上下文（`scout`/Neon）、机械核对（`mechanic`/Hydrogen）或联网深研（`researcher`）；自动显式切换模型档位，支持 `collect(..., close_after_collect=true)` 一键回收 |
 | `web_wait_until_settled` | **Host-Only**（防双网页死锁） | 分片等待完成（≤140s），接入协议级流完成/429/CDP 崩溃秒退；长任务建议改用 `watch_worker.py` |
 | `web_intervene` | 精细分级 | 共有：`nudge`/`rescue`/`stop`/`reload`/`new_session`/`select_model`/`start_research`/`dismiss_alert`/`get_mode`；<br>**Host-Only**：`set_mode`/`new_app`/`reload_extension`/`focus`/`pool_status`/`register_slot`/`remove_slot`/`clear_cooldown`/`read_full_reply`/`cdp_status` |
 | `web_governance` | 精细分级 | 浏览器仅限：`get_status`/`claim_done`/`submit_cr`/`rebut_alert`；<br>**Host-Only**：`init_mission`/`validate_draft`/`install_hooks`/`relock_protected`/`run_probe`/`run_verifier`/`run_check`/`approve_cr`/`render_status`/`kpi_report` |
-| `web_build_instructions` | **Host-Only** | 读写 AI Studio Build 全局 Custom instructions（通用底线 + 当前项目槽位，自动带治理锚点） |
+| `web_build_instructions` | **Host-Only** | 读写 AI Studio Build **账号级全局** Custom Instructions（推荐极简 `<=800` 字，超 1,500 字自动告警；每次新开/换绑 Build 工位必须 `set_project` 或 `reset` 防串味） |
 | `web_download_media` | **Host-Only** | 提取最新一轮生成的图片/视频/音频或打开的 Canvas 内容保存到本地 |
 | `web_open_worker` / `web_close_worker` | **Host-Only** | 打开或关闭受控 AI Studio / Gemini 标签页 |
 

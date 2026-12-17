@@ -56,13 +56,15 @@ When the browser proxy runs with `WEB_SUPERVISOR_CALLER=browser`:
 The user discusses design / runs Deep Research directly in Gemini Web until the plan is settled (avoid letting a weaker local model rewrite or distort technical requirements).
 
 ### Stage 2: Hands-Free Hosting (Triggered when user says "开始托管" / "Start hosting")
-1. **Verify & Bind**:
+1. **Verify, Bind & Sync Build System Prompt**:
    - Call `web_list_workers`, confirm both tabs have `mcpConnected: true` and correct models (`neon` / `carbon` per task complexity).
    - Call `web_intervene(action="set_mode", mode="direct", director_tab_id=<G>, worker_tab_id=<B>, handoff_path="<project>/HANDOFF.md")` so the browser whitelist is active.
+   - **Mandatory Build Prompt Hygiene (Host-Only)**: AI Studio Build's Custom Instructions are **account-global** and injected on EVERY turn. Whenever opening or swapping a Build worker (`web_open_worker`, `set_mode` with a new `worker_tab_id`, `new_app`, or switching projects), the host MUST either **replace** it with an **ultra-short** (`<= 800` chars total) project prompt via `web_build_instructions(tab_id=<B>, action="set_project", ...)` (ONLY: worktree/root path, hard red lines, verify command — NEVER paste MCP JSONL syntax or long specs) OR **wipe** it via `web_build_instructions(tab_id=<B>, action="reset")` so stale project rules never leak across workers!
 2. **One-Time Bootstrap (only if Gemini chat has not yet learned `web-supervisor.*`)**:
    - Send ONE message via `web_dispatch_task(tab_id=<G>, inject_instructions="always", wait_mode="async")` telling Gemini:
-     - Use browser-prefixed tools `web-supervisor.web_list_workers`, `web-supervisor.web_dispatch_task(..., wait_mode="async")`, `web-supervisor.web_supervise_worker`, `web-supervisor.web_intervene`.
-     - Operate only the bound Build tab `<B>` and Gemini tab `<G>`; never call `new_app`.
+     - Use browser-prefixed tools `web-supervisor.web_list_workers`, `web-supervisor.web_dispatch_task(..., wait_mode="async")`, `web-supervisor.web_supervise_worker`, `web-supervisor.web_intervene`, and `web-supervisor.web_subagent`.
+     - Operate only the bound Build tab `<B>`, Gemini tab `<G>`, and any temporary read-only sub-agents spawned via `web-supervisor.web_subagent`; never call `new_app`.
+     - **Sub-Agent Policy**: Use `web-supervisor.web_subagent(action="spawn", role="auditor"|"scout"|"mechanic"|"researcher", model="auto"|"inherit"|"carbon"|"neon"|"hydrogen", prompt=...)` (max 2 active) for independent read-only code review (`auditor`/`carbon`), heavy multi-file/log scouting (`scout`/`neon`, saves 50K–150K main context), external research (`researcher`), or mechanical checks (`mechanic`/`hydrogen`). NEVER let sub-agents edit source code (all code writes stay on Build `<B>`), and always reclaim finished sub-agents via `collect(..., close_after_collect=true)`.
      - When Build or Gemini nears 400K tokens, write/update `HANDOFF.md` first, then rotate via `new_session`.
      - When the entire mission is verified complete, end your final summary with plain text `[[SUPERVISOR_DONE]]`; if human approval is required, end with `[[SUPERVISOR_BLOCKED: brief reason]]`.
    - Do NOT relay technical messages between Gemini and Build after bootstrap.
@@ -86,6 +88,22 @@ The user discusses design / runs Deep Research directly in Gemini Web until the 
      - Login / CAPTCHA / `env_var_required` needs human action
      - Gemini reports `[[SUPERVISOR_BLOCKED: ...]]`
      - Mission completes (`exit code 0`, `[[SUPERVISOR_DONE]]`) → present final verified summary to the user.
+
+---
+
+### Independent Sub-Agent Playbook (`web_subagent` — Context Saving & Independent Audits)
+
+Fresh Gemini Web tabs inherit whichever model tier was last selected in the browser, so `web_subagent(action="spawn")` **always** switches the new background tab's model explicitly (`model="auto"` uses role default, `model="inherit"` matches Director's current tier, or pass explicit `"carbon"`/`"neon"`/`"hydrogen"`). Max **2** concurrent sub-agents; browser callers may ONLY `collect`/`close` tabs registered by `web_subagent` (hard-enforced).
+
+- **When Gemini SHOULD spawn a sub-agent**:
+  1. **Independent Code Review / Red-Team Audit** (`role="auditor"`, `model="carbon"`): After Build finishes a wave, spawn a zero-bias auditor to inspect `git diff` + test logs + spec for bugs, hidden invariants, and missing tests — eliminates confirmation bias in the main thread.
+  2. **Large Codebase / Log Scouting** (`role="scout"`, `model="neon"`): Reading 10+ large files, 1,000+ lines of test/error logs, or cross-repo references. The scout digests everything and returns a `<=25`-line structured summary, saving 50K–150K of Director's main context window.
+  3. **Parallel Deep Research** (`role="researcher"`, `model="neon"`|`carbon`, `gemini_tool="deep_research"`|`search`): Gather external docs/benchmarks in the background without blocking Build execution.
+  4. **Mechanical Bulk Checks** (`role="mechanic"`, `model="hydrogen"`): Formatting, link checks, inventory audits, or boilerplate verification without burning Carbon/Neon quota.
+- **When Gemini SHOULD NOT spawn a sub-agent**:
+  - Small 1–2 command checks (tab open + model switch takes ~5–10s).
+  - Any source code edits (keep all code writes serialized on Build `<B>` to prevent concurrent edit conflicts).
+  - Always call `web_subagent(action="collect", tab_id=<id>, close_after_collect=true)` once a sub-agent finishes to reclaim browser RAM.
 
 ---
 
@@ -119,8 +137,9 @@ These are role-preserving failovers. A healthy side must not sit idle just becau
    ```text
    web_intervene(action="set_mode", mode="host", director_tab_id=<G>, worker_tab_id=<B>, handoff_path="<project>/HANDOFF.md")
    ```
-2. **One Project = One AI Studio App**:
-   - For a brand-new project only, use `web_intervene(tab_id=<B>, action="new_app")` once and set `web_build_instructions(action="set_project", ...)`.
+2. **One Project = One AI Studio App + Ultra-Short Build System Prompt Hygiene**:
+   - For a brand-new project or whenever swapping the Build worker tab, ALWAYS call `web_build_instructions(tab_id=<B>, action="set_project", ...)` with an **ultra-short** (`<= 800` chars) project slot (root/worktree path + hard red lines + verify command; never repeat WebCodex JSONL syntax or long task prose), OR call `action="reset"` to wipe stale rules. On mission teardown / project switch, ALWAYS call `action="reset"` or `action="clear_project"`.
+   - For a brand-new project only, use `web_intervene(tab_id=<B>, action="new_app")` once; after entering `/apps/<id>`, immediately set or reset `web_build_instructions`.
    - For same-project context rotation (at 400K tokens or high OOM), ALWAYS write/update `HANDOFF.md` first, then call `web_intervene(tab_id=<B>, action="new_session")` (in-app `+` button, zero `CreateApplet 429`).
 3. **Dispatch & Watch (0-Token)**:
    - Dispatch front-loaded Spec Packets to Build (`wait_mode="async"`), then launch single-worker watcher:

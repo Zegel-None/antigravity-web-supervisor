@@ -39,8 +39,12 @@ BROWSER_ALLOWED_TOOLS = frozenset(
         "web_supervise_worker",
         "web_intervene",
         "web_governance",
+        "web_subagent",
     }
 )
+
+BROWSER_ALLOWED_SUBAGENT_ACTIONS = frozenset({"spawn", "list", "collect", "close"})
+MAX_ACTIVE_SUBAGENTS = 2
 
 BROWSER_ALLOWED_INTERVENE_ACTIONS = frozenset(
     {
@@ -217,6 +221,27 @@ def _normalize_pool(raw: Any) -> dict[str, Any]:
     return pool
 
 
+def _normalize_subagents(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        tid = parse_opt_tab_id(k)
+        if tid is None or not isinstance(v, dict):
+            continue
+        model = str(v.get("model") or "inherit").strip().lower()
+        out[str(tid)] = {
+            "tabId": tid,
+            "role": str(v.get("role") or "scout").strip().lower()[:32],
+            "model": model if model in (*VALID_MODELS, "inherit") else "inherit",
+            "purpose": str(v.get("purpose") or "").strip()[:240],
+            "parentTabId": parse_opt_tab_id(v.get("parentTabId")),
+            "createdAt": str(v.get("createdAt") or "").strip(),
+            "createdBy": str(v.get("createdBy") or "host").strip(),
+        }
+    return out
+
+
 def _default_state(mode: str = DEFAULT_MODE) -> dict[str, Any]:
     return {
         "schemaVersion": SCHEMA_VERSION,
@@ -229,6 +254,7 @@ def _default_state(mode: str = DEFAULT_MODE) -> dict[str, Any]:
         "missionId": "",
         "buildQuotaExhaustedAt": "",
         "pool": _default_pool(),
+        "subagents": {},
         "updatedAt": "",
         "updatedBy": "default",
     }
@@ -253,6 +279,7 @@ def normalize_state(raw: Any) -> dict[str, Any]:
         state["missionId"] = ""
     state["buildQuotaExhaustedAt"] = str(raw.get("buildQuotaExhaustedAt") or "").strip()
     state["pool"] = _normalize_pool(raw.get("pool"))
+    state["subagents"] = _normalize_subagents(raw.get("subagents"))
     state["updatedAt"] = str(raw.get("updatedAt") or "").strip()
     state["updatedBy"] = str(raw.get("updatedBy") or "default").strip()
     return state
@@ -584,6 +611,71 @@ def resolve_slot_id_for_tab(state: dict[str, Any], tab_id: int | None) -> str:
     return f"tab:{tid}"
 
 
+def get_subagent_tab_ids(state: dict[str, Any]) -> set[int]:
+    subs = state.get("subagents") if isinstance(state.get("subagents"), dict) else {}
+    ids: set[int] = set()
+    for k, v in subs.items():
+        tid = parse_opt_tab_id(v.get("tabId") if isinstance(v, dict) else k)
+        if tid is not None:
+            ids.add(tid)
+    return ids
+
+
+def register_subagent(
+    tab_id: int,
+    *,
+    role: str = "scout",
+    model: str = "inherit",
+    purpose: str = "",
+    parent_tab_id: int | None = None,
+    created_by: str = "host",
+    path: Path | None = None,
+) -> dict[str, Any]:
+    tid = parse_opt_tab_id(tab_id)
+    if tid is None:
+        raise ValueError(f"invalid subagent tab_id: {tab_id!r}")
+    target = path or get_mode_state_path()
+    with _state_file_lock(target):
+        state = load_mode_state(target)
+        if state.get("corrupted"):
+            raise ValueError("mode_state_corrupted")
+        subs = _normalize_subagents(state.get("subagents"))
+        subs[str(tid)] = {
+            "tabId": tid,
+            "role": str(role or "scout").strip().lower()[:32],
+            "model": str(model or "inherit").strip().lower(),
+            "purpose": str(purpose or "").strip()[:240],
+            "parentTabId": parse_opt_tab_id(parent_tab_id),
+            "createdAt": _utc_now_iso(),
+            "createdBy": str(created_by or "host").strip(),
+        }
+        state["subagents"] = subs
+        state["updatedAt"] = _utc_now_iso()
+        state["updatedBy"] = f"subagent:{created_by}"
+        return save_mode_state(state, target)
+
+
+def unregister_subagent(
+    tab_id: int,
+    *,
+    updated_by: str = "host",
+    path: Path | None = None,
+) -> dict[str, Any]:
+    tid = parse_opt_tab_id(tab_id)
+    target = path or get_mode_state_path()
+    with _state_file_lock(target):
+        state = load_mode_state(target)
+        if state.get("corrupted"):
+            return state
+        subs = _normalize_subagents(state.get("subagents"))
+        if tid is not None:
+            subs.pop(str(tid), None)
+        state["subagents"] = subs
+        state["updatedAt"] = _utc_now_iso()
+        state["updatedBy"] = updated_by
+        return save_mode_state(state, target)
+
+
 def get_bound_tab_ids(state: dict[str, Any]) -> set[int]:
     bt = state.get("boundTabs") if isinstance(state.get("boundTabs"), dict) else {}
     ids: set[int] = set()
@@ -591,6 +683,7 @@ def get_bound_tab_ids(state: dict[str, Any]) -> set[int]:
         tid = parse_opt_tab_id(bt.get(key))
         if tid is not None:
             ids.add(tid)
+    ids.update(get_subagent_tab_ids(state))
     pool = state.get("pool") if isinstance(state.get("pool"), dict) else {}
     slots = pool.get("slots") if isinstance(pool.get("slots"), dict) else {}
     for cfg in slots.values():
@@ -761,6 +854,41 @@ def check_caller_permission(
                 "mode": mode,
                 "hint": f"网页端仅可操作当前已绑定的任务契约 '{bound_mission}'。",
             }
+        return {"allowed": True, "caller": "browser", "mode": mode}
+
+    if tool_name == "web_subagent":
+        action = str(args.get("action") or "").strip().lower()
+        if action not in BROWSER_ALLOWED_SUBAGENT_ACTIONS:
+            return {
+                "allowed": False,
+                "error": "subagent_action_forbidden_for_browser_caller",
+                "action": action,
+                "caller": "browser",
+                "mode": mode,
+                "allowedActions": sorted(BROWSER_ALLOWED_SUBAGENT_ACTIONS),
+            }
+        bt = eff_state.get("boundTabs") if isinstance(eff_state.get("boundTabs"), dict) else {}
+        if not (parse_opt_tab_id(bt.get("directorTabId")) or parse_opt_tab_id(bt.get("workerTabId"))):
+            return {
+                "allowed": False,
+                "error": "bound_tabs_not_configured",
+                "caller": "browser",
+                "mode": mode,
+                "hint": "尚未绑定直连工作标签页白名单，网页端暂时无法派生或管理子代理。",
+            }
+        if action in ("collect", "close"):
+            req_tid = parse_opt_tab_id(args.get("tab_id"))
+            sub_ids = get_subagent_tab_ids(eff_state)
+            if req_tid is None or req_tid not in sub_ids:
+                return {
+                    "allowed": False,
+                    "error": "tab_not_managed_subagent",
+                    "requestedTabId": req_tid,
+                    "allowedSubagentTabIds": sorted(sub_ids),
+                    "caller": "browser",
+                    "mode": mode,
+                    "hint": "web_subagent 的 collect/close 只能操作由 web_subagent(action='spawn') 派生的受控子代理标签页，严禁触碰主脑、主工人或私人标签页。",
+                }
         return {"allowed": True, "caller": "browser", "mode": mode}
 
     if tool_name == "web_dispatch_task":
