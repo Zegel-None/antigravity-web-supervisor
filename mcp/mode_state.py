@@ -57,6 +57,7 @@ BROWSER_ALLOWED_INTERVENE_ACTIONS = frozenset(
         "start_research",
         "dismiss_alert",
         "get_mode",
+        "get_gemini_skills",
     }
 )
 
@@ -813,7 +814,7 @@ def check_caller_permission(
                 "allowedActions": sorted(BROWSER_ALLOWED_INTERVENE_ACTIONS),
                 "hint": f"直连模式下网页端禁止执行干预动作 '{action}'（如 new_app / reload_extension / focus / set_mode 仅归本地宿主）。",
             }
-        if action == "get_mode":
+        if action in ("get_mode", "get_gemini_skills"):
             return {"allowed": True, "caller": "browser", "mode": mode}
 
     if tool_name == "web_governance":

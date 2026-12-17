@@ -57,6 +57,18 @@ SENTINEL_INSTRUCTION = (
     "若遇到必须由人类拍板或无法自行解决的阻塞，请立即说明原因并在最后一行直接输出纯文本 [[SUPERVISOR_BLOCKED: 简短原因]]。"
 )
 
+DIRECTOR_FIRST_TURN_PREFLIGHT = (
+    "\n\n---\n"
+    "[DIRECTOR_FIRST_TURN_PREFLIGHT — RUN ONCE BEFORE FIRST WORKER DISPATCH]\n"
+    "1. Skills: Check if `web-supervisor-director` (+ `web-supervisor-governance` when mission/governance is active) are already internalized; "
+    "if missing, call `web-supervisor.web_intervene(action=\"get_gemini_skills\")` to load & adopt them (or create/update your native Gemini Skills) first.\n"
+    "2. Channel & Models: Call `web-supervisor.web_list_workers` — confirm `mode=direct`, live `directorTabId`/`workerTabId` (no stale tabs), "
+    "`mcpConnected=true`, expected `contextModel` (`neon`/`carbon`/`hydrogen`), and `<400K` context headroom (rotate stale Build via `new_session`).\n"
+    "3. Workspace & Spec: Call `webcodex.list_projects` to get exact project ID (never guess raw path), then verify active worktree/branch & frozen spec/HANDOFF.md.\n"
+    "4. Governance & Build Rules: If a mission contract is active, verify `[GOVERNANCE_ANCHOR]` / protected read-only assets (never edit locked tests or `git push`); "
+    "confirm Build's global Custom Instructions are clean/project-aligned (host-managed)."
+)
+
 DEFAULT_UNIVERSAL_BUILD_RULES = """[BUILD WORKER RULES — LOCAL WEBCODEX]
 1. Local-Only Tools: Read/edit/test ONLY via WebCodex MCP tools. NEVER call AI Studio's built-in remote workspace tools (write_to_file/run_command/compile_applet).
 2. Autonomous & Verified: Execute end-to-end without mid-way chatter; verify edits with real test output (never fake pass).
@@ -297,6 +309,7 @@ TOOLS: list[dict[str, Any]] = [
             "'select_model' (choose Gemini 4 Neon/Carbon/Hydrogen for an AI Studio Build tab through the Build settings dialog or the Gemini mode menu), "
             "'set_mode' (host-only, zero-restart: switch global orchestration mode between 'direct' and 'host', bind director_tab_id/worker_tab_id whitelist, and record handoff_path), "
             "'get_mode' (inspect current orchestration mode, caller role, bound tabs, and handoff_path), "
+            "'get_gemini_skills' (read canonical Gemini Web native SKILL.md bundles so a fresh Director session can self-load/create missing skills via MCP), "
             "'pool_status' (host-only: inspect ChannelPool slots, active cooldowns, and registered transport adapters), "
             "'register_slot' / 'remove_slot' / 'clear_cooldown' (host-only: manage ChannelPool slots & 429 cooldowns), "
             "'read_full_reply' (host-only: fetch un-truncated latest reply from bridge/extension buffer), "
@@ -325,6 +338,7 @@ TOOLS: list[dict[str, Any]] = [
                         "select_model",
                         "set_mode",
                         "get_mode",
+                        "get_gemini_skills",
                         "pool_status",
                         "register_slot",
                         "remove_slot",
@@ -1974,9 +1988,19 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         # Auto-inject compact Governance Anchor on fresh/rotated web sessions so 200K rotations never lose contract context
         inject_mode = str(args.get("inject_instructions") or "auto").strip().lower()
         active_mid = str(mstate.get("missionId") or "").strip()
-        if active_mid and not probe and inject_mode == "auto":
+        if (active_mid or (mstate.get("mode") == "direct" and profile == "gemini_iterative" and caller != "browser")) and not probe and inject_mode == "auto":
             probe = _rpc("inspect", tab_id=tab_id, payload={"summaryOnly": True}, timeout_sec=10.0)
         is_fresh_session = bool(probe.get("ok") and int(probe.get("turnCount") or 0) == 0)
+        # Auto-inject compact First-Turn Director Preflight (skill self-check + channel/model/workspace/governance check)
+        # on fresh Gemini Director sessions in direct mode (host-dispatched only; once only, never on turns > 0 or Build tabs).
+        if (
+            caller != "browser"
+            and mstate.get("mode") == "direct"
+            and profile == "gemini_iterative"
+            and (is_fresh_session or inject_mode == "always")
+            and "[DIRECTOR_FIRST_TURN_PREFLIGHT" not in final_prompt
+        ):
+            final_prompt = final_prompt + DIRECTOR_FIRST_TURN_PREFLIGHT
         if active_mid and "[GOVERNANCE_ANCHOR" not in final_prompt and (inject_mode == "always" or is_fresh_session):
             try:
                 anchor = gs.build_governance_anchor(active_mid)
@@ -2095,6 +2119,39 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 **cur,
                 "halfBound": mode_state.is_half_bound(cur),
                 "buildDailyResetReady": mode_state.has_passed_next_daily_reset(cur.get("buildQuotaExhaustedAt", "")),
+            }
+        if action == "get_gemini_skills":
+            skills_root = _THIS_DIR.parent / "skills" / "gemini-web"
+            cur_mid = str(mstate.get("missionId") or "").strip()
+            wanted_names = ["web-supervisor-director", "web-supervisor-governance"]
+            loaded_skills: list[dict[str, Any]] = []
+            missing_skills: list[str] = []
+            for sname in wanted_names:
+                sp = skills_root / sname / "SKILL.md"
+                if sp.is_file():
+                    content = sp.read_text(encoding="utf-8")
+                    loaded_skills.append(
+                        {
+                            "name": sname,
+                            "path": str(sp),
+                            "requiredNow": (sname == "web-supervisor-director") or bool(cur_mid),
+                            "chars": len(content),
+                            "content": content,
+                        }
+                    )
+                else:
+                    missing_skills.append(sname)
+            return {
+                "ok": bool(loaded_skills),
+                "serverVersion": SERVER_VERSION,
+                "missionBound": bool(cur_mid),
+                "missionId": cur_mid,
+                "skills": loaded_skills,
+                "missing": missing_skills,
+                "hint": (
+                    "Adopt these canonical Gemini Web skills immediately. If your Gemini Web account does not yet have them "
+                    "saved via 'Create a Skill', save/internalize them so future Director sessions load them natively."
+                ),
             }
         if action == "set_mode":
             prev_worker_tid = (mstate.get("boundTabs") or {}).get("workerTabId")

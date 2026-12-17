@@ -700,6 +700,36 @@ def test_web_subagent_lifecycle_model_policy_and_build_prompt_hygiene() -> None:
             sup._rpc = prev_rpc
             col_dir = sup._handle_tool_call("web_subagent", {"action": "collect", "tab_id": 101, "close_after_collect": True})
             assert col_dir["ok"] is True and col_dir["closed"] is False
+
+            # 8. get_gemini_skills works for browser in direct mode (no tab_id needed), blocked in host mode, and fresh Gemini dispatch auto-injects preflight!
+            os.environ["WEB_SUPERVISOR_CALLER"] = "browser"
+            sk = sup._handle_tool_call("web_intervene", {"action": "get_gemini_skills"})
+            assert sk["ok"] is True and len(sk["skills"]) == 2
+            snames = {s["name"] for s in sk["skills"]}
+            assert snames == {"web-supervisor-director", "web-supervisor-governance"}
+
+            mode_state.update_mode_state(mode="host", path=sf)
+            sk_blk = sup._handle_tool_call("web_intervene", {"action": "get_gemini_skills"})
+            assert sk_blk["ok"] is False and sk_blk["error"] == "direct_channel_disabled_in_host_mode"
+
+            # Verify fresh Gemini dispatch in direct mode auto-injects [DIRECTOR_FIRST_TURN_PREFLIGHT]
+            mode_state.update_mode_state(mode="direct", director_tab_id=101, worker_tab_id=202, path=sf)
+            os.environ["WEB_SUPERVISOR_CALLER"] = "host"
+            dispatched_prompts: list[str] = []
+
+            def _preflight_rpc(action: str, tab_id: int | None = None, payload: Any = None, timeout_sec: float = 25.0) -> dict[str, Any]:
+                if action == "inspect":
+                    return {"ok": True, "channelMode": "gemini", "turnCount": 0, "state": "idle"}
+                if action == "dispatch":
+                    dispatched_prompts.append(str((payload or {}).get("prompt") or ""))
+                    return {"ok": True, "submitted": True}
+                return {"ok": True}
+
+            sup._rpc = _preflight_rpc  # type: ignore[assignment]
+            d_fresh = sup._handle_tool_call("web_dispatch_task", {"tab_id": 101, "prompt": "Start S1", "wait_mode": "async"})
+            assert d_fresh["ok"] is True and len(dispatched_prompts) == 1
+            assert "[DIRECTOR_FIRST_TURN_PREFLIGHT" in dispatched_prompts[0]
+            assert 'get_gemini_skills' in dispatched_prompts[0]
     finally:
         sup._rpc = orig_rpc  # type: ignore[assignment]
         sup._http_json = orig_http  # type: ignore[assignment]

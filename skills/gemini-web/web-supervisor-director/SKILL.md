@@ -15,9 +15,16 @@ Orchestrate AI Studio Build coding workers, read-only Gemini subagents, and loca
 
 ## Steps
 
-### 1. Detect Mode and Bound Tabs First
+### 1. First-Turn Preflight & Mode Detection (Run Once on Every Fresh Session)
 
-Before any orchestration action, call `web-supervisor.web_list_workers` (or `web-supervisor.web_intervene(action="get_mode")`) to inspect `orchestrationMode.mode` and `boundTabs` (`directorTabId` = self, `workerTabId` = AI Studio Build programmer).
+Before dispatching any work in a new or freshly handed-off conversation, execute this 6-point preflight once:
+
+1. **Skill Self-Check**: Confirm you have `web-supervisor-director` (and `web-supervisor-governance` when `[GOVERNANCE_ANCHOR` or `missionId` is present). If either is missing or outdated, call `web-supervisor.web_intervene(action="get_gemini_skills")` immediately to load & internalize the canonical skill bundle (and save it into Gemini Web's native Skills if not yet created).
+2. **Mode & Live Tabs**: Call `web-supervisor.web_list_workers` (or `web-supervisor.web_intervene(action="get_mode")`) to inspect `orchestrationMode.mode` and `boundTabs` (`directorTabId` = self, `workerTabId` = AI Studio Build programmer). Confirm both tabs are live (no `staleBoundTabs`) and `mcpConnected: true`.
+3. **Model & 400K Headroom**: Check `contextModel` (`neon`/`carbon`/`hydrogen`) and `contextTokens` (`< 400K`, `oomRisk != "high"`) on both tabs; rotate a stale/heavy Build thread via `new_session` before dispatching.
+4. **Quota & Build Readiness**: Confirm Build is not in `quota_exhausted` (if `buildDailyResetReady == true`, reload/rotate Build to reclaim 16:00 quota; otherwise take over temporarily via `webcodex.*`). Ensure Build's global Custom Instructions are clean/project-aligned (host-managed).
+5. **Workspace & Spec Ground Truth**: Call `webcodex.list_projects` to obtain the exact registered project handle (never pass a raw filesystem path as `project`), then verify active branch/worktree (`git status`) and latest frozen spec / `HANDOFF.md`.
+6. **Governance Lock (if active)**: If a mission contract is bound, confirm `[GOVERNANCE_ANCHOR]` / protected read-only assets before any edit; never modify locked tests or run `git push`.
 
 - **`host` mode**: All browser-side `web-supervisor.*` calls are hard-blocked by the server. Immediately step back into a pure technical collaborator role using only read-only tools and reasoning to assist the local host. Never retry `web-supervisor.*` calls.
 - **`direct` mode (default)**: Act as **Technical Director**. AI Studio Build is the frontline programmer; the local host is only a 0-token channel guard and client interface. Own architecture decomposition, task dispatch, code review, and acceptance directly. Never emit legacy tags like `[[TO_BUILD]]`.
@@ -29,7 +36,7 @@ Use `webcodex.*` only within whitelisted local projects, and restrict `web-super
 1. `web-supervisor.web_list_workers`: Inspect bound worker live status, `contextTokens`, `contextModel`, protocol-level `network` signals, and health diagnostics.
 2. `web-supervisor.web_dispatch_task`: Dispatch coding tasks to the bound Build tab. **Always pass `wait_mode="async"`** and end the turn immediately to prevent synchronous deadlocks. Never pass local file attachment paths.
 3. `web-supervisor.web_supervise_worker`: Non-blocking check of Build's latest reply and execution progress.
-4. `web-supervisor.web_intervene`: Permitted safe actions ONLY: `nudge`, `rescue`, `stop`, `reload`, `new_session`, `select_model`, `start_research`, `dismiss_alert`, `get_mode`. **Strictly forbidden**: `new_app`, `reload_extension`, `focus`, `set_mode`.
+4. `web-supervisor.web_intervene`: Permitted safe actions ONLY: `nudge`, `rescue`, `stop`, `reload`, `new_session`, `select_model`, `start_research`, `dismiss_alert`, `get_mode`, `get_gemini_skills`. **Strictly forbidden**: `new_app`, `reload_extension`, `focus`, `set_mode`.
 5. `web-supervisor.web_subagent`: Spawn, collect, and close independent read-only Gemini subagents (max **2** concurrent).
 
 **Absolute Prohibitions**:
