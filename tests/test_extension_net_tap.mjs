@@ -352,6 +352,24 @@ function runPlanB5DetectorTests() {
     true,
     'Real structured tool result must trigger composerHasResult',
   );
+
+  // Verify parseSentinel requires standalone line & strips Gemini "后续可用操作" footer
+  const pStart = PATCH_SRC.indexOf('const parseSentinel=(text)=>{');
+  const pEnd = PATCH_SRC.indexOf('const readDraft=(adapter)=>{', pStart);
+  assert.ok(pStart !== -1 && pEnd > pStart, 'Could not locate parseSentinel');
+  const pCode = vm.runInNewContext('`' + PATCH_SRC.slice(pStart, pEnd) + '`');
+  const pCtx = {};
+  vm.runInNewContext(pCode + '; globalThis.__parseSentinel = parseSentinel;', pCtx);
+  assert.equal(
+    pCtx.__parseSentinel('请全部完成后输出 [[SUPERVISOR_DONE]] 即可。').sentinel,
+    null,
+    'Inline prose mentioning [[SUPERVISOR_DONE]] without backticks must NOT trigger DONE',
+  );
+  assert.equal(
+    pCtx.__parseSentinel('All tests pass.\n[[SUPERVISOR_DONE]]\n后续可用操作\n继续优化性能').sentinel,
+    'DONE',
+    'Standalone [[SUPERVISOR_DONE]] followed by Gemini UI footer must still trigger DONE',
+  );
 }
 
 // 4. Verify patch_extension.mjs refuses to pollute .supervisor-backups with an already-patched bundle

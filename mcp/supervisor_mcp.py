@@ -29,6 +29,7 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import channel_pool  # noqa: E402
+import clash_region_failover  # noqa: E402
 import governance_guard as gguard  # noqa: E402
 import governance_probe as gprobe  # noqa: E402
 import governance_store as gs  # noqa: E402
@@ -43,7 +44,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
-SERVER_VERSION = "1.4.3"
+SERVER_VERSION = "1.4.4"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -316,6 +317,8 @@ TOOLS: list[dict[str, Any]] = [
             "'read_full_reply' (host-only: fetch un-truncated latest reply from bridge/extension buffer), "
             "'cdp_status' (host-only: inspect optional Tier-2 read-only CDP observer status), "
             "'token_stats' (host-only: inspect live per-turn/per-tool token consumption & estimated USD ledger), "
+            "'switch_clash_node' (host-only: test Clash/Mihomo nodes for AI Studio reachability and switch to the fastest supported node), "
+            "'retry_error' (click the inline Retry button on an AI Studio error card), "
             "'dismiss_alert' (clear Plan B-4 idle banner), or "
             "'focus' (bring the Edge tab to foreground for human takeover)."
         ),
@@ -348,6 +351,8 @@ TOOLS: list[dict[str, Any]] = [
                         "read_full_reply",
                         "cdp_status",
                         "token_stats",
+                        "switch_clash_node",
+                        "retry_error",
                         "dismiss_alert",
                         "focus",
                     ],
@@ -374,6 +379,24 @@ TOOLS: list[dict[str, Any]] = [
                 "since_min": {
                     "type": "number",
                     "description": "Host-only for action='token_stats': rolling window in minutes (e.g. 60).",
+                },
+                "clash_group": {
+                    "type": "string",
+                    "description": "Host-only for action='switch_clash_node': override Clash Selector group name (auto-detected if omitted).",
+                },
+                "clash_node": {
+                    "type": "string",
+                    "description": "Host-only for action='switch_clash_node': switch directly to a specific Clash node name.",
+                },
+                "prefer_regions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Host-only for action='switch_clash_node': preferred region tags in order (e.g. ['US', 'SG', 'TW', 'JP']).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Host-only for action='switch_clash_node': test node latency without switching.",
                 },
                 "model": {
                     "type": "string",
@@ -1361,6 +1384,31 @@ def _classify_health(
         if isinstance(turns, list) and turns and isinstance(turns[-1], dict):
             last_turn_role = str(turns[-1].get("role") or "")
 
+    # Region-block restriction (e.g. "您所在的地区目前不支持 AI Studio 小程序" / /docs/available-regions)
+    # Never override an actively generating/tool_running stream from a historical earlier-turn error card.
+    if state == "region_blocked" or (
+        inspect_data.get("regionBlocked")
+        and not inspect_data.get("busy")
+        and state not in ("generating", "tool_running")
+    ):
+        rmsg = str(inspect_data.get("regionMessage") or "").strip()
+        suffix = f" ({rmsg})" if rmsg else ""
+        return (
+            "region_blocked",
+            f"AI Studio / Gemini region restriction detected{suffix}. "
+            "Switch Clash node via web_intervene(action='switch_clash_node') to a US/SG/TW/JP node, "
+            "then call web_intervene(action='retry_error') or reload the tab.",
+        )
+
+    # Silent Gemini model downgrade detection (e.g. Carbon/Pro silently forced down to Gemini Auto/Fast when quota exhausted)
+    if inspect_data.get("modelDowngraded") and str(inspect_data.get("channelMode") or "") == "gemini":
+        dom_lbl = str(inspect_data.get("liveDomModelLabel") or "Auto").strip()
+        return (
+            "quota_exhausted",
+            f"Gemini Web silently downgraded to weak tier '{dom_lbl}' (likely quota exhaustion). "
+            "Do NOT trust degraded replies; pause Gemini decisions until quota resets and re-select Carbon/Pro.",
+        )
+
     # Protocol-grade 429 / quota signal takes priority over delayed DOM cards.
     protocol_quota = net.http_status == 429 or bool(net.quota_kind)
     if inspect_data.get("quotaExhausted") or state == "quota_exhausted" or protocol_quota:
@@ -1420,7 +1468,8 @@ def _classify_health(
             f"(lastEvent={last_event or 'unknown'}); page likely dropped generation silently. "
             "Call web_intervene(action='nudge', message='上一个工具结果已提交，请继续推进。') to resume.",
         )
-    if not peer_active_in_direct and consec_err >= 3 and _telemetry_age_lt(telemetry, 300.0):
+    explicit_zero_turn = ("turnCount" in inspect_data and int(inspect_data.get("turnCount") or 0) == 0)
+    if not peer_active_in_direct and not explicit_zero_turn and consec_err >= 3 and _telemetry_age_lt(telemetry, 300.0):
         return ("error_loop", f"{consec_err} consecutive WebCodex tool errors in recent telemetry; inspect errors and send a Debug nudge.")
     if sentinel == "BLOCKED":
         reason = inspect_data.get("sentinelReason") or "unspecified"
@@ -2363,6 +2412,16 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raw_tid = args.get("tab_id")
             tid_v = int(raw_tid) if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0 else None
             return token_ledger.summarize_ledger(since_min=since_min_v, tab_id=tid_v, recent=20)
+        if action == "switch_clash_node":
+            grp = str(args.get("clash_group") or "").strip()
+            node = str(args.get("clash_node") or "").strip()
+            prefs = args.get("prefer_regions") if isinstance(args.get("prefer_regions"), list) else None
+            return clash_region_failover.failover_for_aistudio(
+                group=grp,
+                target_node=node,
+                prefer_regions=prefs,
+                dry_run=bool(args.get("dry_run", False)),
+            )
         if action == "register_slot":
             sid = str(args.get("slot_id") or "").strip()
             scfg = args.get("slot_config") if isinstance(args.get("slot_config"), dict) else {}
@@ -2466,7 +2525,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 },
                 timeout_sec=28.0,
             )
-        if action in ("rescue", "stop", "dismiss_alert", "start_research"):
+        if action in ("rescue", "retry_error", "stop", "dismiss_alert", "start_research"):
             return _rpc("intervene", tab_id=tab_id, payload={"interveneAction": action}, timeout_sec=26.0)
         return {"ok": False, "error": f"unsupported_action:{action}"}
 
@@ -2929,6 +2988,10 @@ _BROWSER_INTERVENE_HOST_ONLY_PROPS = frozenset(
         "roles",
         "probe_cdp",
         "since_min",
+        "clash_group",
+        "clash_node",
+        "prefer_regions",
+        "dry_run",
     }
 )
 _BROWSER_DISPATCH_HOST_ONLY_PROPS = frozenset({"image_paths", "file_paths"})

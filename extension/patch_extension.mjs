@@ -973,10 +973,10 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       };
     }catch{return null;}
   };
-  const readUiSelectedModel=()=>{
+  const readUiSelectedModel=(mode)=>{
     try{
       const ds=document.documentElement&&document.documentElement.dataset;
-      if(!ds)return {uiSelectedModel:"",uiSelectedModelTs:0};
+      if(!ds)return {uiSelectedModel:"",uiSelectedModelTs:0,liveDomModelLabel:"",modelDowngraded:!1};
       const m=String(location.pathname||"").match(/\\/(?:app\\/)?apps\\/([^/?#]+)/i);
       const curApp=m?m[1]:"";
       const sel=String(ds.mcpSelectedModel||"").trim();
@@ -1000,10 +1000,33 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
           stmTs=Number(ds.mcpStreamModelTs||0);
         }
       }
-      if(stm&&(!selValid||stmTs>=selTs))return {uiSelectedModel:stm,uiSelectedModelTs:stmTs};
-      if(selValid)return {uiSelectedModel:sel,uiSelectedModelTs:selTs};
-      return {uiSelectedModel:"",uiSelectedModelTs:0};
-    }catch{return {uiSelectedModel:"",uiSelectedModelTs:0};}
+      let liveDomModelLabel="";
+      let modelDowngraded=!1;
+      if(mode==="gemini"){
+        try{
+          const isExt=(el)=>!!(el&&el.closest&&el.closest("#mcp-button-wrapper, #mcp-popover-container, #mcp-input-chips-host, #mcp-input-chips-overlay, .mcp-sidebar"));
+          const btn=Array.from(document.querySelectorAll("button, [role=button]")).filter(b=>isVis(b)&&!isExt(b)).find(b=>{
+            const s=(((b.getAttribute&&b.getAttribute("aria-label"))||"")+" "+(b.textContent||"")).replace(/\\s+/g," ").trim().toLowerCase();
+            return s.includes("打开模式选择器")||s.includes("模式选择器")||s.includes("model selector")||s.includes("mode picker")||s.includes("select model");
+          })||null;
+          if(btn){
+            liveDomModelLabel=String(btn.textContent||"").replace(/\\s+/g," ").trim().slice(0,80);
+            const low=liveDomModelLabel.toLowerCase();
+            const isAutoOrWeak=/(?:^|\\b)(?:auto|fast|flash)(?:\\b|$)|自动|日常帮助/.test(low)&&!/(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)/.test(low);
+            const prevStrong=/(?:carbon|neon|pro)/i.test(sel||stm);
+            if(isAutoOrWeak&&prevStrong){
+              modelDowngraded=!0;
+            }
+          }
+        }catch{}
+      }
+      if(modelDowngraded){
+        return {uiSelectedModel:"gemini-auto-downgraded",uiSelectedModelTs:Date.now(),liveDomModelLabel,modelDowngraded:!0};
+      }
+      if(stm&&(!selValid||stmTs>=selTs))return {uiSelectedModel:stm,uiSelectedModelTs:stmTs,liveDomModelLabel,modelDowngraded:!1};
+      if(selValid)return {uiSelectedModel:sel,uiSelectedModelTs:selTs,liveDomModelLabel,modelDowngraded:!1};
+      return {uiSelectedModel:"",uiSelectedModelTs:0,liveDomModelLabel,modelDowngraded:!1};
+    }catch{return {uiSelectedModel:"",uiSelectedModelTs:0,liveDomModelLabel:"",modelDowngraded:!1};}
   };
   const collectContextStats=(nodes,includeText)=>{
     let totalChars=0;
@@ -1034,12 +1057,14 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
   const parseSentinel=(text)=>{
     const raw=String(text||"");
     if(!raw)return {sentinel:null,sentinelReason:""};
-    // Strip fenced code blocks and inline backticks (single-line only) so prompt examples never trigger false positives
-    const cleaned=raw.replace(/\`\`\`[\\s\\S]*?\`\`\`/g," ").replace(/\`[^\`\\n]+\`/g," ");
+    // Strip Gemini UI trailing follow-up suggestion footer + fenced code blocks + single-line inline backticks
+    let cleaned=raw.replace(/\\n\\s*(?:后续可用操作|Suggested\\s+follow-?ups?)[\\s\\S]{0,400}$/i,"");
+    cleaned=cleaned.replace(/\`\`\`[\\s\\S]*?\`\`\`/g," ").replace(/\`[^\`\\n]+\`/g," ");
     const tail=cleaned.slice(-800);
-    const bm=tail.match(/\\[\\[SUPERVISOR_BLOCKED(?::\\s*([^\\]]+))?\\]\\]/);
+    // Require standalone-line sentinels so inline prose mentioning the tag never false-triggers DONE/BLOCKED
+    const bm=tail.match(/(?:^|\\r?\\n)\\s*\\[\\[SUPERVISOR_BLOCKED(?::\\s*([^\\]]+))?\\]\\]\\s*(?:\\r?\\n|$)/);
     if(bm)return {sentinel:"BLOCKED",sentinelReason:(bm[1]||"").trim()};
-    if(/\\[\\[SUPERVISOR_DONE\\]\\]/.test(tail))return {sentinel:"DONE",sentinelReason:""};
+    if(/(?:^|\\r?\\n)\\s*\\[\\[SUPERVISOR_DONE\\]\\]\\s*(?:\\r?\\n|$)/.test(tail))return {sentinel:"DONE",sentinelReason:""};
     return {sentinel:null,sentinelReason:""};
   };
   const readDraft=(adapter)=>{
@@ -1129,24 +1154,60 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     }
     let quotaExhausted=!1;
     let quotaMessage="";
+    let regionBlocked=!1;
+    let regionMessage="";
+    let hasRetryButton=!1;
     try{
-      const QUOTA_CARD_RE=/reached\\s+your\\s+daily|daily\\s+(?:google\\s+ai\\s+ultra\\s+)?limit|link\\s+(?:an?\\s+)?api\\s+key\\s+to\\s+continue|quota\\s+exceeded|rate\\s+limit\\s+exceeded|每日限额|已达到.{0,24}(?:每日)?限额|关联\\s*API\\s*密钥即可继续|配额已用完|额度已用完|达到使用上限/i;
+      const QUOTA_CARD_RE=/reached\\s+your\\s+daily|daily\\s+(?:google\\s+ai\\s+ultra\\s+)?limit|link\\s+(?:an?\\s+)?api\\s+key\\s+to\\s+continue|quota\\s+exceeded|rate\\s+limit\\s+exceeded|usage\\s+limit\\s+resets?|limit\\s+resets?\\s+at|每日限额|已达到.{0,24}(?:每日)?限额|关联\\s*API\\s*密钥即可继续|配额已用完|额度已用完|达到使用上限|用量限额重置时间/i;
+      const REGION_BLOCK_RE=/您所在的地区目前不支持|所在地区(?:目前)?不支持|当前地区不可用|暂不支持您所在的地区|not\\s+(?:currently\\s+)?(?:supported|available)\\s+in\\s+your\\s+(?:region|country)|user\\s+location\\s+is\\s+not\\s+supported|available-regions/i;
+      if(/\\/docs\\/available-regions(?:[/?#]|$)/i.test(String(location.pathname||""))){
+        regionBlocked=!0;
+        regionMessage="Redirected to /docs/available-regions";
+      }
       const qScope=root||document;
       const qCands=Array.from(qScope.querySelectorAll('[class*="quota"], [class*="limit"], [class*="api-key"], [class*="upsell"], [class*="error"], [class*="banner"], [role="alert"], mat-card, section, div')).filter(el=>isVis(el)&&!el.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, .function-block, .function-results-panel"));
+      let regionEl=null;
       for(let i=qCands.length-1;i>=0;i--){
         const el=qCands[i];
         const ct=String(el.textContent||"").replace(/\\s+/g," ").trim();
-        if(ct.length>=12&&ct.length<=420&&QUOTA_CARD_RE.test(ct)){
-          if(lastBoundary&&!isAfter(el,lastBoundary)&&!el.closest('[role="alert"], [class*="banner"], [class*="quota"]'))continue;
-          quotaExhausted=!0;
-          quotaMessage=ct.slice(0,220);
-          break;
+        if(ct.length>=8&&ct.length<=420){
+          if(!regionBlocked&&REGION_BLOCK_RE.test(ct)){
+            if(!lastBoundary||isAfter(el,lastBoundary)||!!el.closest('[role="alert"], [class*="banner"], [class*="error"]')){
+              regionBlocked=!0;
+              regionEl=el;
+              regionMessage=ct.slice(0,220);
+            }
+          }
+          if(!quotaExhausted&&ct.length>=12&&QUOTA_CARD_RE.test(ct)){
+            if(!lastBoundary||isAfter(el,lastBoundary)||!!el.closest('[role="alert"], [class*="banner"], [class*="quota"]')){
+              quotaExhausted=!0;
+              quotaMessage=ct.slice(0,220);
+            }
+          }
+        }
+        if(quotaExhausted&&regionBlocked)break;
+      }
+      const retryBtns=Array.from(qScope.querySelectorAll("button, [role=button]")).filter(b=>{
+        if(!isVis(b)||b.disabled||b.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, .function-block, .function-results-panel"))return!1;
+        if(lastBoundary&&!isAfter(b,lastBoundary))return!1;
+        const lbl=String((b.getAttribute&&b.getAttribute("aria-label"))||b.textContent||"").replace(/\\s+/g," ").trim();
+        return /^(?:retry|try\\s+again|重试|再试一次)$/i.test(lbl);
+      });
+      hasRetryButton=retryBtns.length>0;
+      // Ignore historical region-block cards from earlier turns once a newer turn exists after them
+      if(regionBlocked&&regionEl&&!hasRetryButton&&!/\\/docs\\/available-regions(?:[/?#]|$)/i.test(String(location.pathname||""))){
+        const allT=collectTurns(root,mode,2).allTurnNodes||[];
+        const lastTN=allT.length?allT[allT.length-1]:null;
+        if(lastTN&&lastTN!==regionEl&&!lastTN.contains(regionEl)&&isAfter(lastTN,regionEl)){
+          regionBlocked=!1;
+          regionMessage="";
         }
       }
     }catch{}
     let state="idle";
     if(runningExecCards>0||loadingPanels>0||(window.__mcpExecPending||0)>0)state="tool_running";
     else if(busy)state="generating";
+    else if(regionBlocked)state="region_blocked";
     else if(quotaExhausted)state="quota_exhausted";
     else if(envVarRequired)state="env_var_required";
     else if(pendingInsertButtons>0||composerHasResult)state="waiting_insert";
@@ -1165,7 +1226,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const {totalTurnNodes,recentTurns,allTurnNodes}=collectTurns(root,mode,maxTurns);
     const turnCount=Math.max(totalTurnNodes,resultCount);
     const serverTok=readServerTokenUsage(mode,turnCount);
-    const uiModelInfo=readUiSelectedModel();
+    const uiModelInfo=readUiSelectedModel(mode);
     const ctxStats=collectContextStats(allTurnNodes,!!(opts&&opts.includeContextText));
     const CONTEXT_LIMIT_TOKENS=400000;
     const contextTokens=serverTok?serverTok.contextTokens:null;
@@ -1216,6 +1277,11 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       contextRpcStale:serverTok?!!serverTok.contextRpcStale:!1,
       uiSelectedModel:uiModelInfo.uiSelectedModel,
       uiSelectedModelTs:uiModelInfo.uiSelectedModelTs,
+      liveDomModelLabel:uiModelInfo.liveDomModelLabel||"",
+      modelDowngraded:!!uiModelInfo.modelDowngraded,
+      regionBlocked,
+      regionMessage,
+      hasRetryButton,
       contextLimitTokens:CONTEXT_LIMIT_TOKENS,
       contextHighRisk,
       contextTextChars:ctxStats.contextTextChars,
@@ -1987,7 +2053,8 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       }
       const draft=readDraft(adapter);
       const chipList=typeof ve<"u"&&ve&&Array.isArray(ve.chips)?ve.chips:[];
-      const hasRes=draft.includes("<function_result")||chipList.some(c=>c&&(c.source==="tool-result"||String(c.text||"").includes("<function_result")));
+      const _hasResFn=(window.__mcpWatchdog&&typeof window.__mcpWatchdog.hasStructuredToolResult==="function")?window.__mcpWatchdog.hasStructuredToolResult:(s)=>String(s||"").includes("<function_result");
+      const hasRes=_hasResFn(draft)||chipList.some(c=>c&&(c.source==="tool-result"||_hasResFn(c.text)));
       if(hasRes&&adapter&&typeof adapter.submitForm==="function"){
         try{if(typeof Qn==="function"&&Qn()&&typeof od==="function")od();}catch{}
         const subOk=await adapter.submitForm({submissionKind:"auto",canProceed:()=>!0})!==!1;
@@ -2008,11 +2075,37 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         }
         return {ok:!0,rescueAction:"batch_inserted_results",count:insBtns.length,submitted:subOk};
       }
+      const retryBtns=Array.from(root.querySelectorAll("button, [role=button]")).filter(b=>{
+        if(!b.isConnected||!isVis(b)||b.disabled||b.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, .function-block, .function-results-panel"))return!1;
+        if(lastBoundary&&!isAfter(b,lastBoundary))return!1;
+        const lbl=String((b.getAttribute&&b.getAttribute("aria-label"))||b.textContent||"").replace(/\\s+/g," ").trim();
+        return /^(?:retry|try\\s+again|重试|再试一次)$/i.test(lbl);
+      });
+      if(retryBtns.length>0){
+        const rb=retryBtns[retryBtns.length-1];
+        rb.click();
+        return {ok:!0,rescueAction:"clicked_retry_button",count:1};
+      }
       if(window.__mcpWatchdog&&typeof window.__mcpWatchdog.tick==="function"){
         await window.__mcpWatchdog.tick();
         return {ok:!0,rescueAction:"watchdog_tick"};
       }
       return {ok:!0,rescueAction:"noop"};
+    }
+    if(sub==="retry_error"){
+      const root=getChatRoot();
+      const {lastBoundary}=getLastBoundary(root);
+      const retryBtns=Array.from(root.querySelectorAll("button, [role=button]")).filter(b=>{
+        if(!b.isConnected||!isVis(b)||b.disabled||b.closest("#mcp-button-wrapper, #mcp-popover-container, .mcp-sidebar, .function-block, .function-results-panel"))return!1;
+        if(lastBoundary&&!isAfter(b,lastBoundary))return!1;
+        const lbl=String((b.getAttribute&&b.getAttribute("aria-label"))||b.textContent||"").replace(/\\s+/g," ").trim();
+        return /^(?:retry|try\\s+again|重试|再试一次)$/i.test(lbl);
+      });
+      if(retryBtns.length>0){
+        retryBtns[retryBtns.length-1].click();
+        return {ok:!0,action:"retry_error",clicked:!0};
+      }
+      return {ok:!1,action:"retry_error",error:"retry_button_not_found"};
     }
     return {ok:!1,error:"unknown_intervene_action:"+sub};
   }
@@ -2648,17 +2741,40 @@ if (bgCode) {
             await postSupAck({ requestId: reqId, ok: false, error: "disallowed_worker_url" });
             return;
           }
+          const prevUrl = String(tabInfo.url || "");
           await chrome.tabs.update(tabId, { url: nextUrl });
           const loaded = await waitTabComplete(tabId, 12000);
+          let verifiedReset = true;
+          let finalUrl = (loaded && loaded.url) || nextUrl;
+          let finalTurns = 0;
+          if (tabInfo.site === "Gemini") {
+            await new Promise((r) => setTimeout(r, 650));
+            const chk = await sendTabMsgTimeout(tabId, {
+              type: "supervisor:cmd",
+              expectResponse: true,
+              action: "inspect",
+              payload: { summaryOnly: true },
+            }, 4000).catch(() => null);
+            if (chk && chk.ok) {
+              finalUrl = String(chk.url || finalUrl);
+              finalTurns = Number(chk.turnCount || 0);
+              const bouncedOld = prevUrl && /\\/app\\/[^/?#]+/i.test(prevUrl) && finalUrl === prevUrl;
+              if (bouncedOld || finalTurns > 0) {
+                verifiedReset = false;
+              }
+            }
+          }
           scheduleTabSync();
           await postSupAck({
             requestId: reqId,
             ok: true,
             tabId,
-            url: (loaded && loaded.url) || nextUrl,
+            url: finalUrl,
             title: (loaded && loaded.title) || "",
             status: (loaded && loaded.status) || "loading",
-            inPlaceReset: true,
+            inPlaceReset: verifiedReset,
+            verifiedReset,
+            turnCountAfter: finalTurns,
           });
           return;
         }

@@ -341,7 +341,49 @@ def main() -> int:
             res23 = mon.intercept_mission_done()
             assert res23 is not None and res23[0] == "direct_mission_done_verified" and res23[1] == 0, res23
 
-    print("ALL WATCH WORKER TESTS PASSED (23/23)!")
+    # 24. Region blocked -> immediate anomaly in evaluate_snapshot
+    ev24, code24, diag24, _ = _eval({"ok": True, "mcpConnected": True, "state": "region_blocked", "regionBlocked": True, "regionMessage": "您所在的地区目前不支持"})
+    assert ev24 == "region_blocked" and code24 == 2 and diag24 == "region_blocked"
+
+    # 25. _collect_new_wake_errors suppresses transient tool error already self-healed by later ok call
+    seen0, errs0 = ww._collect_new_wake_errors({"recentCalls": []}, None)
+    seen1, errs1 = ww._collect_new_wake_errors(
+        {
+            "recentCalls": [
+                {"ts": "2026-12-17T10:00:00Z", "tool": "observe_jobs", "status": "rpc_error", "error": "invalid arguments for tool"},
+                {"ts": "2026-12-17T10:00:35Z", "tool": "observe_jobs", "status": "ok", "error": ""},
+            ]
+        },
+        seen0,
+    )
+    assert errs0 == [] and errs1 == [], f"Self-healed error should not wake host: {errs1}"
+    _, errs2 = ww._collect_new_wake_errors(
+        {
+            "recentCalls": [
+                {"ts": "2026-12-17T10:01:00Z", "tool": "run_shell", "status": "rpc_error", "error": "invalid arguments for tool"},
+            ]
+        },
+        seen1,
+    )
+    assert len(errs2) == 1 and errs2[0]["tool"] == "run_shell"
+
+    # 26. oom_high_risk transient idle flicker (<15s) is debounced; settled idle (>=15s) wakes
+    ev_o1, code_o1, _, _ = _eval(
+        {"ok": True, "mcpConnected": True, "state": "idle", "oomRisk": "high", "turnCount": 97},
+        now=1005.0,
+        idle_since=1000.0,
+        settle_grace_sec=25.0,
+    )
+    assert ev_o1 is None and code_o1 is None, (ev_o1, code_o1)
+    ev_o2, code_o2, _, _ = _eval(
+        {"ok": True, "mcpConnected": True, "state": "idle", "oomRisk": "high", "turnCount": 97},
+        now=1020.0,
+        idle_since=1000.0,
+        settle_grace_sec=25.0,
+    )
+    assert ev_o2 == "oom_high_risk" and code_o2 == 2, (ev_o2, code_o2)
+
+    print("ALL WATCH WORKER TESTS PASSED (26/26)!")
     return 0
 
 

@@ -88,6 +88,7 @@ if ($RunTests) {
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_quota_policy.py'))
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_quota_optimization.py'))
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_token_ledger.py'))
+  Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_clash_region_failover.py'))
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_channel_pool.py'))
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_cdp_observer.py'))
   Invoke-Checked 'python' @((Join-Path $RepoRoot 'tests\test_openai_compat_adapter.py'))

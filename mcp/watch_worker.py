@@ -36,6 +36,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import clash_region_failover  # noqa: E402
 import governance_probe as gprobe  # noqa: E402
 import governance_store as gs  # noqa: E402
 import governance_verifier as gver  # noqa: E402
@@ -43,6 +44,7 @@ import mode_state  # noqa: E402
 import supervisor_mcp as sup  # noqa: E402
 
 IMMEDIATE_ANOMALIES = {
+    "region_blocked",
     "stalled_after_submit",
     "needs_rescue",
     "stalled",
@@ -90,15 +92,93 @@ def _error_fingerprint(call: dict[str, Any]) -> str:
 def _collect_new_wake_errors(
     telem: dict[str, Any], seen: set[str] | None
 ) -> tuple[set[str], list[dict[str, Any]]]:
-    """Initialize seen errors on the first poll; afterwards return only newly observed errors."""
+    """Initialize seen errors on the first poll; afterwards return only newly observed unhealed errors.
+
+    If a subsequent call to the same tool in `recentCalls` already succeeded (`status == 'ok'`),
+    treat the earlier error as self-healed and suppress noisy host wakes.
+    """
     recent = telem.get("recentCalls")
     calls = [c for c in recent if isinstance(c, dict)] if isinstance(recent, list) else []
     errors = [c for c in calls if _is_wakeworthy_tool_error(c)]
     fingerprints = {_error_fingerprint(c) for c in errors}
     if seen is None:
         return fingerprints, []
-    new_errors = [c for c in errors if _error_fingerprint(c) not in seen]
+
+    last_ok_idx_by_tool: dict[str, int] = {}
+    for idx, c in enumerate(calls):
+        if str(c.get("status") or "").strip().lower() == "ok":
+            tname = str(c.get("tool") or "").strip()
+            if tname:
+                last_ok_idx_by_tool[tname] = idx
+
+    new_errors: list[dict[str, Any]] = []
+    for idx, c in enumerate(calls):
+        if not _is_wakeworthy_tool_error(c):
+            continue
+        fp = _error_fingerprint(c)
+        if fp in seen:
+            continue
+        tname = str(c.get("tool") or "").strip()
+        if tname and last_ok_idx_by_tool.get(tname, -1) > idx:
+            continue
+        new_errors.append(c)
     return seen | fingerprints, new_errors
+
+
+def _attempt_region_failover(
+    tab_id: int,
+    snap: dict[str, Any],
+    failover_state: dict[str, Any],
+) -> tuple[bool, str]:
+    """Autonomous Clash node failover + inline Retry/Reload when AI Studio/Gemini hits a region block."""
+    now = time.time()
+    recent_ts = [t for t in failover_state.get("timestamps", []) if now - t < 600.0]
+    failover_state["timestamps"] = recent_ts
+    if len(recent_ts) >= 3:
+        return False, "Clash region failover rate-limit reached (3 switches in 10m); manual node selection needed."
+    if recent_ts and (now - recent_ts[-1]) < 15.0:
+        return True, "Clash region failover cooldown (waiting for new route to settle)."
+
+    res = clash_region_failover.failover_for_aistudio()
+    recent_ts.append(now)
+    failover_state["timestamps"] = recent_ts
+    if not res.get("ok") or not res.get("switched"):
+        err = res.get("error") or res
+        return False, f"Clash region failover failed ({err}); switch node manually."
+
+    prev_n = res.get("previousNode") or "?"
+    new_n = res.get("selectedNode") or "?"
+    d_ms = res.get("delayMs")
+    time.sleep(2.0)
+
+    url_s = str(snap.get("url") or "")
+    need_reload = "/docs/available-regions" in url_s.lower()
+    retry_detail = ""
+    if not need_reload:
+        try:
+            rr = sup._rpc(
+                "intervene",
+                tab_id=tab_id,
+                payload={"interveneAction": "retry_error"},
+                timeout_sec=15.0,
+            )
+            if rr.get("ok") and rr.get("clicked"):
+                retry_detail = "clicked Retry button"
+            else:
+                need_reload = True
+        except Exception:
+            need_reload = True
+
+    if need_reload:
+        try:
+            sup._rpc("reload_worker", tab_id=tab_id, payload={}, timeout_sec=20.0)
+            retry_detail = "reloaded worker tab"
+        except Exception as exc:
+            retry_detail = f"reload_failed:{exc}"
+
+    msg = f"[clash-failover] tab={tab_id} switched {prev_n} -> {new_n} ({d_ms}ms) and {retry_detail}"
+    print(msg, file=sys.stderr, flush=True)
+    return True, msg
 
 
 def _format_new_error_action(new_errors: list[dict[str, Any]]) -> str:
@@ -180,7 +260,12 @@ def evaluate_snapshot(
         return (None, None, diag, rec)
 
     # Idle (healthy_idle, context_limit_200k, or oom_high_risk without DONE sentinel)
-    if diag in ("context_limit_200k", "oom_high_risk"):
+    if diag == "context_limit_200k":
+        return (diag, 2, diag, rec)
+    if diag == "oom_high_risk":
+        # Debounce transient 1-2s idle flicker during passive tab reloads / tool gaps before waking host
+        if idle_since is not None and (now - idle_since) < min(15.0, settle_grace_sec):
+            return (None, None, diag, rec)
         return (diag, 2, diag, rec)
 
     if idle_since is not None:
@@ -748,6 +833,7 @@ def run_watcher(
     new_error_calls: list[dict[str, Any]] = []
     last_auto_rescue_at = 0.0
     auto_rescue_attempts = 0
+    region_failover_state: dict[str, Any] = {"timestamps": []}
     # Single-worker mode runs tamper/drift probes only; sub-task DONE does NOT trigger full mission gate
     gov_mon = GovernanceMonitor(
         mission_id=mission_id,
@@ -808,6 +894,15 @@ def run_watcher(
             gov_hit = gov_mon.maybe_probe(polls, busy_running_tools=busy_tools)
             if gov_hit is not None:
                 event, code, diag, rec = gov_hit
+
+        if event == "region_blocked":
+            ok_rf, rf_msg = _attempt_region_failover(tab_id, snap, region_failover_state)
+            if ok_rf:
+                event, code = None, None
+                idle_since = None
+                last_progress_at = time.time()
+            else:
+                rec = f"{rec} {rf_msg}"
 
         if event != "needs_rescue":
             auto_rescue_attempts = 0
@@ -931,6 +1026,7 @@ def run_direct_pair_watcher(
     polls = 0
     seen_error_keys: set[str] | None = None
     new_error_calls: list[dict[str, Any]] = []
+    region_failover_state: dict[str, Any] = {"timestamps": []}
     gov_mon = GovernanceMonitor(
         mission_id=mission_id,
         probe_every_polls=governance_probe_polls,
@@ -1009,6 +1105,16 @@ def run_direct_pair_watcher(
             director_unresponsive_streak=d_unresponsive,
             build_quota_exhausted_at=str(mstate.get("buildQuotaExhaustedAt") or ""),
         )
+
+        if event in ("worker_region_blocked", "director_region_blocked"):
+            rb_tid = worker_tab_id if event == "worker_region_blocked" else director_tab_id
+            rb_snap = w_snap if event == "worker_region_blocked" else d_snap
+            ok_rf, rf_msg = _attempt_region_failover(rb_tid, rb_snap, region_failover_state)
+            if ok_rf:
+                event, code = None, None
+                both_idle_since = None
+            else:
+                rec = f"{rec} {rf_msg}"
 
         if event is None and code is None and new_error_calls:
             event, code, primary_diag = "mcp_tool_error", 2, "mcp_tool_error"
