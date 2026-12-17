@@ -79,7 +79,10 @@ async function runNetTapVmTests() {
     clearTimeout: () => {},
     addEventListener(ev, fn) { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
     dispatchEvent(ev) {
-      if (ev.type === 'mcp-net-event') emittedEvents.push(ev.detail);
+      if (ev.type === 'mcp-net-event') {
+        const parsed = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail;
+        emittedEvents.push(parsed);
+      }
       for (const fn of (listeners.get(ev.type) || [])) fn(ev);
     },
     fetch: (...args) => nextFetchImpl(...args),
@@ -226,6 +229,24 @@ function runPlanB5DetectorTests() {
 
   const d3 = ctx.__detect(makePre('print("just normal python code, not a tool call")'));
   assert.equal(d3, null, 'Normal code block must not false-positive');
+
+  // Verify _hasStructuredToolResult does NOT false-positive on MCP instructions prose mentioning <function_result>
+  const hStart = PATCH_SRC.indexOf('const _hasStructuredToolResult=(txt)=>{');
+  const hEnd = PATCH_SRC.indexOf('};', hStart) + 2;
+  assert.ok(hStart !== -1 && hEnd > hStart, 'Could not locate _hasStructuredToolResult');
+  const hCode = vm.runInNewContext('`' + PATCH_SRC.slice(hStart, hEnd) + '`');
+  const hCtx = {};
+  vm.runInNewContext(hCode + '; globalThis.__hasRes = _hasStructuredToolResult;', hCtx);
+  assert.equal(
+    hCtx.__hasRes('WEBCODEX RULES: tool call emits {"type":"function_call_start"} and returns <function_result> payload.'),
+    false,
+    'MCP instructions prose must NOT trigger composerHasResult',
+  );
+  assert.equal(
+    hCtx.__hasRes('<function_result call_id="1">{"ok":true}</function_result>'),
+    true,
+    'Real structured tool result must trigger composerHasResult',
+  );
 }
 
 // 4. Verify patch_extension.mjs refuses to pollute .supervisor-backups with an already-patched bundle

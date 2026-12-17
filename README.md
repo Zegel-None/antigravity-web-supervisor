@@ -144,7 +144,7 @@ python scripts/enable_direct_mcp.py --config "$env:LOCALAPPDATA\mcp-superassista
    ```
    - 期间消耗 **0 LLM Token**；
    - 退出码 `0`：任务完成（`[[SUPERVISOR_DONE]]`）；
-   - 退出码 `2`：遇到 429 限额、卡死、200K 需换窗、新工具报错或治理拦截，立即唤醒宿主处理；
+   - 退出码 `2`：遇到 429 限额、卡死、400K 需换窗、新工具报错或治理拦截，立即唤醒宿主处理；
    - 退出码 `3`：达到 `--max-minutes` 正常心跳汇报，抽检无异常后重新挂载即可。
 
 ### 场景 2：宿主主导模式（`host`）与 `/web-orch` 物理编排锁
@@ -241,7 +241,7 @@ web_intervene({ "action": "clear_cooldown", "slot_id": "slot-worker-tab-202" })
 | :--- | :--- | :--- |
 | `web_list_workers` | Host / Browser（仅见已绑定槽位） | 枚举标签页实时状态、协议级网络流信号、精确 `contextTokens`、诊断建议；Host 额外可见 `poolSummary` 与 `cdpStatus` |
 | `web_dispatch_task` | Host / Browser（强制 async、禁本地附件） | 派发任务，支持文件/图片原生附件、Gemini 原生工具、思考档位与新鲜会话自动注入 `[GOVERNANCE_ANCHOR]` |
-| `web_supervise_worker` | Host / Browser（仅限已绑定槽位） | 非阻塞读取工位快照、协议级网络信号、200K 风险、限额状态与近期工具遥测 |
+| `web_supervise_worker` | Host / Browser（仅限已绑定槽位） | 非阻塞读取工位快照、协议级网络信号、400K 风险、限额状态与近期工具遥测 |
 | `web_wait_until_settled` | **Host-Only**（防双网页死锁） | 分片等待完成（≤140s），接入协议级流完成/429/CDP 崩溃秒退；长任务建议改用 `watch_worker.py` |
 | `web_intervene` | 精细分级 | 共有：`nudge`/`rescue`/`stop`/`reload`/`new_session`/`select_model`/`start_research`/`dismiss_alert`/`get_mode`；<br>**Host-Only**：`set_mode`/`new_app`/`reload_extension`/`focus`/`pool_status`/`register_slot`/`remove_slot`/`clear_cooldown`/`read_full_reply`/`cdp_status` |
 | `web_governance` | 精细分级 | 浏览器仅限：`get_status`/`claim_done`/`submit_cr`/`rebut_alert`；<br>**Host-Only**：`init_mission`/`validate_draft`/`install_hooks`/`relock_protected`/`run_probe`/`run_verifier`/`run_check`/`approve_cr`/`render_status`/`kpi_report` |

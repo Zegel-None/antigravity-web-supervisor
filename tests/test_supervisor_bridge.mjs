@@ -703,10 +703,10 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(refreshXhr._hdrs.Authorization, 'SAPISIDHASH FRESH_TOKEN', 'Refresh must use freshest Authorization header');
   refreshXhr.status = 200;
   refreshXhr.readyState = 4;
-  refreshXhr.responseText = '[null,[[[[[null,"t55"]],"model"],null,55,1,"models/gemini-4-hydrogen",null,["25000","3200","180500"],"CA175"]]]';
+  refreshXhr.responseText = '[null,[[[[[null,"t55"]],"model"],null,55,1,"models/gemini-4-hydrogen",null,["25000","3200","380500"],"CA175"]]]';
   refreshXhr._h.load.call(refreshXhr);
   parsed = JSON.parse(docEl.dataset.mcpTokenUsage);
-  assert.equal(parsed.promptTokens, 205500);
+  assert.equal(parsed.promptTokens, 405500);
   assert.equal(parsed.stale, false);
 
   // 2b) On mcp-token-tap-reset (in-app '+' new_chat), stale lastHistoryReq & stream model are cleared
@@ -718,7 +718,7 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   docEl.dataset.mcpTokenUsage = JSON.stringify(parsed);
   docEl.dataset.mcpStreamModel = JSON.stringify({ model: 'models/gemini-4-carbon', appletId: '96f9ea4b-bad0-4d6e-a2f2-aea4fb33118c', ts: Date.now() });
 
-  // 3) Verify inspectNow reads exact server tokens (uncached+cached=205500) and flags contextHighRisk >= 200K
+  // 3) Verify inspectNow reads exact server tokens (uncached+cached=405500) and flags contextHighRisk >= 400K
   const t1 = new MockEl('div', { class: 'chat-turn-container model' }, 'Done');
   const root = new MockEl('div', { id: 'root' }, '', [t1]);
   const sb = {
@@ -732,12 +732,12 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   vm.createContext(sb);
   vm.runInContext(fnSource, sb);
   const snap = await sb.__testHandle('inspect', { includeContextText: true });
-  assert.equal(snap.contextTokens, 205500);
+  assert.equal(snap.contextTokens, 405500);
   assert.equal(snap.contextUncachedTokens, 25000);
-  assert.equal(snap.contextCachedTokens, 180500);
+  assert.equal(snap.contextCachedTokens, 380500);
   assert.equal(snap.contextTokenSource, 'aistudio_server_rpc');
   assert.equal(snap.contextHighRisk, true);
-  assert.equal(snap.contextLimitTokens, 200000);
+  assert.equal(snap.contextLimitTokens, 400000);
   assert.ok(snap.contextTextChars > 0);
   assert.ok(snap.contextTextHash.length > 0);
   assert.equal(snap.contextText, 'Done');

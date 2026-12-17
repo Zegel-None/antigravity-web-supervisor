@@ -97,25 +97,25 @@ def main() -> int:
     ev4, code4, _, _ = _eval({"ok": False, "error": "timeout"}, unresponsive_streak=2)
     assert ev4 == "tab_or_bridge_offline" and code4 == 2, (ev4, code4)
 
-    # 9. Idle >= 200K contextTokens -> exit 2 (context_limit_200k)
+    # 9. Idle >= 400K contextTokens -> exit 2 (context_limit_200k)
     ev5, code5, diag5, rec5 = _eval({
         "ok": True,
         "mcpConnected": True,
         "state": "idle",
-        "contextTokens": 205000,
+        "contextTokens": 405000,
         "contextTokenSource": "aistudio_server_rpc",
         "contextHighRisk": True,
         "oomRisk": "low",
     })
     assert ev5 == "context_limit_200k" and code5 == 2 and "HANDOFF.md" in rec5, (ev5, code5, diag5, rec5)
 
-    # 10. DONE sentinel + >= 200K contextTokens -> exit 0 (done_context_200k_warning)
+    # 10. DONE sentinel + >= 400K contextTokens -> exit 0 (done_context_200k_warning)
     ev6, code6, diag6, rec6 = _eval({
         "ok": True,
         "mcpConnected": True,
         "state": "idle",
         "sentinel": "DONE",
-        "contextTokens": 210000,
+        "contextTokens": 410000,
         "contextTokenSource": "local_tiktoken_o200k",
         "contextHighRisk": True,
         "oomRisk": "low",
@@ -142,10 +142,26 @@ def main() -> int:
     )
     assert ev12 is None and code12 is None and d12 == "waiting_for_peer" and w12 == "working", (ev12, code12, d12, w12)
 
-    # 13. Direct-pair: Build hits 200K idle -> wake host immediately (exit 2)
+    # 12b. Direct-pair: fresh 0-turn Build tab after new-chat showing 'stalled' while Director researches -> NO worker_stalled hot-loop!
+    ev12b, code12b, d12b, w12b, _, _ = ww.evaluate_direct_pair(
+        {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "tool_running", "busy": True, "turnCount": 19},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "stalled", "busy": False, "turnCount": 0, "watchdog": {"lastEvent": "new-chat", "idleNotified": True}},
+        {"consecutiveTailErrors": 0, "lastToolCallAgeSec": 10},
+        now=1000.0,
+        both_idle_since=None,
+        both_idle_sec=180.0,
+        worker_last_progress_at=300.0,
+        director_last_progress_at=995.0,
+        frozen_generating_sec=480.0,
+        worker_unresponsive_streak=0,
+        director_unresponsive_streak=0,
+    )
+    assert ev12b is None and code12b is None and w12b in ("healthy_idle", "waiting_for_peer"), (ev12b, code12b, d12b, w12b)
+
+    # 13. Direct-pair: Build hits 400K idle -> wake host immediately (exit 2)
     ev13, code13, _, w13, _, rec13 = ww.evaluate_direct_pair(
         {"ok": True, "mcpConnected": True, "channelMode": "gemini", "state": "idle", "busy": False},
-        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False, "contextTokens": 204000, "contextHighRisk": True, "contextTokenSource": "aistudio_server_rpc"},
+        {"ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "busy": False, "contextTokens": 404000, "contextHighRisk": True, "contextTokenSource": "aistudio_server_rpc"},
         {"consecutiveTailErrors": 0},
         now=1000.0,
         both_idle_since=990.0,

@@ -1,6 +1,6 @@
 ---
 name: web-supervisor
-description: Unified dual-mode web orchestration skill for any local MCP host (DSH, Antigravity, Codex) managing Google AI Studio Build and Google Gemini Web via web-supervisor MCP. Use when starting hands-free direct hosting (Gemini director + Build worker), switching between direct and host-led modes without restarts, rotating 200K sessions via HANDOFF.md, switching models, or recovering broken browser MCP channels.
+description: Unified dual-mode web orchestration skill for any local MCP host (DSH, Antigravity, Codex) managing Google AI Studio Build and Google Gemini Web via web-supervisor MCP. Use when starting hands-free direct hosting (Gemini director + Build worker), switching between direct and host-led modes without restarts, rotating 400K sessions via HANDOFF.md, switching models, or recovering broken browser MCP channels.
 ---
 
 # Web Supervisor (Unified Dual-Mode)
@@ -63,7 +63,7 @@ The user discusses design / runs Deep Research directly in Gemini Web until the 
    - Send ONE message via `web_dispatch_task(tab_id=<G>, inject_instructions="always", wait_mode="async")` telling Gemini:
      - Use browser-prefixed tools `web-supervisor.web_list_workers`, `web-supervisor.web_dispatch_task(..., wait_mode="async")`, `web-supervisor.web_supervise_worker`, `web-supervisor.web_intervene`.
      - Operate only the bound Build tab `<B>` and Gemini tab `<G>`; never call `new_app`.
-     - When Build or Gemini nears 200K tokens, write/update `HANDOFF.md` first, then rotate via `new_session`.
+     - When Build or Gemini nears 400K tokens, write/update `HANDOFF.md` first, then rotate via `new_session`.
      - When the entire mission is verified complete, end your final summary with plain text `[[SUPERVISOR_DONE]]`; if human approval is required, end with `[[SUPERVISOR_BLOCKED: brief reason]]`.
    - Do NOT relay technical messages between Gemini and Build after bootstrap.
 3. **Arm 0-Token Dual-Tab Watcher**:
@@ -77,7 +77,7 @@ The user discusses design / runs Deep Research directly in Gemini Web until the 
    - **Painless recovery first**: `rescue` stuck tool cards/inserts → `nudge` silent side on `direct_pair_both_idle` or `stalled_after_submit` → `reload` crashed single tab.
    - **Single-worker auto-rescue** (paused-director / Build-only watch): arm `watch_worker.py --tab-id <B> --max-minutes 60 --auto-rescue`; it automatically calls rescue for pending result inserts only while `composerDraftLen == 0`, and still exits `2` after 3 consecutive unsuccessful attempts or any other anomaly.
    - **Proxy/Extension recovery** (only after confirming BOTH tabs have `runningExecCards == 0` and `busy == false`): restart the 3006 proxy process tree or call `web_intervene(action="reload_extension")`, wait ~10s for SSE reconnect, verify `web_list_workers`, and re-arm watcher.
-   - **Proactive 200K Rotation** (`worker_context_limit_200k` / `director_context_limit_200k`): dispatch a concise directive to Gemini to update `HANDOFF.md` and rotate via `web_intervene(action="new_session")` (same-App `+` on Build, fresh chat on Gemini), verify the new session model, and re-arm watcher.
+   - **Proactive 400K Rotation** (`worker_context_limit_200k` / `director_context_limit_200k`): dispatch a concise directive to Gemini to update `HANDOFF.md` and rotate via `web_intervene(action="new_session")` (same-App `+` on Build, fresh chat on Gemini), verify the new session model, and re-arm watcher.
    - **16:00 Daily Quota Reset Failback** (`build_quota_reset_ready`): once local time passes 16:00 UTC+8 after a Build quota exhaustion, reload/rotate the Build tab, clear `build_quota_exhausted_at=""` via `set_mode`, tell Gemini Build is back online, and re-arm watcher.
    - **MCP/tool error wakeup** (`mcp_tool_error` / `newErrorCalls`): new `rpc_error` or MCP/schema/tool-invocation errors wake the host with the failing call details. Inspect before assuming the model self-healed: remind the caller of the accepted input schema if the model passed a bad field, or fix the tool if the error is a real defect; then re-arm.
    - **Hard-Stop Escalation to User** (stop immediately and report clearly):
@@ -121,7 +121,7 @@ These are role-preserving failovers. A healthy side must not sit idle just becau
    ```
 2. **One Project = One AI Studio App**:
    - For a brand-new project only, use `web_intervene(tab_id=<B>, action="new_app")` once and set `web_build_instructions(action="set_project", ...)`.
-   - For same-project context rotation (at 200K tokens or high OOM), ALWAYS write/update `HANDOFF.md` first, then call `web_intervene(tab_id=<B>, action="new_session")` (in-app `+` button, zero `CreateApplet 429`).
+   - For same-project context rotation (at 400K tokens or high OOM), ALWAYS write/update `HANDOFF.md` first, then call `web_intervene(tab_id=<B>, action="new_session")` (in-app `+` button, zero `CreateApplet 429`).
 3. **Dispatch & Watch (0-Token)**:
    - Dispatch front-loaded Spec Packets to Build (`wait_mode="async"`), then launch single-worker watcher:
      ```powershell
@@ -141,7 +141,7 @@ When a long mission has a JSON contract (e.g. `<REPO_ROOT>/config/missions/*.con
 1. **Compile Draft, Lock Baseline & Install 0ms Hooks**:
    - At the end of Stage 1 planning, use `governance_cli.py draft-prompt` to have Gemini emit a `contract.json` draft, lint it via `web_governance(action="validate_draft", contract_path=...)`, then lock via `web_governance(action="init_mission", contract_path=...)` (auto-binds `missionId` in `supervisor-mode.json`). Optionally run `web_governance(action="install_hooks")` for a git `pre-push` guard.
    - Run `watch_worker.py --mode direct --governance-auto-nudge ...` (or `--governance-shadow` for initial calibration). Every ~60s (`--governance-probe-polls 4`) it runs `governance_probe.py` at 0 LLM tokens, tracking tamper hashes, `budget` (`hyper_focus`), `dependsOn` (`sequence_drift`), and browser shorthand sentinels (`[[GOV_CLAIM_DONE: ...]]`, `[[GOV_REBUT: ...]]`, `[[GOV_CR_T1: ...]]`).
-   - Fresh/rotated sessions (`turnCount == 0` or `inject_instructions="always"`) and `web_build_instructions(action="set_project")` automatically receive the compact `GOVERNANCE_ANCHOR` so 200K rotations never lose contract context.
+   - Fresh/rotated sessions (`turnCount == 0` or `inject_instructions="always"`) and `web_build_instructions(action="set_project")` automatically receive the compact `GOVERNANCE_ANCHOR` so 400K rotations never lose contract context.
 2. **Evidence-Driven Completion (0-Token Auto-Nudge & Metric Gates)**:
    - Director can only mark items `SELF_REPORTED_DONE` (`web_governance(action="claim_done", ...)` or `[[GOV_CLAIM_DONE: ...]]`). Only `governance_verifier.py` (`E3` receipt via `cmd`, `http`, or `metric_json` baseline regression gates) promotes items to `VERIFIED` / `GATE_PASSED`.
    - Heavy GPU benchmarks (`mode="wrapped_runner"`) run once via `web_governance(action="run_check", check_id=...)` so DONE verification reuses the matching `worktreeFingerprint` receipt without double-running GPU.

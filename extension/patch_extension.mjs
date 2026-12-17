@@ -217,8 +217,15 @@ const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
   const STOP_RE=/\\bstop\\b|cancel\\s*generat|停止|中止/i;
   const TOOL_NAME_RE=/^(?:webcodex\\.[a-z0-9_]+|browser_[a-z0-9_]+|get_tool_schema|tool_lookup)$/;
   const SEND_SEL='button.send-button, ms-run-button button, button[aria-label*="Send" i], button[aria-label*="Run" i], button[aria-label*="Build" i], button[aria-label*="Submit" i], button[aria-label*="发送" i], button[aria-label*="提交" i], button[aria-label*="运行" i], button[type="submit"]';
-  const TITLE_PREFIX="[⚠ MCP已停] ";
+  const TITLE_PREFIX="[⚠ 空闲5m] ";
   const IDLE_ALERT_MS=5*60*1e3;
+  const _hasStructuredToolResult=(txt)=>{
+    const s=String(txt||"");
+    if(!s.includes("<function_result"))return!1;
+    if(/<function_result\\s+[^>]*call_id\\s*=/i.test(s))return!0;
+    if(s.includes('"function_call_start"')||s.includes("WEBCODEX RULES")||s.includes("UNIVERSAL_ENGINEERING_RULES")||s.includes("Available tools"))return!1;
+    return /<function_result\\b[^>]*>[\\s\\S]{1,}/i.test(s);
+  };
   const SS_KEY="mcp_wd_rescued_v3";
   const firstSeen=new WeakMap();
   const firstSeenInsert=new WeakMap();
@@ -304,6 +311,16 @@ const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
       }
     }catch{}
     console.warn("[MCP Watchdog] Plan B-4: session idle > 5m with no pending actions; alert shown");
+  };
+
+  const resetSession=(reason="new-chat")=>{
+    lastActivityAt=Date.now();
+    lastEvent=reason;
+    hasSessionActivity=!1;
+    consecutiveFormatNudges=0;
+    stuckSig="";
+    stuckSince=0;
+    if(idleNotified){idleNotified=!1;removeBanner();}
   };
 
   const markActivity=(reason="activity")=>{
@@ -622,10 +639,10 @@ const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
         }
       }
 
-      // Plan B-3: Rescue <function_result> stuck in composer / chip bar
+      // Plan B-3: Rescue <function_result> stuck in composer / chip bar (exclude MCP instructions text/chips)
       const comp=readComposerInfo();
       if(autoState.autoSubmit){
-        const hasResult=comp.hasToolResultChip||comp.text.includes("<function_result");
+        const hasResult=comp.hasToolResultChip||_hasStructuredToolResult(comp.text);
         if(hasResult&&comp.input){
           const root=typeof __mcpGetAIStudioComposerRoot==="function"&&Ir()?__mcpGetAIStudioComposerRoot(comp.input):document;
           const uploading=typeof __mcpHasAIStudioUploadSpinner==="function"&&Ir()?__mcpHasAIStudioUploadSpinner(root):!1;
@@ -696,8 +713,8 @@ const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
         }
       }
 
-      // Plan B-4: True stall alert after 5 minutes of inactivity in an active autonomous session
-      if(hasSessionActivity&&autoState.autoExecute&&!idleNotified&&now-lastActivityAt>=IDLE_ALERT_MS){
+      // Plan B-4: True stall alert after 5 minutes of inactivity in an active autonomous session (never fire on fresh 0-turn tab)
+      if(hasSessionActivity&&(resultCount>0||blocks.length>0)&&autoState.autoExecute&&!idleNotified&&now-lastActivityAt>=IDLE_ALERT_MS){
         showIdleAlert();
       }
     }catch(err){console.warn("[MCP Watchdog] tick error:",err);}
@@ -723,6 +740,7 @@ const WATCHDOG_HELPER = `const __mcpInitWatchdog=()=>{
   window.__mcpWatchdog={
     version:"plan-b-v3",
     markActivity,
+    resetSession,
     tick,
     dismissAlert:removeBanner,
     getStatus:()=>({version:"plan-b-v3",hasSessionActivity,lastActivityAt,idleMs:Date.now()-lastActivityAt,lastEvent,rescuedCards,rescuedInserts,rescuedSubmits,rescuedFormatNudges,consecutiveFormatNudges,prunedPanels,idleNotified,busy:isPageBusy(),persistedCount:persistedKeys.size})
@@ -1066,7 +1084,14 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     }).length;
     const draft=readDraft(adapter);
     const chipList=typeof ve<"u"&&ve&&Array.isArray(ve.chips)?ve.chips:[];
-    const composerHasResult=draft.includes("<function_result")||chipList.some(c=>c&&(c.source==="tool-result"||String(c.text||"").includes("<function_result")));
+    const _isRealToolResultText=(txt)=>{
+      const s=String(txt||"");
+      if(!s.includes("<function_result"))return!1;
+      if(/<function_result\\s+[^>]*call_id\\s*=/i.test(s))return!0;
+      if(s.includes('"function_call_start"')||s.includes("WEBCODEX RULES")||s.includes("UNIVERSAL_ENGINEERING_RULES")||s.includes("Available tools"))return!1;
+      return /<function_result\\b[^>]*>[\\s\\S]{1,}/i.test(s);
+    };
+    const composerHasResult=_isRealToolResultText(draft)||chipList.some(c=>c&&(c.source==="tool-result"||(c.source!=="instructions"&&_isRealToolResultText(c.text))));
     const hasInstructionsChip=chipList.some(c=>c&&c.source==="instructions");
     const busy=!!(stopVisible||(wd&&wd.busy)||runningExecCards>0||loadingPanels>0||(window.__mcpExecPending||0)>0);
     let envVarRequired=!1;
@@ -1141,7 +1166,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const serverTok=readServerTokenUsage(mode,turnCount);
     const uiModelInfo=readUiSelectedModel();
     const ctxStats=collectContextStats(allTurnNodes,!!(opts&&opts.includeContextText));
-    const CONTEXT_LIMIT_TOKENS=200000;
+    const CONTEXT_LIMIT_TOKENS=400000;
     const contextTokens=serverTok?serverTok.contextTokens:null;
     const contextHighRisk=typeof contextTokens==="number"&&contextTokens>=CONTEXT_LIMIT_TOKENS;
     const domNodes=document.getElementsByTagName("*").length;
@@ -1911,7 +1936,10 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       }
       if(window.__mcpWatchdog){
         try{if(typeof window.__mcpWatchdog.dismissAlert==="function")window.__mcpWatchdog.dismissAlert();}catch{}
-        try{if(typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("new-chat");}catch{}
+        try{
+          if(typeof window.__mcpWatchdog.resetSession==="function")window.__mcpWatchdog.resetSession("new-chat");
+          else if(typeof window.__mcpWatchdog.markActivity==="function")window.__mcpWatchdog.markActivity("new-chat");
+        }catch{}
       }
       try{if(document.documentElement)document.documentElement.removeAttribute("data-mcp-token-usage");}catch{}
       try{window.dispatchEvent(new CustomEvent("mcp-token-tap-reset"));}catch{}
@@ -2273,7 +2301,13 @@ try{
     let _lastNetRelayAt=0;
     window.addEventListener("mcp-net-event",(ev)=>{
       try{
-        const d=(ev&&ev.detail&&typeof ev.detail==="object")?ev.detail:null;
+        let d=null;
+        if(ev&&typeof ev.detail==="string"){try{d=JSON.parse(ev.detail);}catch{}}
+        else if(ev&&ev.detail&&typeof ev.detail==="object"){d=ev.detail;}
+        if(!d||!d.signal){
+          const rawDs=document.documentElement&&document.documentElement.dataset&&document.documentElement.dataset.mcpNetSignal;
+          if(rawDs){try{d={signal:JSON.parse(rawDs),fullReplyText:""};}catch{}}
+        }
         if(!d||!d.signal)return;
         const ph=String(d.signal.phase||"");
         const now=Date.now();
@@ -2915,7 +2949,7 @@ if (bgCode) {
       if (document.documentElement) {
         document.documentElement.dataset.mcpNetSignal = JSON.stringify(payload);
       }
-      window.dispatchEvent(new CustomEvent('mcp-net-event', { detail: { signal: payload, fullReplyText: fullReplyText || '' } }));
+      window.dispatchEvent(new CustomEvent('mcp-net-event', { detail: JSON.stringify({ signal: payload, fullReplyText: fullReplyText || '' }) }));
     } catch {}
   };
 
@@ -3138,9 +3172,12 @@ if (bgCode) {
           });
         }
         let capturedInResp = false;
+        let doneEmitted = false;
         const onDone = () => {
           try {
+            if (doneEmitted) return;
             if (this.readyState !== 4) return;
+            doneEmitted = true;
             const status = Number(this.status || 0);
             const txt = typeof this.responseText === 'string' ? this.responseText : '';
             if (txt) {
@@ -3172,6 +3209,10 @@ if (bgCode) {
             }
           } catch {}
         };
+        this.addEventListener('readystatechange', onDone);
+        this.addEventListener('load', onDone);
+        this.addEventListener('error', onDone);
+        this.addEventListener('abort', onDone);
         this.addEventListener('loadend', onDone);
       }
     } catch {}
@@ -3289,7 +3330,7 @@ if (bgCode) {
       );
       if (!existingTap) {
         manifest.content_scripts.push({
-          matches: ['*://*.aistudio.google.com/*', '*://gemini.google.com/*'],
+          matches: ['*://*.aistudio.google.com/*', '*://*.gemini.google.com/*', '*://gemini.google.com/*'],
           js: ['content/token_tap_main.js'],
           run_at: 'document_start',
           world: 'MAIN',
@@ -3298,9 +3339,13 @@ if (bgCode) {
         console.log('Patched manifest.json with MAIN-world NetworkStreamTap:', manifestPath);
       } else {
         let changed = false;
-        if (Array.isArray(existingTap.matches) && !existingTap.matches.includes('*://gemini.google.com/*')) {
-          existingTap.matches.push('*://gemini.google.com/*');
-          changed = true;
+        if (Array.isArray(existingTap.matches)) {
+          for (const pat of ['*://*.gemini.google.com/*', '*://gemini.google.com/*']) {
+            if (!existingTap.matches.includes(pat)) {
+              existingTap.matches.push(pat);
+              changed = true;
+            }
+          }
         }
         if (changed) {
           fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');

@@ -239,7 +239,8 @@ def evaluate_direct_pair(
     w_active = sup._is_effective_active(worker_snap, now_ts=now)
     d_active = sup._is_effective_active(director_snap, now_ts=now)
 
-    w_diag, w_rec = sup._classify_health(worker_snap, telem, peer_active_in_direct=False, now_ts=now)
+    w_peer_active = d_active and int(worker_snap.get("turnCount") or 0) == 0
+    w_diag, w_rec = sup._classify_health(worker_snap, telem, peer_active_in_direct=w_peer_active, now_ts=now)
     # Director waiting calmly while Build worker is active is normal (not 'stalled').
     d_diag, d_rec = sup._classify_health(director_snap, telem, peer_active_in_direct=w_active, now_ts=now)
 

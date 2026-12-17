@@ -45,7 +45,7 @@ def default_proxy_config() -> Path:
     return Path.home() / ".mcp-superassistant-webcodex.json"
 
 
-def build_entry(python: str, supervisor_script: Path, context_limit: str = "200000") -> dict[str, Any]:
+def build_entry(python: str, supervisor_script: Path, context_limit: str = "400000") -> dict[str, Any]:
     """Build the stdio MCP server entry consumed by the proxy."""
     return {
         "type": "stdio",
@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--supervisor-script", type=Path, default=DEFAULT_SUPERVISOR)
     parser.add_argument(
         "--context-limit",
-        default=(os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT") or "200000").strip() or "200000",
+        default=(os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT") or "400000").strip() or "400000",
         help="Context token cap passed to WEB_SUPERVISOR_CONTEXT_LIMIT (default: %(default)s)",
     )
     parser.add_argument("--remove", action="store_true", help="remove the web-supervisor entry")

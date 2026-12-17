@@ -900,7 +900,7 @@ def _looks_like_quota_exhausted(inspect_data: dict[str, Any]) -> bool:
     return any(p in low for p in QUOTA_LIMIT_PHRASES)
 
 
-CONTEXT_TOKEN_LIMIT = int((os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT") or "200000").strip() or "200000")
+CONTEXT_TOKEN_LIMIT = int((os.environ.get("WEB_SUPERVISOR_CONTEXT_LIMIT") or "400000").strip() or "400000")
 _token_lock = threading.Lock()
 _CONTEXT_TOKEN_CACHE: dict[tuple[int, str, str], tuple[int, str]] = {}
 _TIKTOKEN_ENC: Any = None
@@ -1240,8 +1240,11 @@ def _classify_health(
         if peer_active_in_direct:
             return (
                 "waiting_for_peer",
-                "Direct-mode director is waiting while the peer worker tab is actively executing; no intervention needed.",
+                "Direct-mode peer is waiting while the other bound tab is actively executing; no intervention needed.",
             )
+        turn_count = int(inspect_data.get("turnCount") or 0)
+        if turn_count == 0 and last_event in ("new-chat", "init", ""):
+            return ("healthy_idle", "Fresh 0-turn worker is idle and ready for its first task (ignoring empty-session stall banner).")
         return ("stalled", "Plan B-4 5-minute idle alert triggered; inspect lastAssistantReply and nudge or stop.")
     if state == "idle" and last_turn_role == "user" and idle_ms >= 35000 and not sentinel:
         return (
