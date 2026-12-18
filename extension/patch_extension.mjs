@@ -1773,26 +1773,60 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       const isModelText=(text)=>{
         const s=String(text||"").toLowerCase();
         if(site==="gemini"){
-          if(wanted==="carbon")return /(?:^|[^a-z])carbon(?:[^a-z]|$)|geminicarbon|(?:^|[^a-z])pro(?:[^a-z]|$)|代码和复杂工作/i.test(s);
-          if(wanted==="neon")return /(?:^|[^a-z])neon(?:[^a-z]|$)|geminineon|(?:^|[^a-z])thinking(?:[^a-z]|$)|更深入的分析/i.test(s);
-          if(wanted==="hydrogen")return /(?:^|[^a-z])hydrogen(?:[^a-z]|$)|geminihydrogen|(?:^|[^a-z])(?:flash|fast)(?:[^a-z]|$)|日常帮助/i.test(s);
+          if(wanted==="carbon")return /(?:^|[^a-z])carbon(?:[^a-z]|$)|4\s*carbon|geminicarbon|(?:^|[^a-z])pro(?:[^a-z]|$)|代码和复杂工作/i.test(s);
+          if(wanted==="neon")return /(?:^|[^a-z])neon(?:[^a-z]|$)|4\s*neon|geminineon|(?:^|[^a-z])thinking(?:[^a-z]|$)|更深入的分析/i.test(s);
+          if(wanted==="hydrogen")return /(?:^|[^a-z])hydrogen(?:[^a-z]|$)|4\s*hydrogen|geminihydrogen|(?:^|[^a-z])(?:flash|fast)(?:[^a-z]|$)|日常帮助/i.test(s);
         }
         if(!s.includes(wanted))return false;
         return s.includes("gemini")||s.includes(" 4 ")||s.includes("4 "+wanted)||s.includes("4"+wanted);
       };
       const clickEl=(el)=>{try{el.click();return true;}catch{return false;}};
+      const firePointerClick=(el)=>{
+        if(!el)return false;
+        try{if(typeof el.focus==="function")el.focus();}catch{}
+        try{if(typeof PointerEvent==="function")el.dispatchEvent(new PointerEvent("pointerdown",{bubbles:!0,cancelable:!0,composed:!0,button:0}));}catch{}
+        try{if(typeof MouseEvent==="function"){el.dispatchEvent(new MouseEvent("mousedown",{bubbles:!0,cancelable:!0,composed:!0,button:0}));el.dispatchEvent(new MouseEvent("mouseup",{bubbles:!0,cancelable:!0,composed:!0,button:0}));}}catch{}
+        return clickEl(el);
+      };
       if(site==="gemini"){
-        const modeBtn=()=>Array.from(document.querySelectorAll("button, [role=button]")).filter(isActionable).find(b=>{
+        const MODE_HINT_RE=/(?:carbon|neon|hydrogen|自动|auto|pro|thinking|flash|fast|代码和复杂工作|更深入的分析|日常帮助)/i;
+        const modeBtn=()=>Array.from(document.querySelectorAll("button, [role=button], .input-area-switch")).filter(isActionable).find(b=>{
           const s=labelOf(b).toLowerCase();
           return s.includes("打开模式选择器")||s.includes("模式选择器")||s.includes("model selector")||s.includes("mode picker")||s.includes("select model");
         })||null;
-        const menuRoot=()=>Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], .gem-menu, .mat-mdc-menu-panel, .cdk-overlay-pane')).filter(isVis).find(m=>{
+        const menuRoot=()=>{
+          const byNgId=Array.from(document.querySelectorAll('div, ng-menu, [role="menu"]')).filter(isVis).find(m=>{
+            if(isExtUi(m))return false;
+            const mid=String((m.getAttribute&&m.getAttribute("id"))||m.id||"");
+            return /^ng-menu-/i.test(mid)&&MODE_HINT_RE.test(labelOf(m));
+          });
+          if(byNgId)return byNgId;
+          return Array.from(document.querySelectorAll('[id^="ng-menu-"], ng-menu, [role="menu"], [role="listbox"], [role="radiogroup"], .gem-menu, .mat-mdc-menu-panel, .cdk-overlay-pane')).filter(isVis).find(m=>{
           if(isExtUi(m))return false;
-          if(m.querySelector('[role="radio"], [role="menuitemradio"], [role="option"]'))return true;
-          const items=Array.from(m.querySelectorAll('[role="menuitem"], .gem-menu-item, button')).filter(isVis);
-          return items.some(it=>/(?:carbon|neon|hydrogen|自动|auto|pro|thinking|flash|fast)/i.test(labelOf(it)));
-        })||null;
-        const optionIn=(root)=>root?Array.from(root.querySelectorAll('[role="radio"], [role="menuitemradio"], [role="option"], .gem-menu-item, button, [role="menuitem"]')).filter(isVis).find(e=>isModelText(labelOf(e)))||null:null;
+          const mid=String((m.getAttribute&&m.getAttribute("id"))||m.id||"");
+          if(/^ng-menu-/i.test(mid)&&MODE_HINT_RE.test(labelOf(m)))return true;
+          if(m.querySelector('[role="radio"], [role="menuitemradio"], [role="option"], input[type="radio"]'))return true;
+          const items=Array.from(m.querySelectorAll('[role="menuitem"], .gem-menu-item, .ng-star-inserted, button, li')).filter(isVis);
+          return items.some(it=>{const t=labelOf(it);return t.length>0&&t.length<=120&&MODE_HINT_RE.test(t);});
+          })||null;
+        };
+        const optionIn=(root)=>{
+          if(!root)return null;
+          const explicit=Array.from(root.querySelectorAll('[role="radio"], [role="menuitemradio"], [role="option"], [role="menuitem"], mat-radio-button, [aria-checked], .gem-menu-item, .mat-mdc-menu-item, button')).filter(e=>isVis(e)&&!isExtUi(e));
+          const hit1=explicit.find(e=>{const t=labelOf(e);return t.length<=140&&isModelText(t);});
+          if(hit1)return hit1;
+          const radioInp=Array.from(root.querySelectorAll('input[type="radio"]')).find(inp=>isModelText(labelOf(inp.parentElement||inp)));
+          if(radioInp)return radioInp.parentElement||radioInp;
+          if(root!==document){
+            const directKids=Array.from(root.children||[]).filter(e=>isVis(e)&&!isExtUi(e));
+            const hit2=directKids.find(e=>{const t=labelOf(e);return t.length>0&&t.length<=140&&isModelText(t);});
+            if(hit2)return hit2;
+            const starKids=Array.from(root.querySelectorAll('.ng-star-inserted, li, [tabindex]')).filter(e=>isVis(e)&&!isExtUi(e));
+            const hit3=starKids.find(e=>{const t=labelOf(e);return t.length>0&&t.length<=120&&isModelText(t);});
+            if(hit3)return hit3;
+          }
+          return null;
+        };
         const btn=modeBtn();
         if(!btn)return {ok:!1,error:"mode_selector_not_found",channelMode:"gemini"};
         const before=labelOf(btn);
@@ -1800,11 +1834,25 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
         try{
           if(!root){
             clickEl(btn);
-            root=await waitFor(()=>menuRoot(),6000,120);
+            root=await waitFor(()=>menuRoot(),900,100);
+          }
+          if(!root){
+            firePointerClick(btn);
+            root=await waitFor(()=>menuRoot(),1200,100);
+          }
+          if(!root){
+            try{if(typeof btn.focus==="function")btn.focus();btn.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",code:"ArrowDown",bubbles:!0,cancelable:!0}));}catch{}
+            root=await waitFor(()=>menuRoot(),2500,120);
           }
           const opt=optionIn(root||document);
-          if(!opt)return {ok:!1,error:"model_option_not_found",model:wanted,before,channelMode:"gemini"};
+          if(!opt){
+            const seenOpts=root?Array.from(root.children||[]).map(c=>labelOf(c)).filter(Boolean).slice(0,8):[];
+            return {ok:!1,error:"model_option_not_found",model:wanted,before,menuOpened:!!root,availableOptions:seenOpts,channelMode:"gemini"};
+          }
           clickEl(opt);
+          await sleep(180);
+          const quickBtn=modeBtn();
+          if(!quickBtn||!isModelText(labelOf(quickBtn))){firePointerClick(opt);}
           await sleep(350);
           const afterBtn=await waitFor(()=>{const b=modeBtn();return b&&isModelText(labelOf(b))?b:null;},2500,150)||modeBtn();
           const after=labelOf(afterBtn);

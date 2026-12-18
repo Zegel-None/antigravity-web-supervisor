@@ -4,7 +4,7 @@
 - Updated: 2026-12-18 09:05 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: **v1.4.8** released & live-verified (`18/18` standalone Python + Node VM suites & `55/55` unified `pytest` tests green). Includes autonomous Worker->Director DONE/BLOCKED relay (`DBG-01`), server-compaction `contextTokens` reconciliation & soft direct-watcher guard (`DBG-02`), post-compaction MCP tool-declaration-loss auto-heal (`DBG-03`), unified `pytest` test collection (`DBG-04`), Gemini 90s stale `stopVisible` unsticking (`DBG-06`), synced git tags (`DBG-07`), bundled `self-debug-loop` Gemini Web skill (`DBG-14`), and automatic `Auto -> Carbon` model failback upon Gemini quota recovery (`DBG-15`).
+- Status: **v1.4.9** released & live-verified (`18/18` standalone Python + Node VM suites & `55/55` unified `pytest` tests green). Includes autonomous Worker->Director DONE/BLOCKED relay (`DBG-01`), server-compaction `contextTokens` reconciliation & soft direct-watcher guard (`DBG-02`), post-compaction MCP tool-declaration-loss auto-heal (`DBG-03`), unified `pytest` test collection (`DBG-04`), Gemini 90s stale `stopVisible` unsticking (`DBG-06`), synced git tags (`DBG-07`), bundled `self-debug-loop` Gemini Web skill (`DBG-14`), and automatic `Auto -> Carbon` model failback upon Gemini quota recovery (`DBG-15`).
 
 ## Current State Summary
 

@@ -1,4 +1,4 @@
-# Antigravity Web Supervisor (v1.4.8)
+# Antigravity Web Supervisor (v1.4.9)
 
 > **真实登录网页 AI 自动编排 + 确定性计划契约治理 + 协议级网络观测 + 无损降耗引擎与有界子智能体**
 >

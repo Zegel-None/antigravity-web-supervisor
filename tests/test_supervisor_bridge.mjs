@@ -906,4 +906,39 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(selRes.ok, true, JSON.stringify(selRes));
   assert.equal(optCarbonBare.clicked, 1);
 }
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (21/21, including P0/P1/v1.4.8 regressions)!');
+// Test 22 (v1.4.9 DBG-16): Real ATP Gemini DOM capture — Menu#ng-menu-a97580-84 + RadioButton '代码和复杂工作 4 Carbon' (incl. ElementInternals direct-child without role attr)
+{
+  let btnAria = '打开模式选择器，当前模式为“自动”';
+  let btnTxt = '自动';
+  const trig = new MockEl('button', { class: 'mdc-button mat-mdc-button-base input-area-switch', 'aria-label': btnAria }, btnTxt);
+  const origGetAttr = trig.getAttribute.bind(trig);
+  trig.getAttribute = (k) => k === 'aria-label' ? btnAria : origGetAttr(k);
+  Object.defineProperty(trig, 'textContent', { get: () => btnTxt, configurable: true });
+  // Case A: [role=radio] inside Menu#ng-menu-a97580-84
+  const rbAuto = new MockEl('div', { role: 'radio', class: 'ng-star-inserted active' }, '自动');
+  const rbFast = new MockEl('div', { role: 'radio', class: 'ng-star-inserted' }, '日常帮助 4 Hydrogen');
+  const rbCarbon = new MockEl('div', { role: 'radio', class: 'ng-star-inserted' }, '代码和复杂工作 4 Carbon');
+  const ngMenu = new MockEl('div', { id: 'ng-menu-a97580-84', role: 'menu' }, '', [rbAuto, rbFast, rbCarbon]);
+  const { handle: hA, root: rA } = makeSandbox({ siteMode: 'gemini' });
+  rA.appendChild(trig);
+  trig.click = () => { trig.clicked++; if (!rA.children.includes(ngMenu)) rA.appendChild(ngMenu); };
+  rbCarbon.click = () => { rbCarbon.clicked++; btnAria = '打开模式选择器，当前模式为“Carbon”'; btnTxt = 'Carbon'; ngMenu.remove(); };
+  const resA = await hA('intervene', { interveneAction: 'select_model', model: 'carbon' });
+  assert.equal(resA.ok, true, JSON.stringify(resA));
+  assert.equal(rbCarbon.clicked, 1);
+  // Case B: ElementInternals RadioButton (no HTML role attribute, only div.ng-star-inserted direct child inside #ng-menu-a97580-84)
+  let btnAriaB = '打开模式选择器，当前模式为“自动”';
+  const trigB = new MockEl('button', { class: 'input-area-switch', 'aria-label': btnAriaB }, '自动');
+  trigB.getAttribute = (k) => k === 'aria-label' ? btnAriaB : null;
+  const eiAuto = new MockEl('div', { class: 'ng-star-inserted active' }, '自动');
+  const eiCarbon = new MockEl('div', { class: 'ng-star-inserted' }, '代码和复杂工作 4 Carbon');
+  const ngMenuB = new MockEl('div', { id: 'ng-menu-a97580-84' }, '', [eiAuto, eiCarbon]);
+  const { handle: hB, root: rB } = makeSandbox({ siteMode: 'gemini' });
+  rB.appendChild(trigB);
+  trigB.click = () => { trigB.clicked++; if (!rB.children.includes(ngMenuB)) rB.appendChild(ngMenuB); };
+  eiCarbon.click = () => { eiCarbon.clicked++; btnAriaB = '打开模式选择器，当前模式为“代码和复杂工作 4 Carbon”'; ngMenuB.remove(); };
+  const resB = await hB('intervene', { interveneAction: 'select_model', model: 'carbon' });
+  assert.equal(resB.ok, true, JSON.stringify(resB));
+  assert.equal(eiCarbon.clicked, 1);
+}
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (22/22, including P0/P1/v1.4.9 DBG-16 regressions)!');
