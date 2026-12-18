@@ -1,4 +1,4 @@
-# Antigravity Web Supervisor (v1.4.11)
+# Antigravity Web Supervisor (v1.4.12)
 
 > Unified dual-mode web orchestration + deterministic Plan Contract Governance + protocol-level network stream monitoring + zero-intelligence-loss quota optimization & bounded Gemini sub-agents for **Google AI Studio Build** and **Google Gemini Web** (zero third-party deps in `mcp/`, 0 GPU VRAM, 100% real-login browser reuse).
 

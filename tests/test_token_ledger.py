@@ -510,6 +510,52 @@ def test_v1411_gemini_snapshot_metering_and_quota_cache() -> None:
             assert q_file.is_file()
             qd = json.loads(q_file.read_text(encoding="utf-8"))
             assert qd["fiveHourPct"] == 88 and qd["weeklyPct"] == 31
+
+            # 6. v1.4.12: Switching same tab (501) to a different existing Gemini chat URL does NOT falsely bill historical turns,
+            # and batched multi-turn snapshot delta uses trapezoidal midpoint instead of 2x final peak.
+            bridge_srv._sup_gemini_net_metered_at.pop(501, None)
+            bridge_srv._ingest_tab_snapshot(
+                501,
+                {
+                    "site": "Gemini",
+                    "channelMode": "gemini",
+                    "url": "https://gemini.google.com/app/other_existing_chat",
+                    "turnCount": 36,
+                    "contextTextChars": 350000,
+                    "liveDomModelLabel": "Carbon",
+                },
+                now_ts=1250.0,
+            )
+            rows4 = [json.loads(l) for l in lp.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(rows4) == 2, f"Switching URL must not bill historical turns, got {len(rows4)}"
+
+            # Advance 4 turns (turnCount 36 -> 44, contextTextChars 350000 -> 490000 -> midpoint 420000 chars ~= 120K tok/turn * 4 = 480K, NOT 560K)
+            bridge_srv._ingest_tab_snapshot(
+                501,
+                {
+                    "site": "Gemini",
+                    "channelMode": "gemini",
+                    "url": "https://gemini.google.com/app/other_existing_chat",
+                    "turnCount": 44,
+                    "contextTextChars": 490000,
+                    "liveDomModelLabel": "Carbon",
+                    "lastTurnRole": "assistant",
+                    "lastReplyLen": 1400,
+                },
+                now_ts=1300.0,
+            )
+            rows5 = [json.loads(l) for l in lp.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(rows5) == 3
+            assert rows5[2]["rpc_method"] == "gemini_heartbeat_x4"
+            assert 450000 <= rows5[2]["prompt_tokens"] <= 510000, f"Expected trapezoidal midpoint ~480K, got {rows5[2]['prompt_tokens']}"
+
+            # 7. v1.4.12: _strip_duplicate_structured_content drops redundant structuredContent & _maybe_enrich_unknown_project_error ignores isError=False
+            _dc = type("_DC", (), {"list_projects": lambda self, force_refresh=False: [{"ref": "~p1", "full_id": "id1", "name": "P1", "path": "D:/P1"}]})()
+            dup_resp = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "def foo(): return 'unknown_project'"}], "structuredContent": {"dup": True}, "isError": False}}
+            bridge_srv._strip_duplicate_structured_content(dup_resp)
+            assert "structuredContent" not in dup_resp["result"]
+            bridge_srv._maybe_enrich_unknown_project_error(_dc, dup_resp)
+            assert "[facade_auto_hint]" not in dup_resp["result"]["content"][0]["text"]
         finally:
             tl.get_ledger_path = orig_ledger_path
             if orig_dir is None:

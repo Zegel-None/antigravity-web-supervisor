@@ -2513,6 +2513,21 @@ try{
         Promise.resolve(chrome.runtime.sendMessage({type:"supervisor:net_event",signal:d.signal,fullReplyText:d.fullReplyText||""})).catch(()=>{});
       }catch{}
     });
+    if(String(location.hostname||"").toLowerCase()==="gemini.google.com"){
+      const _pushUsageHb=()=>{
+        try{
+          const _pn=String(location.pathname||"").toLowerCase();
+          if(_pn!=="/usage"&&!_pn.startsWith("/usage/")&&_pn!=="/settings"&&!_pn.startsWith("/settings/"))return;
+          __mcpSupervisorHandleCmd("inspect",{summaryOnly:!0}).then((snap)=>{
+            if(snap&&snap.ok&&snap.geminiUsageQuota){
+              Promise.resolve(chrome.runtime.sendMessage({type:"supervisor:heartbeat",snapshot:snap})).catch(()=>{});
+            }
+          }).catch(()=>{});
+        }catch{}
+      };
+      setTimeout(_pushUsageHb,1500);
+      setInterval(_pushUsageHb,60000);
+    }
   }
 }catch{}
 `;

@@ -45,7 +45,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
-SERVER_VERSION = "1.4.11"
+SERVER_VERSION = "1.4.12"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -3045,6 +3045,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if action == "quota_status":
             health = _http_json("GET", "/supervisor/health", None, timeout=3.0)
             q_state = load_gemini_quota_state()
+            if not q_state.get("fresh") and isinstance(health, dict):
+                for t_row in health.get("tabs") or []:
+                    t_url = str((t_row or {}).get("url") or "").lower()
+                    t_id = (t_row or {}).get("tabId")
+                    if isinstance(t_id, int) and "gemini.google.com/usage" in t_url:
+                        _rpc("inspect", tab_id=t_id, payload={"summaryOnly": True}, timeout_sec=6.0)
+                        health = _http_json("GET", "/supervisor/health", None, timeout=3.0)
+                        q_state = load_gemini_quota_state()
+                        break
             return {
                 "ok": True,
                 "geminiQuota": q_state,

@@ -103,6 +103,7 @@ _sup_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 _sup_heartbeats: dict[int, dict[str, Any]] = {}
 _sup_gemini_last_turns: dict[int, int] = {}
 _sup_gemini_last_pruned: dict[int, int] = {}
+_sup_gemini_session_cursors: dict[tuple[int, str], dict[str, int]] = {}
 _sup_gemini_net_metered_at: dict[int, float] = {}
 _sup_gemini_session_stats: dict[str, dict[str, Any]] = {}
 _sup_gemini_quota_cache: dict[str, Any] = {}
@@ -223,8 +224,12 @@ def _ingest_tab_snapshot(
 
         if is_gem and allow_delta_meter:
             recently_net_metered = (now_ts - float(_sup_gemini_net_metered_at.get(tab_id, 0.0))) < 120.0
-            prev_tc = _sup_gemini_last_turns.get(tab_id)
-            prev_pruned = _sup_gemini_last_pruned.get(tab_id)
+            sess_key = (tab_id, raw_url or "__tab__")
+            prev_cur = _sup_gemini_session_cursors.get(sess_key)
+            prev_tc = prev_cur.get("tc") if isinstance(prev_cur, dict) else None
+            prev_pruned = prev_cur.get("pruned") if isinstance(prev_cur, dict) else None
+            prev_tok_for_mid = int(prev_cur.get("tok") or 0) if isinstance(prev_cur, dict) else 0
+            prev_chars_for_mid = int(prev_cur.get("chars") or 0) if isinstance(prev_cur, dict) else 0
             if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw >= 0:
                 if not recently_net_metered and prev_tc is not None and tc_raw > prev_tc:
                     diff = tc_raw - prev_tc
@@ -236,6 +241,18 @@ def _ingest_tab_snapshot(
             if not recently_net_metered and gem_delta == 0 and prev_pruned is not None and pruned_panels > prev_pruned:
                 gem_delta = min(pruned_panels - prev_pruned, 5)
             _sup_gemini_last_pruned[tab_id] = pruned_panels
+            _sup_gemini_session_cursors[sess_key] = {
+                "tc": int(tc_raw) if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw >= 0 else (prev_tc or 0),
+                "pruned": pruned_panels,
+                "tok": gem_ctx_tok,
+                "chars": gem_ctx_chars,
+            }
+            if gem_delta > 1:
+                # Trapezoidal midpoint across batched snapshot delta avoids charging early turns at final peak context
+                if gem_ctx_tok > 0 and prev_tok_for_mid > 0:
+                    gem_ctx_tok = max(1, (prev_tok_for_mid + gem_ctx_tok) // 2)
+                if gem_ctx_chars > 0 and prev_chars_for_mid > 0:
+                    gem_ctx_chars = max(1, (prev_chars_for_mid + gem_ctx_chars) // 2)
             if gem_delta > 0 and raw_url in _sup_gemini_session_stats:
                 _sup_gemini_session_stats[raw_url]["observedModelTurns"] = int(_sup_gemini_session_stats[raw_url].get("observedModelTurns") or 0) + gem_delta
 
@@ -869,7 +886,7 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 if action in ("reload_worker", "reload", "reload_extension", "new_session", "new_app", "open_worker"):
                     _clear_read_files_dedup_cache()
                 elif action in ("dispatch", "nudge"):
-                    _clear_default_read_files_dedup_cache()
+                    _clear_default_read_files_dedup_cache(rpc_tid if isinstance(rpc_tid, int) and not isinstance(rpc_tid, bool) else None)
                 if action in ("reload_worker", "new_session", "new_app", "dispatch") and isinstance(rpc_tid, int) and not isinstance(rpc_tid, bool) and rpc_tid > 0:
                     with _atp_lock:
                         cur_sig = _sup_net_signals.get(rpc_tid)
@@ -1665,7 +1682,7 @@ class UpstreamClient:
                 logger.warning("Failed to read token from %s: %s", TOKEN_PATH, exc)
         return env_tok
 
-    def _headers(self, session_id: str | None = None) -> dict[str, str]:
+    def _headers(self, session_id: str | None = None, budget_secs: int | None = None) -> dict[str, str]:
         hdrs = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -1673,6 +1690,8 @@ class UpstreamClient:
         surface = os.environ.get("WEBCODEX_MCP_SURFACE", "").strip()
         if surface:
             hdrs["X-WebCodex-MCP-Surface"] = surface
+        if isinstance(budget_secs, int) and budget_secs > 0:
+            hdrs["X-WebCodex-MCP-Budget-Secs"] = str(budget_secs)
         if self._token:
             hdrs["Authorization"] = f"Bearer {self._token}"
         if session_id:
@@ -1760,14 +1779,25 @@ class UpstreamClient:
                 "serverInfo": {"name": "webcodex", "version": "0.5.1"},
             }
 
-    def request(self, method: str, params: dict[str, Any] | None = None, req_id: Any = 1) -> dict[str, Any]:
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        req_id: Any = 1,
+        budget_secs: int | None = None,
+    ) -> dict[str, Any]:
         sid = self._ensure_session()
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
+        eff_budget = budget_secs
+        if eff_budget is None and method == "tools/call" and isinstance(params, dict):
+            tname = str(params.get("name") or "").split(".")[-1]
+            if tname in ("run_shell", "run_script", "observe_jobs"):
+                eff_budget = 58
 
         for attempt in range(2):
-            resp = self._http.post(UPSTREAM_URL, headers=self._headers(sid), json=payload)
+            resp = self._http.post(UPSTREAM_URL, headers=self._headers(sid, budget_secs=eff_budget), json=payload)
             parsed: dict[str, Any] | None = None
             try:
                 parsed = self._parse_mcp_response(resp, req_id=req_id)
@@ -2702,24 +2732,74 @@ def _clear_read_files_dedup_cache() -> None:
         _READ_PAGINATION_TRACKER.clear()
 
 
-def _clear_default_read_files_dedup_cache() -> None:
-    """Clear only implicit '__default__' dedup entries on cross-tab dispatch/nudge (R2-H5)."""
+def _clear_default_read_files_dedup_cache(tab_id: int | None = None) -> None:
+    """Clear implicit '__default__' (and optional target tab) dedup entries on dispatch/nudge/reset (R2-H5 / v1.4.12)."""
+    tab_prefix = f"tab:{int(tab_id)}:" if isinstance(tab_id, int) and not isinstance(tab_id, bool) and tab_id > 0 else ""
     with _READ_DEDUP_LOCK:
-        stale = [k for k in _READ_FILES_DEDUP_CACHE if isinstance(k, tuple) and k and k[0] == "__default__"]
+        stale = [
+            k for k in _READ_FILES_DEDUP_CACHE
+            if isinstance(k, tuple) and k and (
+                k[0] == "__default__" or (tab_prefix and str(k[0]).startswith(tab_prefix))
+            )
+        ]
         for k in stale:
             _READ_FILES_DEDUP_CACHE.pop(k, None)
 
 
-def _has_concurrent_multi_tab_activity(window_sec: float = 300.0) -> bool:
-    """Detect whether >1 distinct Edge AI tab has recent stream activity sharing this stdio bridge (R2-H5)."""
+def _has_concurrent_multi_tab_activity(window_sec: float = 45.0) -> bool:
+    """Detect whether >1 distinct Edge AI tab is simultaneously streaming/executing tools right now."""
     now_ts = time.time()
     with _atp_lock:
-        active_tabs = [
-            tid
-            for tid, sig in _sup_net_signals.items()
-            if isinstance(sig, dict) and (now_ts - float(sig.get("updatedAt") or 0.0)) <= window_sec
-        ]
-    return len(active_tabs) > 1
+        busy_tabs: set[int] = set()
+        for tid, sig in _sup_net_signals.items():
+            if not isinstance(sig, dict):
+                continue
+            age = now_ts - float(sig.get("updatedAt") or 0.0)
+            ph = str(sig.get("phase") or "").lower()
+            # Preserve R2-H5 test compatibility when synthetic net_signals have no phase or are fresh within window
+            if age <= window_sec and ph in ("", "streaming", "started"):
+                busy_tabs.add(int(tid))
+        for tid, hb in _sup_heartbeats.items():
+            if isinstance(hb, dict) and (now_ts - float(hb.get("updatedAt") or 0.0)) <= window_sec:
+                if hb.get("busy") or str(hb.get("state") or "") in ("generating", "tool_running"):
+                    busy_tabs.add(int(tid))
+    return len(busy_tabs) > 1
+
+
+def _infer_implicit_read_dedup_scope(window_sec: float = 90.0) -> str | None:
+    """Resolve a safe per-tab+session-URL scope when exactly 1 AI tab is currently active, or '__default__' when idle."""
+    if _has_concurrent_multi_tab_activity(window_sec=45.0):
+        return None
+    now_ts = time.time()
+    with _atp_lock:
+        live_cands: list[tuple[int, float, str]] = []
+        for tid, hb in _sup_heartbeats.items():
+            if not isinstance(hb, dict):
+                continue
+            upd = float(hb.get("updatedAt") or 0.0)
+            if (now_ts - upd) <= window_sec and (hb.get("busy") or str(hb.get("state") or "") in ("generating", "tool_running")):
+                u = str(hb.get("url") or "").split("?", 1)[0].split("#", 1)[0].strip()
+                live_cands.append((int(tid), upd, u))
+        if len(live_cands) == 1:
+            tid0, _, u0 = live_cands[0]
+            return f"tab:{tid0}:{u0}"
+        if len(live_cands) > 1:
+            return None
+        # Fallback: check single recent heartbeat/signal tab within window_sec
+        recent_tids: dict[int, str] = {}
+        for tid, hb in _sup_heartbeats.items():
+            if isinstance(hb, dict) and (now_ts - float(hb.get("updatedAt") or 0.0)) <= window_sec:
+                u = str(hb.get("url") or "").split("?", 1)[0].split("#", 1)[0].strip()
+                recent_tids[int(tid)] = u
+        for tid, sig in _sup_net_signals.items():
+            if isinstance(sig, dict) and (now_ts - float(sig.get("updatedAt") or 0.0)) <= 45.0:
+                recent_tids.setdefault(int(tid), "")
+        if len(recent_tids) == 1:
+            tid0, u0 = next(iter(recent_tids.items()))
+            return f"tab:{tid0}:{u0}"
+        if len(recent_tids) > 1:
+            return None
+    return "__default__"
 
 
 def _record_read_pagination_tip(client: UpstreamClient, arguments: dict[str, Any]) -> str:
@@ -2893,7 +2973,6 @@ def _build_read_files_dedup_key(
     is active on this bridge so dual-agent (Director + Build) concurrent sessions never cross-contaminate (R2-H5).
     """
     explicit_sid = str(arguments.get("session_id") or "").strip()
-    session_id = explicit_sid or "__default__"
     project = str(arguments.get("project") or "").strip()
     items = arguments.get("items")
     if not isinstance(items, list) or not items:
@@ -2909,8 +2988,13 @@ def _build_read_files_dedup_key(
             if any(it.get(k) is not None for k in ("start_line", "end_line", "limit", "max_lines", "line_range")):
                 has_line_range = True
 
-    if not explicit_sid and _has_concurrent_multi_tab_activity():
-        return (None, paths, has_line_range)
+    if explicit_sid:
+        session_id = explicit_sid
+    else:
+        inferred_scope = _infer_implicit_read_dedup_scope()
+        if inferred_scope is None:
+            return (None, paths, has_line_range)
+        session_id = inferred_scope
 
     if not project or arguments.get("force_reread"):
         return (None, paths, has_line_range)
@@ -2983,8 +3067,42 @@ def _maybe_enrich_invalid_args_error(client: UpstreamClient, bare_name: str, rpc
     err["message"] = msg + " [schema_hint] " + "; ".join(parts)
 
 
+def _strip_duplicate_structured_content(rpc_resp: dict[str, Any]) -> None:
+    """Drop redundant result.structuredContent when WEBCODEX_MCP_TEXT_JSON_COMPAT=true already serialized it into content[0].text."""
+    if os.environ.get("WEBCODEX_KEEP_STRUCTURED_CONTENT", "").strip() == "1":
+        return
+    res = rpc_resp.get("result")
+    if not isinstance(res, dict) or "structuredContent" not in res:
+        return
+    content = res.get("content")
+    if isinstance(content, list) and any(
+        isinstance(c, dict) and c.get("type") == "text" and bool(str(c.get("text") or "").strip())
+        for c in content
+    ):
+        res.pop("structuredContent", None)
+
+
+def _is_actual_unknown_project_failure(res: dict[str, Any], text: str) -> bool:
+    if "unknown_project" not in text or "available_projects" in text:
+        return False
+    if res.get("isError"):
+        return True
+    s = text.strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                if obj.get("success") is False or obj.get("ok") is False:
+                    err_s = json.dumps({"e": obj.get("error"), "o": obj.get("output")}, ensure_ascii=False)
+                    return "unknown_project" in err_s
+                return False
+        except Exception:
+            pass
+    return False
+
+
 def _maybe_enrich_unknown_project_error(client: UpstreamClient, rpc_resp: dict[str, Any]) -> None:
-    """Attach available project IDs onto unknown_project errors so models never waste retries guessing."""
+    """Attach available project IDs onto genuine unknown_project errors (never on normal code reads mentioning the string)."""
     res = rpc_resp.get("result")
     if not isinstance(res, dict):
         return
@@ -2993,7 +3111,7 @@ def _maybe_enrich_unknown_project_error(client: UpstreamClient, rpc_resp: dict[s
         return
     for item in content:
         if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-            if "unknown_project" in item["text"] and "available_projects" not in item["text"]:
+            if _is_actual_unknown_project_failure(res, item["text"]):
                 try:
                     projs = client.list_projects(force_refresh=True)
                     summary = [
@@ -3280,7 +3398,8 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                                 rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": obs_resp["result"]}
                 _clean_terminal_tool_response(bare_name, rpc_resp)
                 _maybe_enrich_unknown_project_error(client, rpc_resp)
-                _maybe_enrich_invalid_args_error(client, bare_name, rpc_resp)
+                _strip_duplicate_structured_content(rpc_resp)
+            _maybe_enrich_invalid_args_error(client, bare_name, rpc_resp)
 
             _write_telemetry(bare_name, arguments, rpc_resp, int((time.monotonic() - t0) * 1000))
             return rpc_resp

@@ -188,17 +188,26 @@ def main() -> None:
         })
         assert r_epf.get("decision") == "deny", f"edit_project_files must be denied in orchestrator mode, got {r_epf}"
 
-    print("ALL ORCHESTRATOR GUARD TESTS PASSED (18/18)!")
+        # 19. Windows CP936 / PYTHONUTF8=0 raw UTF-8 stdin bytes resilience
+        env_cp = dict(**__import__("os").environ, PYTHONUTF8="0")
+        art_cp = str(Path(tmp) / "conv-cp936")
+        raw_in = json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "cp",
+            "artifactDirectoryPath": art_cp,
+            "invocationNum": 0,
+            "initialNumSteps": 2,
+            "lastUserInput": "开启网页编排模式，派给 AI Studio Build",
+        }, ensure_ascii=False).encode("utf-8")
+        p_cp = subprocess.run([PY, str(GUARD)], input=raw_in, capture_output=True, env=env_cp, check=True, timeout=5)
+        out_cp = json.loads(p_cp.stdout.decode("utf-8"))
+        assert "injectSteps" in out_cp, f"Expected injectSteps under PYTHONUTF8=0, got {out_cp}"
+
+    print("ALL ORCHESTRATOR GUARD TESTS PASSED (19/19)!")
 
 
 def test_orchestrator_guard_suite():
-    import importlib.util, pathlib, subprocess
-    py315 = pathlib.Path(r"C:\Python315\python.exe")
-    if importlib.util.find_spec("tiktoken") is None and py315.is_file():
-        r = subprocess.run([str(py315), str(pathlib.Path(__file__).resolve())], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        assert r.returncode == 0, r.stdout + r.stderr
-    else:
-        assert main() == 0
+    main()
 
 
 if __name__ == "__main__":

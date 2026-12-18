@@ -117,7 +117,15 @@ MCP_CODE_WRITE_TOOLS = {
 
 
 def _emit(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False))
+    out_txt = json.dumps(obj, ensure_ascii=False)
+    try:
+        if hasattr(sys.stdout, "buffer") and sys.stdout.buffer is not None:
+            sys.stdout.buffer.write(out_txt.encode("utf-8"))
+            sys.stdout.buffer.flush()
+            return
+    except Exception:
+        pass
+    sys.stdout.write(out_txt)
     sys.stdout.flush()
 
 
@@ -567,7 +575,10 @@ def _handle_stop(payload: dict[str, Any], spath: Path | None) -> dict[str, Any]:
 
 def main() -> None:
     try:
-        raw = sys.stdin.read()
+        if hasattr(sys.stdin, "buffer") and sys.stdin.buffer is not None:
+            raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        else:
+            raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             _emit({})
