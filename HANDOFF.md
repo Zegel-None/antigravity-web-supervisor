@@ -1,10 +1,10 @@
 # Handoff: Antigravity Web Supervisor
 
 ## Session Metadata
-- Created: 2026-12-16 03:15 (+08:00)
+- Updated: 2026-12-18 09:05 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: **v1.3.1** Unified Dual-Mode hardened & audited; all test suites green (`test_mode_state.py`, `test_orchestrator_guard.py`, `test_watch_worker.py`, `test_direct_mcp.py`, `test_model_selection.py`, `test_supervisor_bridge.mjs`, `agnix` 0 errors, `LEAK_COUNT=0`). Includes v1.3.1 debug-audit fixes: fail-closed `load_mode_state` + lockfile/retry writes + fail-closed unbound browser guard, removing `web_wait_until_settled` from browser allowlist, fixing 16:00/PT daily reset loop & `director_error_loop` false alarms & `0.0 or 9999` bug, thread-safe token cache, fixing `findStopBtn` / `extract_media` / `publishStreamModel` / `select_model` Chat tab / `new_chat` reset validation / `background.js` site whitelist, and unifying docs/skills (`web-supervisor` + `web-orch`).
+- Status: **v1.4.8** released & live-verified (`18/18` standalone Python + Node VM suites & `55/55` unified `pytest` tests green). Includes autonomous Worker->Director DONE/BLOCKED relay (`DBG-01`), server-compaction `contextTokens` reconciliation & soft direct-watcher guard (`DBG-02`), post-compaction MCP tool-declaration-loss auto-heal (`DBG-03`), unified `pytest` test collection (`DBG-04`), Gemini 90s stale `stopVisible` unsticking (`DBG-06`), synced git tags (`DBG-07`), bundled `self-debug-loop` Gemini Web skill (`DBG-14`), and automatic `Auto -> Carbon` model failback upon Gemini quota recovery (`DBG-15`).
 
 ## Current State Summary
 

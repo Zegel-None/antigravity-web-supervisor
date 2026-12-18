@@ -537,8 +537,142 @@ def main() -> int:
     finally:
         ww.sup._rpc = orig_rpc
 
-    print("ALL WATCH WORKER TESTS PASSED (28/28)!")
+    # 29. Regression v1.4.8: DBG-01 (Worker->Director auto-relay), DBG-02 (serverCompacted fresh RPC & soft_context_guard), DBG-06 (Gemini stale stop residual), DBG-14 (self-debug-loop skill), DBG-15 (Auto->Carbon restore)
+    # 29a. DBG-02: Fresh LoadCodeAssistantInteractionHistory right after StreamRunAgentTask is serverCompacted (not 469K false alarm)
+    comp_snap = {
+        "ok": True,
+        "url": "https://aistudio.google.com/apps/demo",
+        "channelMode": "aistudio_build_app",
+        "turnCount": 223,
+        "contextTokens": 38971,
+        "contextTokenSource": "aistudio_server_rpc",
+        "contextTokenTs": 1797525909674,
+        "contextTextChars": 935238,
+        "contextTextHash": "comp-hash",
+        "network": {"source": "main_tap", "phase": "streaming", "lastChunkAt": 1797525910.224, "streamCompletedAt": 0.0},
+    }
+    enr_comp = ww.sup._enrich_context_tokens(1069054338, dict(comp_snap), fetch_if_missing=False)
+    assert enr_comp["serverCompacted"] is True and enr_comp["contextTokens"] == 38971 and enr_comp["contextHighRisk"] is False, enr_comp
+    assert enr_comp["contextTokenSource"] == "aistudio_server_rpc_compacted"
+    assert ww.sup.has_server_compaction_drift(enr_comp) is True
+
+    # 29b. DBG-02: soft_context_guard=True keeps direct watcher alive when Build local tiktoken > 400K
+    w_high_dom = {"ok": True, "mcpConnected": True, "state": "idle", "turnCount": 153, "oomRisk": "high", "contextTokens": 445444, "contextLimitTokens": 400000, "contextHighRisk": True}
+    ev_soft, code_soft, _, _, pdiag_soft, _ = ww.evaluate_direct_pair(
+        d_idle, w_high_dom, {"consecutiveTailErrors": 0},
+        now=3020.0, both_idle_since=3000.0, both_idle_sec=180.0,
+        worker_last_progress_at=3000.0, director_last_progress_at=3000.0,
+        frozen_generating_sec=480.0, worker_unresponsive_streak=0, director_unresponsive_streak=0,
+        worker_idle_since=3000.0, soft_context_guard=True,
+    )
+    assert ev_soft is None and code_soft is None and pdiag_soft == "direct_pair_working", (ev_soft, pdiag_soft)
+
+    # 29c. DBG-01 & DBG-15: Auto-relay Build DONE -> idle Gemini Director (plus auto-restoring Director from '自动' -> 'carbon')
+    w_done_snap = {
+        "ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle",
+        "turnCount": 160, "sentinel": "DONE", "contextTokens": 445444, "contextHighRisk": True, "oomRisk": "high",
+        "lastAssistantReply": "Exp-B2 Round 1-5 completed.\n[[SUPERVISOR_DONE]]",
+    }
+    d_auto_snap = {
+        "ok": True, "mcpConnected": True, "channelMode": "gemini", "site": "Gemini", "state": "stalled",
+        "turnCount": 44, "liveDomModelLabel": "Gemini 自动", "contextModel": "Gemini 自动", "composerDraftLen": 0,
+    }
+    assert ww.sup.is_auto_or_weak_gemini_model(d_auto_snap) is True
+    assert ww.sup.is_auto_or_weak_gemini_model({**d_auto_snap, "liveDomModelLabel": "Carbon"}) is False
+    relay_rpcs = []
+    orig_rpc2 = ww.sup._rpc
+    try:
+        def _fake_rpc2(action, tab_id=None, payload=None, timeout_sec=15.0):
+            relay_rpcs.append((action, tab_id, payload))
+            if action == "intervene":
+                return {"ok": True, "before": "Gemini 自动", "after": "Carbon"}
+            return {"ok": True, "inserted": True, "submitted": True}
+        ww.sup._rpc = _fake_rpc2
+        r_tracker = {}
+        ok_rel1, rel_msg1 = ww._attempt_worker_to_director_relay(
+            1069054338, 1069053698, w_done_snap, d_auto_snap, "done_context_200k_warning", "waiting_for_peer", r_tracker, now_ts=4000.0, persist=False
+        )
+        assert ok_rel1 is True and "auto-relay" in rel_msg1
+        # First RPC restored model to carbon, second RPC dispatched [AUTO-RELAY FROM BUILD WORKER] to Director!
+        assert relay_rpcs[0][0] == "intervene" and relay_rpcs[0][2]["model"] == "carbon"
+        assert relay_rpcs[1][0] == "dispatch" and relay_rpcs[1][1] == 1069053698 and "[AUTO-RELAY FROM BUILD WORKER" in relay_rpcs[1][2]["prompt"]
+        # Duplicate poll on same worker turn 160 DONE is deduplicated
+        ok_rel_dup, _ = ww._attempt_worker_to_director_relay(
+            1069054338, 1069053698, w_done_snap, d_auto_snap, "done_context_200k_warning", "waiting_for_peer", r_tracker, now_ts=4015.0, persist=False
+        )
+        assert ok_rel_dup is False and len(relay_rpcs) == 2
+    finally:
+        ww.sup._rpc = orig_rpc2
+
+    # 29d. DBG-06: Gemini stale stopVisible=True after >=90s idle unsticks _is_effective_active -> False
+    gem_stuck_stop = {
+        "ok": True, "responsive": True, "mcpConnected": True, "channelMode": "gemini",
+        "state": "generating", "busy": True, "stopVisible": True,
+        "runningExecCards": 0, "pendingExecCards": 0, "lastReplyLen": 2307,
+        "sentinel": "DONE", "watchdog": {"idleMs": 120000},
+    }
+    assert ww.sup._is_effective_active(gem_stuck_stop, now_ts=5000.0) is False
+    diag_unstuck, _ = ww.sup._classify_health(gem_stuck_stop, {"consecutiveTailErrors": 0}, now_ts=5000.0)
+    assert diag_unstuck == "done_sentinel", diag_unstuck
+
+    # 29e. DBG-14: get_gemini_skills includes self-debug-loop
+    sk_res = ww.sup._handle_tool_call("web_intervene", {"action": "get_gemini_skills"})
+    sk_names = [s["name"] for s in sk_res.get("skills", [])]
+    assert "self-debug-loop" in sk_names, sk_names
+
+    # 29f. DBG-01 & DBG-03 resident MCP fallback (works even when watch_worker.py is not running!)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp_ar:
+        ar_file = Path(tmp_ar) / "auto-relay-state.json"
+        ms_direct = {"mode": "direct", "boundTabs": {"directorTabId": 101, "workerTabId": 202}}
+        res_calls = []
+        orig_rpc3 = ww.sup._rpc
+        try:
+            def _fake_rpc3(action, tab_id=None, payload=None, timeout_sec=15.0):
+                res_calls.append((action, tab_id, payload))
+                return {"ok": True, "submitted": True}
+            ww.sup._rpc = _fake_rpc3
+            # Compaction BLOCKED on Worker 202 heals directly via resident hook
+            acts1 = ww.sup.maybe_resident_auto_heal_and_relay(
+                [
+                    {"tabId": 101, "ok": True, "channelMode": "gemini", "state": "idle", "turnCount": 10},
+                    {"tabId": 202, "ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "stalled", "turnCount": 50, "sentinel": "BLOCKED", "sentinelReason": "AI Studio auto-compaction resume stripped webcodex MCP tool declarations"},
+                ],
+                ms_direct, now_ts=6000.0, state_path=ar_file,
+            )
+            assert len(acts1) == 1 and acts1[0]["kind"] == "resident_compaction_reinject" and res_calls[-1][1] == 202
+            # Worker 202 DONE relays directly to idle Director 101 via resident hook (and deduplicates on repeat)
+            acts2 = ww.sup.maybe_resident_auto_heal_and_relay(
+                [
+                    {"tabId": 101, "ok": True, "channelMode": "gemini", "state": "idle", "turnCount": 10},
+                    {"tabId": 202, "ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "turnCount": 55, "sentinel": "DONE", "lastAssistantReply": "All done.\n[[SUPERVISOR_DONE]]"},
+                ],
+                ms_direct, now_ts=6100.0, state_path=ar_file,
+            )
+            assert len(acts2) == 1 and acts2[0]["kind"] == "resident_worker_to_director_relay" and res_calls[-1][1] == 101
+            acts2_dup = ww.sup.maybe_resident_auto_heal_and_relay(
+                [
+                    {"tabId": 101, "ok": True, "channelMode": "gemini", "state": "idle", "turnCount": 10},
+                    {"tabId": 202, "ok": True, "mcpConnected": True, "channelMode": "aistudio_build_app", "state": "idle", "turnCount": 55, "sentinel": "DONE", "lastAssistantReply": "All done.\n[[SUPERVISOR_DONE]]"},
+                ],
+                ms_direct, now_ts=6110.0, state_path=ar_file,
+            )
+            assert acts2_dup == []
+        finally:
+            ww.sup._rpc = orig_rpc3
+
+    print("ALL WATCH WORKER TESTS PASSED (30/30)!")
     return 0
+
+
+def test_watch_worker_full_29_suite():
+    import importlib.util, subprocess
+    py315 = Path(r"C:\Python315\python.exe")
+    if importlib.util.find_spec("tiktoken") is None and py315.is_file():
+        r = subprocess.run([str(py315), str(Path(__file__).resolve())], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert r.returncode == 0, r.stdout + r.stderr
+    else:
+        assert main() == 0
 
 
 def test_v146_v147_datetime_and_compaction_reinject():

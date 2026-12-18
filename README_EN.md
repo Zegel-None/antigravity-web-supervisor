@@ -1,10 +1,17 @@
-# Antigravity Web Supervisor (v1.4.4)
+# Antigravity Web Supervisor (v1.4.8)
 
 > Unified dual-mode web orchestration + deterministic Plan Contract Governance + protocol-level network stream monitoring + zero-intelligence-loss quota optimization & bounded Gemini sub-agents for **Google AI Studio Build** and **Google Gemini Web** (zero third-party deps in `mcp/`, 0 GPU VRAM, 100% real-login browser reuse).
 
 [中文完整安装与实战教学](./README.md) | [Plan Contract Governance Architecture](./docs/GOVERNANCE_ARCHITECTURE_AND_PLAN.md) | [Direct Browser MCP Channel & Dual-Mode Guide (中文)](./docs/DIRECT_MCP_CHANNEL.md) | [Local DeepSeek / External Agent Guide (中文)](./docs/DEEPSEEK_ADAPTER_GUIDE.md)
 
 ---
+
+## What's New in v1.4.8 (incl. v1.4.5–v1.4.7)
+
+- **Autonomous Worker -> Director Relay (`DBG-01`) & Soft Context Guard (`DBG-02`)**: `watch_worker.py --mode direct` stays alive across high uncompacted DOM estimates (`soft_context_guard`), distinguishes fresh AI Studio server-side compaction (`aistudio_server_rpc_compacted`) from stale RPCs, and automatically relays Build Worker `[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]` summaries directly to Gemini Director via shared cross-process deduplication.
+- **Post-Compaction MCP Tool-Loss Auto-Heal (`DBG-03`, v1.4.7)**: Detects MCP tool-schema stripping after server-side auto-compaction and re-injects `injectInstructions='always'` within 1 poll (guarded by a 45s same-turn check and 2-per-15m rate limit).
+- **Automatic Quota-Recovery Failback to Carbon (`DBG-15`, v1.4.8)**: Tracks `desiredModels` (`carbon` default) in `supervisor-mode.json`; `quota_reset_timer.py`, `watch_worker.py`, and `web_dispatch_task` automatically switch Gemini off `Auto / 自动` back to `Carbon` once quota recovers; updated extension `select_model` matcher for bare `Carbon / Neon / Hydrogen` menu items.
+- **Unified `pytest` Collection & Hardening (`DBG-04/06/14`)**: All 16 Python test suites + 2 Node VM suites are unified under `pytest`; stale `>=90s` Gemini `stopVisible` residuals auto-clear; `get_gemini_skills` now bundles `self-debug-loop`.
 
 ## What's New in v1.4.4
 

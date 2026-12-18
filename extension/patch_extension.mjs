@@ -1772,6 +1772,11 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       };
       const isModelText=(text)=>{
         const s=String(text||"").toLowerCase();
+        if(site==="gemini"){
+          if(wanted==="carbon")return /(?:^|[^a-z])carbon(?:[^a-z]|$)|geminicarbon|(?:^|[^a-z])pro(?:[^a-z]|$)|代码和复杂工作/i.test(s);
+          if(wanted==="neon")return /(?:^|[^a-z])neon(?:[^a-z]|$)|geminineon|(?:^|[^a-z])thinking(?:[^a-z]|$)|更深入的分析/i.test(s);
+          if(wanted==="hydrogen")return /(?:^|[^a-z])hydrogen(?:[^a-z]|$)|geminihydrogen|(?:^|[^a-z])(?:flash|fast)(?:[^a-z]|$)|日常帮助/i.test(s);
+        }
         if(!s.includes(wanted))return false;
         return s.includes("gemini")||s.includes(" 4 ")||s.includes("4 "+wanted)||s.includes("4"+wanted);
       };
@@ -1781,9 +1786,11 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
           const s=labelOf(b).toLowerCase();
           return s.includes("打开模式选择器")||s.includes("模式选择器")||s.includes("model selector")||s.includes("mode picker")||s.includes("select model");
         })||null;
-        const menuRoot=()=>Array.from(document.querySelectorAll('[role="menu"], .gem-menu, .mat-mdc-menu-panel, .cdk-overlay-pane')).filter(isVis).find(m=>{
+        const menuRoot=()=>Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], .gem-menu, .mat-mdc-menu-panel, .cdk-overlay-pane')).filter(isVis).find(m=>{
           if(isExtUi(m))return false;
-          return !!m.querySelector('[role="radio"], [role="menuitemradio"], [role="option"]');
+          if(m.querySelector('[role="radio"], [role="menuitemradio"], [role="option"]'))return true;
+          const items=Array.from(m.querySelectorAll('[role="menuitem"], .gem-menu-item, button')).filter(isVis);
+          return items.some(it=>/(?:carbon|neon|hydrogen|自动|auto|pro|thinking|flash|fast)/i.test(labelOf(it)));
         })||null;
         const optionIn=(root)=>root?Array.from(root.querySelectorAll('[role="radio"], [role="menuitemradio"], [role="option"], .gem-menu-item, button, [role="menuitem"]')).filter(isVis).find(e=>isModelText(labelOf(e)))||null:null;
         const btn=modeBtn();

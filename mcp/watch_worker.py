@@ -298,6 +298,94 @@ def _attempt_compaction_tool_reinject(
     return True, msg
 
 
+def _attempt_worker_to_director_relay(
+    worker_tab_id: int,
+    director_tab_id: int,
+    w_snap: dict[str, Any],
+    d_snap: dict[str, Any],
+    w_diag: str,
+    d_diag: str,
+    relay_state: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+    persist: bool = False,
+) -> tuple[bool, str]:
+    """DBG-01 (BUG-relay-01): Automatically relay Build Worker DONE / genuine BLOCKED to idle Gemini Director.
+
+    Eliminates 30-60m idle waits when Build finishes or blocks without calling web-supervisor directly.
+    Deduplicated per (worker_tab_id, worker_turnCount, worker_sentinel) and rate-limited (max 4 in 15m).
+    """
+    if not isinstance(w_snap, dict) or not isinstance(d_snap, dict):
+        return False, ""
+    if not w_snap.get("ok") or not d_snap.get("ok"):
+        return False, ""
+    now = time.time() if now_ts is None else float(now_ts)
+    if sup._is_effective_active(w_snap, now_ts=now) or sup._is_effective_active(d_snap, now_ts=now):
+        return False, ""
+    if w_diag not in DONE_DIAGNOSES and w_diag != "blocked_sentinel":
+        return False, ""
+    # Tool-declaration-loss BLOCKED is handled by _attempt_compaction_tool_reinject directly on Worker
+    if w_diag == "blocked_sentinel" and sup.is_tool_declaration_loss_block(w_snap):
+        return False, ""
+    if d_diag in DONE_DIAGNOSES or sup.is_quota_currently_blocking(d_snap) or bool(d_snap.get("modelDowngraded")):
+        return False, ""
+    if int(d_snap.get("composerDraftLen") or 0) > 0:
+        return False, ""
+
+    w_turn = int(w_snap.get("turnCount") or 0)
+    w_sent = str(w_snap.get("sentinel") or ("DONE" if w_diag in DONE_DIAGNOSES else "BLOCKED"))
+    sig = f"{int(worker_tab_id)}:{w_turn}:{w_sent}"
+
+    relays_map = relay_state.setdefault("relays", {})
+    pair_key = f"{int(worker_tab_id)}->{int(director_tab_id)}"
+    entry = relays_map.setdefault(pair_key, {"lastSig": "", "timestamps": []})
+    if entry.get("lastSig") == sig:
+        return False, ""
+    recent_ts = [float(t) for t in entry.get("timestamps", []) if (now - float(t)) < 900.0]
+    entry["timestamps"] = recent_ts
+    if len(recent_ts) >= 4:
+        return False, "Worker->Director auto-relay rate-limit reached (4 in 15m); escalating to host."
+
+    # DBG-15: If Director is sitting on Auto and quota is open, restore desired model before relaying
+    if sup.is_auto_or_weak_gemini_model(d_snap):
+        mstate_cur = mode_state.load_mode_state()
+        dm = ((mstate_cur.get("desiredModels") or {}).get("director")) or "carbon"
+        sup.attempt_auto_restore_gemini_model(director_tab_id, d_snap, target_model=dm, tracker=relay_state, now_ts=now, persist=persist)
+
+    inj = "always" if (int(d_snap.get("turnCount") or 0) == 0 or sup.is_tool_declaration_loss_block(d_snap) or sup.has_server_compaction_drift(d_snap)) else "never"
+    relay_prompt = sup.build_worker_to_director_relay_prompt(worker_tab_id, w_snap)
+    try:
+        disp = sup._rpc(
+            "dispatch",
+            tab_id=director_tab_id,
+            payload={
+                "prompt": relay_prompt,
+                "injectInstructions": inj,
+                "autoSubmit": True,
+                "forceOverwriteDraft": False,
+            },
+            timeout_sec=28.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Auto-relay RPC exception ({exc}); host intervention needed."
+
+    if not (isinstance(disp, dict) and disp.get("ok") and disp.get("submitted")):
+        err = disp.get("error") if isinstance(disp, dict) else disp
+        return False, f"Auto-relay dispatch failed ({err}); host intervention needed."
+
+    recent_ts.append(now)
+    entry["timestamps"] = recent_ts
+    entry["lastSig"] = sig
+    if persist:
+        with mode_state.advisory_file_lock(sup._get_auto_relay_state_path()):
+            disk_st = sup.load_shared_automation_state()
+            disk_st.setdefault("relays", {})[pair_key] = entry
+            sup.save_shared_automation_state(disk_st)
+    msg = f"[auto-relay] worker={worker_tab_id} (turn={w_turn}, sentinel={w_sent}) -> director={director_tab_id} inj={inj}"
+    print(msg, file=sys.stderr, flush=True)
+    return True, msg
+
+
 def _format_new_error_action(new_errors: list[dict[str, Any]]) -> str:
     items: list[str] = []
     for call in new_errors[:3]:
@@ -410,6 +498,7 @@ def evaluate_direct_pair(
     worker_idle_since: float | None = None,
     director_idle_since: float | None = None,
     oom_debounce_sec: float = 15.0,
+    soft_context_guard: bool = False,
 ) -> tuple[str | None, int | None, str, str, str, str]:
     """Pure dual-tab direct-mode decision helper (unit-testable).
 
@@ -478,8 +567,11 @@ def evaluate_direct_pair(
     if d_diag in IMMEDIATE_ANOMALIES:
         return (f"director_{d_diag}", 2, d_diag, w_diag, d_diag, f"[Gemini Director] {d_rec}")
 
-    # 4. Proactive 200K context / high OOM governance (host drives HANDOFF + new_session)
-    if w_diag in ("context_limit_200k", "oom_high_risk", "done_context_200k_warning", "done_oom_warning"):
+    # 4. Proactive 200K context / high OOM governance
+    # DBG-01/DBG-02: When soft_context_guard=True (live direct watcher default), do NOT immediately exit
+    # and abandon the pair on uncompacted DOM tiktoken estimates or heavy turn counts — keep watching
+    # and auto-relay DONE/BLOCKED (with rotation advisory) directly to Gemini Director!
+    if not soft_context_guard and w_diag in ("context_limit_200k", "oom_high_risk", "done_context_200k_warning", "done_oom_warning"):
         if not (
             w_diag == "oom_high_risk"
             and worker_idle_since is not None
@@ -1151,6 +1243,7 @@ def run_direct_pair_watcher(
     governance_probe_polls: int = 4,
     governance_shadow: bool = False,
     governance_auto_nudge: bool = False,
+    strict_context_exit: bool = False,
 ) -> int:
     poll_sec = max(5.0, float(poll_sec))
     max_sec = max(60.0, float(max_minutes) * 60.0)
@@ -1253,7 +1346,15 @@ def run_direct_pair_watcher(
             build_quota_exhausted_at=str(mstate.get("buildQuotaExhaustedAt") or ""),
             worker_idle_since=w_idle_since,
             director_idle_since=d_idle_since,
+            soft_context_guard=not strict_context_exit,
         )
+
+        # DBG-15: Auto-restore Gemini Director from '自动/Auto' back to desired model (Carbon) when idle & quota open
+        if d_snap.get("ok") and sup.is_auto_or_weak_gemini_model(d_snap) and not sup.is_quota_currently_blocking(d_snap):
+            dm_dir = ((mstate.get("desiredModels") or {}).get("director")) or "carbon"
+            mr_res = sup.attempt_auto_restore_gemini_model(director_tab_id, d_snap, target_model=dm_dir, tracker=compaction_reinject_state, now_ts=now, persist=True)
+            if mr_res.get("attempted") and mr_res.get("restored"):
+                print(f"[model-auto-restore] tab={director_tab_id} restored to {dm_dir} ({mr_res.get('after')})", file=sys.stderr, flush=True)
 
         if event in ("worker_region_blocked", "director_region_blocked"):
             rb_tid = worker_tab_id if event == "worker_region_blocked" else director_tab_id
@@ -1284,6 +1385,27 @@ def run_direct_pair_watcher(
                     d_last_progress_at = time.time()
             elif cr_msg:
                 rec = f"{rec} {cr_msg}"
+
+        # DBG-01: Auto-relay Build Worker DONE / genuine BLOCKED directly to idle Gemini Director
+        if (event is None or event == "direct_pair_both_idle") and w_snap.get("ok") and d_snap.get("ok"):
+            ok_rel, rel_msg = _attempt_worker_to_director_relay(
+                worker_tab_id,
+                director_tab_id,
+                w_snap,
+                d_snap,
+                w_diag,
+                d_diag,
+                compaction_reinject_state,
+                now_ts=now,
+                persist=True,
+            )
+            if ok_rel:
+                event, code = None, None
+                both_idle_since = None
+                d_idle_since = None
+                d_last_progress_at = time.time()
+            elif rel_msg and event is not None:
+                rec = f"{rec} {rel_msg}"
 
         if event is None and code is None and new_error_calls:
             event, code, primary_diag = "mcp_tool_error", 2, "mcp_tool_error"
@@ -1405,6 +1527,7 @@ def main() -> int:
     parser.add_argument("--mission-id", type=str, default=None, help="Optional governance missionId override (defaults to missionId in supervisor-mode.json).")
     parser.add_argument("--governance-probe-polls", type=int, default=4, help="Run 0-token governance probe every N polls (default 4 = ~60s).")
     parser.add_argument("--governance-shadow", action="store_true", help="Shadow mode: record governance probes without waking host or blocking DONE.")
+    parser.add_argument("--strict-context-exit", action="store_true", help="Exit immediately on 400K/OOM warning in direct mode instead of soft guarding & relaying.")
     parser.add_argument("--governance-auto-nudge", action="store_true", help="Direct mode: auto-send 0-token Gate Rejection Nudge on first-strike done_gate_failed without waking host.")
     parser.add_argument("--once", action="store_true", help="Run a single inspection snapshot and exit immediately.")
     args = parser.parse_args()

@@ -763,9 +763,9 @@ def test_web_subagent_lifecycle_model_policy_and_build_prompt_hygiene() -> None:
             # 8. get_gemini_skills works for browser in direct mode (no tab_id needed), blocked in host mode, and fresh Gemini dispatch auto-injects preflight!
             os.environ["WEB_SUPERVISOR_CALLER"] = "browser"
             sk = sup._handle_tool_call("web_intervene", {"action": "get_gemini_skills"})
-            assert sk["ok"] is True and len(sk["skills"]) == 2
+            assert sk["ok"] is True and len(sk["skills"]) == 3 and "self-debug-loop" in {s["name"] for s in sk["skills"]}
             snames = {s["name"] for s in sk["skills"]}
-            assert snames == {"web-supervisor-director", "web-supervisor-governance"}
+            assert snames == {"web-supervisor-director", "web-supervisor-governance", "self-debug-loop"}
 
             mode_state.update_mode_state(mode="host", path=sf)
             sk_blk = sup._handle_tool_call("web_intervene", {"action": "get_gemini_skills"})

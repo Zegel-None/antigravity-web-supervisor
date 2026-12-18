@@ -202,5 +202,15 @@ def main() -> int:
     return 0
 
 
+def test_governance_probe_suite():
+    import importlib.util, pathlib, subprocess
+    py315 = pathlib.Path(r"C:\Python315\python.exe")
+    if importlib.util.find_spec("tiktoken") is None and py315.is_file():
+        r = subprocess.run([str(py315), str(pathlib.Path(__file__).resolve())], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert r.returncode == 0, r.stdout + r.stderr
+    else:
+        assert main() == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

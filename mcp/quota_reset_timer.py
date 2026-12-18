@@ -156,6 +156,8 @@ def main() -> int:
         help="ISO-8601 local datetime for the first probe, e.g. 2026-12-17T03:00:00+08:00 (default: now + --poll-sec).",
     )
     parser.add_argument("--check-now", action="store_true", help="Run the first probe immediately instead of after --poll-sec.")
+    parser.add_argument("--target-model", default=None, help="Desired Gemini model to auto-select upon quota recovery (defaults to supervisor-mode desiredModels.director or carbon).")
+    parser.add_argument("--no-auto-select-model", action="store_true", help="Disable automatic select_model failback upon quota recovery.")
     args = parser.parse_args()
 
     poll_sec = max(60.0, float(args.poll_sec))
@@ -235,6 +237,17 @@ def main() -> int:
         )
         if outcome == "available":
             snap = detail.get("inspect") if isinstance(detail.get("inspect"), dict) else {}
+            dm_cfg = ((mstate.get("desiredModels") or {}).get("director")) if isinstance(mstate.get("desiredModels"), dict) else None
+            wanted_model = str(args.target_model or dm_cfg or "carbon").strip().lower()
+            model_restore: dict[str, Any] = {"attempted": False, "restored": False, "targetModel": wanted_model}
+            if not args.no_auto_select_model:
+                model_restore = sup.attempt_auto_restore_gemini_model(
+                    tab_id, snap, target_model=wanted_model, persist=True
+                )
+                if model_restore.get("restored"):
+                    refreshed = _inspect(tab_id)
+                    if refreshed.get("ok"):
+                        snap = refreshed
             _emit(
                 "gemini_quota_reset_detected",
                 0,
@@ -243,11 +256,12 @@ def main() -> int:
                 elapsedSec=round(time.time() - t0, 1),
                 polls=polls,
                 state=snap.get("state"),
-                model=snap.get("uiSelectedModel") or snap.get("contextModel") or "",
+                model=snap.get("liveDomModelLabel") or snap.get("uiSelectedModel") or snap.get("contextModel") or "",
+                modelRestore=model_restore,
                 recommendedAction=(
-                    "Gemini answered a minimal probe again. Verify its model, send a concise resume message "
-                    "with inject_instructions='always' pointing to HANDOFF.md, confirm whether Build is still "
-                    "working or has finished, and re-arm watch_worker.py. Do not discard Build's completed work."
+                    f"Gemini quota recovered and auto-restore to '{wanted_model}' returned restored={model_restore.get('restored')}. "
+                    "Send a concise resume message with inject_instructions='always' pointing to HANDOFF.md, "
+                    "confirm Build worker progress, and re-arm watch_worker.py."
                 ),
             )
             return 0

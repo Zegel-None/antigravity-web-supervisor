@@ -251,6 +251,10 @@ def _default_state(mode: str = DEFAULT_MODE) -> dict[str, Any]:
             "directorTabId": None,
             "workerTabId": None,
         },
+        "desiredModels": {
+            "director": "carbon",
+            "worker": "carbon",
+        },
         "handoffPath": "",
         "missionId": "",
         "buildQuotaExhaustedAt": "",
@@ -271,6 +275,13 @@ def normalize_state(raw: Any) -> dict[str, Any]:
     state["boundTabs"] = {
         "directorTabId": parse_opt_tab_id(bt.get("directorTabId")),
         "workerTabId": parse_opt_tab_id(bt.get("workerTabId")),
+    }
+    dm_raw = raw.get("desiredModels") if isinstance(raw.get("desiredModels"), dict) else {}
+    dm_dir = str(dm_raw.get("director") or "carbon").strip().lower()
+    dm_wrk = str(dm_raw.get("worker") or "carbon").strip().lower()
+    state["desiredModels"] = {
+        "director": dm_dir if dm_dir in VALID_MODELS else "carbon",
+        "worker": dm_wrk if dm_wrk in VALID_MODELS else "carbon",
     }
     state["handoffPath"] = str(raw.get("handoffPath") or "").strip()
     raw_mid = str(raw.get("missionId") or "").strip()
@@ -416,6 +427,8 @@ def update_mode_state(
     handoff_path: str | None = None,
     mission_id: str | None = None,
     build_quota_exhausted_at: str | None = None,
+    desired_director_model: str | None = None,
+    desired_worker_model: str | None = None,
     clear_bound_tabs: bool = False,
     updated_by: str = "host",
     path: Path | None = None,
@@ -444,6 +457,16 @@ def update_mode_state(
             state["missionId"] = sanitize_mission_id(raw_mid) if raw_mid else ""
         if build_quota_exhausted_at is not None:
             state["buildQuotaExhaustedAt"] = str(build_quota_exhausted_at).strip()
+        if desired_director_model is not None:
+            dm_d = str(desired_director_model).strip().lower()
+            if dm_d not in VALID_MODELS:
+                raise ValueError(f"invalid desired_director_model: {desired_director_model!r}")
+            state.setdefault("desiredModels", {"director": "carbon", "worker": "carbon"})["director"] = dm_d
+        if desired_worker_model is not None:
+            dm_w = str(desired_worker_model).strip().lower()
+            if dm_w not in VALID_MODELS:
+                raise ValueError(f"invalid desired_worker_model: {desired_worker_model!r}")
+            state.setdefault("desiredModels", {"director": "carbon", "worker": "carbon"})["worker"] = dm_w
         state["updatedAt"] = _utc_now_iso()
         state["updatedBy"] = updated_by
         return save_mode_state(state, target)

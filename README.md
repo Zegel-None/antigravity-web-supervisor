@@ -1,4 +1,4 @@
-# Antigravity Web Supervisor (v1.4.4)
+# Antigravity Web Supervisor (v1.4.8)
 
 > **真实登录网页 AI 自动编排 + 确定性计划契约治理 + 协议级网络观测 + 无损降耗引擎与有界子智能体**
 >
@@ -10,7 +10,21 @@
 
 ---
 
-## v1.4.4 重磅升级一览
+## v1.4.8 / v1.4.7 / v1.4.6 / v1.4.5 重磅升级一览
+
+1. **v1.4.8 — 直连双工位自动转达（BUG-relay-01）、服务端压缩水位校准、配额恢复自动切回 Carbon 与测试统一收集**
+   - **Worker → Director 零人工自动转达（`DBG-01`）**：Build 完成（`[[SUPERVISOR_DONE]]`）或触发真实业务阻塞（`[[SUPERVISOR_BLOCKED]]`）时，`watch_worker.py --mode direct` 自动将进度摘要与轮换建议投递给空闲的 Gemini 主脑（跨进程 `auto-relay-state.json` 去重防重发）。
+   - **`contextTokens` 服务端自动压缩校准与柔性看守（`DBG-02`）**：区分 AI Studio 真实服务端自动压缩（`aistudio_server_rpc_compacted`）与历史 RPC 过期回退；直连哨兵默认开启 `soft_context_guard`（不会因未压缩 DOM `tiktoken` 估算 >400K 秒退弃守）。
+   - **配额恢复自动切回 Carbon/目标模型（`DBG-15`）**：`mode_state` 持久化 `desiredModels`（默认 `carbon`）；`quota_reset_timer.py`、`watch_worker.py` 与 `web_dispatch_task` 在 Gemini 额度恢复后自动检测「自动/Auto」档并调用 `select_model` 切回 `Carbon`；扩展侧 `isModelText` 同步适配新版 Gemini 无前缀 `Carbon / Neon / Hydrogen` 菜单项。
+   - **测试单轨统一收集与体验加固（`DBG-04/06/07/14`）**：16 套 Python 单测全部接入 `pytest` 统一收集（55 项全覆盖）；Gemini 90s 无 DOM 变化的 `stopVisible` 生成态残留自动解卡；`get_gemini_skills` 内置下发 `self-debug-loop`。
+   - *已知边界备注*：Governance 契约内核默认按需启用（`web_governance(action="init_mission")`）；Gemini 网页端 Token 账本为本地 `tiktoken` 估算口径（AI Studio Build 为精确 RPC 计费）；WebCodex `-32602` 参数报错文案归属上游 WebCodex Runner。
+2. **v1.4.7 / v1.4.6 / v1.4.5 — 自动压缩剥离 MCP 工具自愈、Deep-Think 流式防误报与静默降级锁存**
+   - **压缩剥离工具声明 15s 自动重注自愈（`DBG-03`）**：精确识别服务端 auto-compaction 剥离 `webcodex.*` 声明导致的 `BLOCKED`，自动以 `injectInstructions="always"` 重注续跑（45s 同回合防卡死 + 15 分钟 2 次限流）；`dispatch`/`nudge` 支持 `auto -> always` 智能升档。
+   - **哨兵历史报错时间戳下界（v1.4.6）**、**Deep-Think `readyState===3` 防早产与 15s OOM 防抖（v1.4.5）**、**4KB `read_files` 去重与 `token_stats` 修复（v1.4.5）**。
+
+<details>
+<summary>查看 v1.4.4 升级摘要（Clash/Mihomo 地区限制自动切节点 / Gemini 静默降级熔断）</summary>
+
 
 1. **AI Studio / Gemini 地区限制检测与 Clash/Mihomo 零依赖自动切节点兜底（`mcp/clash_region_failover.py`）**
    - 纯 Python 标准库同时支持 **Clash Verge Rev 2.x 默认 Windows Named Pipe（`\\.\pipe\verge-mihomo-...`）** 与标准 TCP HTTP 控制器，自动发现 `secret`、`mixed-port` 与路由 `aistudio.google.com` / `google` 的活跃 Selector 策略组。
@@ -21,6 +35,8 @@
    - **零噪声唤醒防抖**：`watch_worker` 自动过滤同工具后续已 `status=ok` 自愈的瞬态参数错；`turnCount==0` 空工位不再因共享遥测误判 `error_loop`；单工位 `oom_high_risk` 增加 15s 稳态 `idle` 防抖防重载瞬态误报。
    - **哨兵与会话重置加固**：`parseSentinel` 剥离 Gemini 末尾「后续可用操作」并要求 `[[SUPERVISOR_DONE]]` / `[[SUPERVISOR_BLOCKED]]` 独占一行；`rescue` 改用结构化 `_hasStructuredToolResult`；Gemini `new_session` 导航后实测复核 URL 与 `turnCount`（输出 `verifiedReset`）。
    - **全量自动化测试扩至 18 套**（新增 `tests/test_clash_region_failover.py`，`test_watch_worker.py` 增至 26/26）。
+
+</details>
 
 <details>
 <summary>查看 v1.4.3 升级摘要（统一 Token 消费账本 / Patch 10 消除 3006 风暴 / 两轮红队加固）</summary>

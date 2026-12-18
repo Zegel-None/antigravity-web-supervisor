@@ -45,7 +45,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
-SERVER_VERSION = "1.4.7"
+SERVER_VERSION = "1.4.8"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -1258,21 +1258,41 @@ def _enrich_context_tokens(
         val = inspect_data.get("contextTokens")
         if isinstance(val, (int, float)) and int(val) > 0:
             rpc_val = int(val)
+            rpc_ts_raw = inspect_data.get("contextTokenTs")
+            rpc_ts_sec = float(rpc_ts_raw) / 1000.0 if isinstance(rpc_ts_raw, (int, float)) and rpc_ts_raw > 1e11 else float(rpc_ts_raw or 0.0)
+            net_sig = parse_network_signal(inspect_data.get("network"))
+            latest_stream_ts = max(net_sig.stream_completed_at, net_sig.last_chunk_at)
+            turn_cnt = int(inspect_data.get("turnCount") or 0)
+            # DBG-02: Distinguish confirmed server-side auto-compaction (fresh History RPC right after
+            # live stream while DOM retains full uncompacted history) from genuinely stale RPC.
+            fresh_server_compaction = (
+                not rpc_stale
+                and rpc_ts_sec > 1e9
+                and latest_stream_ts > 1e9
+                and rpc_ts_sec >= (latest_stream_ts - 15.0)
+                and turn_cnt >= 12
+                and text_chars >= max(48000, rpc_val * 8)
+            )
+            if fresh_server_compaction:
+                inspect_data["serverCompacted"] = True
+                inspect_data["contextRpcStale"] = False
+                inspect_data["contextRpcRawTokens"] = rpc_val
+                inspect_data["contextTokens"] = rpc_val
+                inspect_data["contextTokenSource"] = "aistudio_server_rpc_compacted"
+                inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
+                _attach_cost_tier(inspect_data)
+                _reconcile_selected_model(inspect_data)
+                inspect_data.pop("contextText", None)
+                return inspect_data
             # Detect stale RPC token counts:
             # 1) DOM text grew well past cached RPC count (1 token ~= 3-4 chars, safe floor 4.2 chars/tok)
             if not rpc_stale and text_chars >= 48000 and rpc_val < int(text_chars / 4.2):
                 rpc_stale = True
                 inspect_data["contextRpcStale"] = True
-            # 2) Live generation stream completed strictly AFTER contextTokenTs (e.g. turn 66 -> 102
-            #    while LoadCodeAssistantInteractionHistory stopped refreshing due to auth/size drift)
-            if not rpc_stale:
-                rpc_ts_raw = inspect_data.get("contextTokenTs")
-                rpc_ts_sec = float(rpc_ts_raw) / 1000.0 if isinstance(rpc_ts_raw, (int, float)) and rpc_ts_raw > 1e11 else float(rpc_ts_raw or 0.0)
-                net_sig = parse_network_signal(inspect_data.get("network"))
-                latest_stream_ts = max(net_sig.stream_completed_at, net_sig.last_chunk_at)
-                if rpc_ts_sec > 0 and latest_stream_ts > (rpc_ts_sec + 15.0):
-                    rpc_stale = True
-                    inspect_data["contextRpcStale"] = True
+            # 2) Live generation stream completed strictly AFTER contextTokenTs
+            if not rpc_stale and rpc_ts_sec > 0 and latest_stream_ts > (rpc_ts_sec + 15.0):
+                rpc_stale = True
+                inspect_data["contextRpcStale"] = True
             if not rpc_stale:
                 inspect_data["contextTokens"] = rpc_val
                 inspect_data["contextHighRisk"] = rpc_val >= CONTEXT_TOKEN_LIMIT
@@ -1360,6 +1380,18 @@ def _evaluate_network_liveness(
     """
     sig = parse_network_signal(net)
     if sig.source == "none":
+        if (
+            state == "generating"
+            and isinstance(inspect_data, dict)
+            and str(inspect_data.get("channelMode") or "") == "gemini"
+            and int(inspect_data.get("runningExecCards") or 0) == 0
+            and int(inspect_data.get("pendingExecCards") or 0) == 0
+            and int(inspect_data.get("lastReplyLen") or 0) > 0
+        ):
+            wd0 = inspect_data.get("watchdog") if isinstance(inspect_data.get("watchdog"), dict) else {}
+            idle0 = int(wd0.get("idleMs") or 0) if wd0.get("idleMs") is not None else 0
+            if idle0 >= 90000:
+                return False, True
         return False, False
     net_actively_streaming = (
         sig.phase == "streaming"
@@ -1443,12 +1475,277 @@ def has_server_compaction_drift(inspect_data: dict[str, Any]) -> bool:
     """Return True when server prompt tokens compressed far below retained DOM text (>=2x token gap after 12+ turns)."""
     if not isinstance(inspect_data, dict):
         return False
+    if bool(inspect_data.get("serverCompacted")):
+        return True
     turn_count = int(inspect_data.get("turnCount") or 0)
     if turn_count < 12 or not bool(inspect_data.get("contextRpcStale")):
         return False
     rpc_raw = int(inspect_data.get("contextRpcRawTokens") or 0)
     text_chars = int(inspect_data.get("contextTextChars") or 0)
     return rpc_raw > 0 and text_chars >= (rpc_raw * 8)
+
+
+_STRONG_GEMINI_MODEL_RE = re.compile(r"(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)", re.IGNORECASE)
+_AUTO_OR_WEAK_GEMINI_MODEL_RE = re.compile(r"(?:^|)(?:auto|fast|flash)(?:|$)|自动|日常帮助", re.IGNORECASE)
+
+
+def is_auto_or_weak_gemini_model(inspect_data: dict[str, Any]) -> bool:
+    """Return True when a Gemini Web tab is currently sitting on Auto/Fast/自动 instead of Carbon/Neon/Pro."""
+    if not isinstance(inspect_data, dict):
+        return False
+    ch = str(inspect_data.get("channelMode") or "").lower()
+    site = str(inspect_data.get("site") or "").lower()
+    if ch != "gemini" and site != "gemini":
+        return False
+    lbl = str(inspect_data.get("liveDomModelLabel") or inspect_data.get("contextModel") or "").strip()
+    if not lbl:
+        return False
+    if _STRONG_GEMINI_MODEL_RE.search(lbl):
+        return False
+    return bool(_AUTO_OR_WEAK_GEMINI_MODEL_RE.search(lbl))
+
+
+def is_quota_currently_blocking(inspect_data: dict[str, Any]) -> bool:
+    """Return True only when an active HTTP 429 or quota banner is blocking the tab right now."""
+    if not isinstance(inspect_data, dict):
+        return False
+    net = parse_network_signal(inspect_data.get("network"))
+    if net.http_status == 429 or bool(net.quota_kind):
+        return True
+    if str(inspect_data.get("state") or "") == "quota_exhausted" or bool(inspect_data.get("quotaExhausted")):
+        return True
+    return False
+
+
+def _get_auto_relay_state_path() -> Path:
+    return mode_state.get_base_dir() / "auto-relay-state.json"
+
+
+def load_shared_automation_state(path: Path | None = None) -> dict[str, Any]:
+    target = path or _get_auto_relay_state_path()
+    if not target.is_file():
+        return {"tabs": {}, "relays": {}, "modelRestores": {}}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw.setdefault("tabs", {})
+            raw.setdefault("relays", {})
+            raw.setdefault("modelRestores", {})
+            return raw
+    except Exception:
+        pass
+    return {"tabs": {}, "relays": {}, "modelRestores": {}}
+
+
+def save_shared_automation_state(state: dict[str, Any], path: Path | None = None) -> None:
+    target = path or _get_auto_relay_state_path()
+    try:
+        mode_state.atomic_write_text(target, json.dumps(state, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+
+
+def attempt_auto_restore_gemini_model(
+    tab_id: int,
+    snap: dict[str, Any],
+    *,
+    target_model: str = "carbon",
+    tracker: dict[str, Any] | None = None,
+    now_ts: float | None = None,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """DBG-15: Automatically switch a Gemini tab off '自动/Auto' back to target_model (default 'carbon') once quota is available."""
+    wanted = str(target_model or "carbon").strip().lower()
+    if wanted not in mode_state.VALID_MODELS:
+        wanted = "carbon"
+    if not isinstance(snap, dict) or not snap.get("ok"):
+        return {"attempted": False, "restored": False, "reason": "snap_not_ok"}
+    if not is_auto_or_weak_gemini_model(snap):
+        return {"attempted": False, "restored": True, "reason": "already_strong_model", "current": snap.get("liveDomModelLabel") or snap.get("contextModel")}
+    if is_quota_currently_blocking(snap):
+        return {"attempted": False, "restored": False, "reason": "quota_still_blocking"}
+    now = time.time() if now_ts is None else float(now_ts)
+    if _is_effective_active(snap, now_ts=now):
+        return {"attempted": False, "restored": False, "reason": "tab_currently_active"}
+    if int(snap.get("composerDraftLen") or 0) > 0:
+        return {"attempted": False, "restored": False, "reason": "composer_has_draft"}
+
+    state_obj = tracker if isinstance(tracker, dict) else load_shared_automation_state()
+    m_map = state_obj.setdefault("modelRestores", {})
+    entry = m_map.setdefault(str(int(tab_id)), {"timestamps": [], "lastFailTs": 0.0})
+    if float(entry.get("lastFailTs") or 0.0) > 0 and (now - float(entry["lastFailTs"])) < 300.0:
+        return {"attempted": False, "restored": False, "reason": "cooldown_after_recent_failure"}
+    recent = [float(t) for t in entry.get("timestamps", []) if (now - float(t)) < 1800.0]
+    entry["timestamps"] = recent
+    if len(recent) >= 3:
+        return {"attempted": False, "restored": False, "reason": "rate_limit_3_in_30m"}
+
+    try:
+        res = _rpc(
+            "intervene",
+            tab_id=int(tab_id),
+            payload={"interveneAction": "select_model", "model": wanted},
+            timeout_sec=45.0,
+        )
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+
+    recent.append(now)
+    entry["timestamps"] = recent
+    ok = bool(isinstance(res, dict) and res.get("ok"))
+    if not ok:
+        entry["lastFailTs"] = now
+    else:
+        entry["lastFailTs"] = 0.0
+    if persist and tracker is None:
+        with mode_state.advisory_file_lock(_get_auto_relay_state_path()):
+            disk_st = load_shared_automation_state()
+            disk_st.setdefault("modelRestores", {})[str(int(tab_id))] = entry
+            save_shared_automation_state(disk_st)
+    return {
+        "attempted": True,
+        "restored": ok,
+        "targetModel": wanted,
+        "before": res.get("before") if isinstance(res, dict) else "",
+        "after": res.get("after") if isinstance(res, dict) else "",
+        "error": None if ok else (res.get("error") if isinstance(res, dict) else str(res)),
+    }
+
+
+def build_worker_to_director_relay_prompt(worker_tab_id: int, w_snap: dict[str, Any]) -> str:
+    """Compose a compact, actionable callback prompt notifying Gemini Director of Build Worker DONE/BLOCKED."""
+    w_turn = int(w_snap.get("turnCount") or 0)
+    w_sent = str(w_snap.get("sentinel") or "DONE")
+    w_reason = str(w_snap.get("sentinelReason") or "").strip()
+    w_ctx = w_snap.get("contextTokens")
+    w_src = str(w_snap.get("contextTokenSource") or "")
+    w_oom = str(w_snap.get("oomRisk") or "low")
+    tail = str(w_snap.get("lastAssistantReply") or w_snap.get("lastReplyTail") or "").strip()[-1200:]
+    rot_note = ""
+    if bool(w_snap.get("contextHighRisk")) or w_oom == "high":
+        rot_note = (
+            f"\n[ROTATION ADVISORY] Build session is heavy (turn={w_turn}, contextTokens={w_ctx} [{w_src}], oomRisk={w_oom}). "
+            "After verifying disk outputs, ensure HANDOFF.md is updated and rotate Build via web_intervene(action='new_session') before dispatching the next heavy wave."
+        )
+    header = (
+        f"[AUTO-RELAY FROM BUILD WORKER tab={worker_tab_id} turn={w_turn} sentinel={w_sent}]"
+        + (f" reason={w_reason}" if w_reason else "")
+    )
+    return (
+        f"{header}{rot_note}\n"
+        f"Build Worker latest reply tail:\n{tail}\n\n"
+        "Please verify the worker's outputs/checkpoints via webcodex.* / web_supervise_worker and continue orchestrating the next step."
+    )
+
+
+
+def maybe_resident_auto_heal_and_relay(
+    enriched_workers: list[dict[str, Any]],
+    mstate: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+    state_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """DBG-01 & DBG-03 Resident Fallback: Execute compaction tool re-injection & Worker->Director relay
+    directly inside host web_list_workers / web_supervise_worker even when watch_worker.py is not running.
+
+    Shares auto-relay-state.json with watch_worker.py so actions are strictly deduplicated across processes.
+    Never touches Gemini UI when Worker has no new terminal DONE/BLOCKED sentinel.
+    """
+    actions: list[dict[str, Any]] = []
+    if str(mstate.get("mode") or "") != "direct":
+        return actions
+    bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
+    d_tid = mode_state.parse_opt_tab_id(bt.get("directorTabId"))
+    w_tid = mode_state.parse_opt_tab_id(bt.get("workerTabId"))
+    if not w_tid:
+        return actions
+    by_id = {int(w["tabId"]): w for w in enriched_workers if isinstance(w, dict) and isinstance(w.get("tabId"), int)}
+    w_snap = by_id.get(int(w_tid))
+    if not isinstance(w_snap, dict) or not w_snap.get("ok"):
+        return actions
+    now = time.time() if now_ts is None else float(now_ts)
+    if _is_effective_active(w_snap, now_ts=now):
+        return actions
+    w_turn = int(w_snap.get("turnCount") or 0)
+    w_sent = str(w_snap.get("sentinel") or "")
+    if w_turn <= 0 or w_sent not in ("DONE", "BLOCKED"):
+        return actions
+
+    target_file = state_path or _get_auto_relay_state_path()
+
+    # Path A (DBG-03): Worker hit post-compaction tool-declaration-loss BLOCKED -> auto-reinject webcodex.* tools
+    if w_sent == "BLOCKED" and is_tool_declaration_loss_block(w_snap):
+        with mode_state.advisory_file_lock(target_file):
+            st = load_shared_automation_state(target_file)
+            tentry = st.setdefault("tabs", {}).setdefault(str(int(w_tid)), {"timestamps": [], "last_turn": None, "last_ts": 0.0})
+            recent = [float(t) for t in tentry.get("timestamps", []) if (now - float(t)) < 900.0]
+            tentry["timestamps"] = recent
+            if tentry.get("last_turn") == w_turn or len(recent) >= 2:
+                return actions
+            prompt = (
+                "MCP tool declarations (webcodex.*) have been automatically re-injected after server-side context compaction. "
+                "Verify your latest disk checkpoint and resume autonomously from where you paused without redoing completed steps."
+                + SENTINEL_INSTRUCTION
+            )
+            try:
+                disp = _rpc(
+                    "dispatch",
+                    tab_id=int(w_tid),
+                    payload={"prompt": prompt, "injectInstructions": "always", "autoSubmit": True, "forceOverwriteDraft": False},
+                    timeout_sec=28.0,
+                )
+            except Exception as exc:
+                disp = {"ok": False, "error": str(exc)}
+            if isinstance(disp, dict) and disp.get("ok") and disp.get("submitted"):
+                recent.append(now)
+                tentry["timestamps"] = recent
+                tentry["last_turn"] = w_turn
+                tentry["last_ts"] = now
+                save_shared_automation_state(st, target_file)
+                actions.append({"kind": "resident_compaction_reinject", "tabId": int(w_tid), "turnCount": w_turn, "ok": True})
+        return actions
+
+    # Path B (DBG-01): Worker finished DONE or hit genuine non-tool BLOCKED -> auto-relay to idle Director
+    if not d_tid:
+        return actions
+    d_snap = by_id.get(int(d_tid))
+    if not isinstance(d_snap, dict) or not d_snap.get("ok"):
+        return actions
+    if _is_effective_active(d_snap, now_ts=now):
+        return actions
+    if str(d_snap.get("sentinel") or "") == "DONE" or is_quota_currently_blocking(d_snap) or bool(d_snap.get("modelDowngraded")):
+        return actions
+    if int(d_snap.get("composerDraftLen") or 0) > 0:
+        return actions
+
+    pair_key = f"{int(w_tid)}->{int(d_tid)}"
+    sig = f"{int(w_tid)}:{w_turn}:{w_sent}"
+    with mode_state.advisory_file_lock(target_file):
+        st = load_shared_automation_state(target_file)
+        entry = st.setdefault("relays", {}).setdefault(pair_key, {"lastSig": "", "timestamps": []})
+        recent_r = [float(t) for t in entry.get("timestamps", []) if (now - float(t)) < 900.0]
+        entry["timestamps"] = recent_r
+        if entry.get("lastSig") == sig or len(recent_r) >= 4:
+            return actions
+        inj = "always" if (int(d_snap.get("turnCount") or 0) == 0 or is_tool_declaration_loss_block(d_snap) or has_server_compaction_drift(d_snap)) else "never"
+        relay_prompt = build_worker_to_director_relay_prompt(int(w_tid), w_snap)
+        try:
+            disp = _rpc(
+                "dispatch",
+                tab_id=int(d_tid),
+                payload={"prompt": relay_prompt, "injectInstructions": inj, "autoSubmit": True, "forceOverwriteDraft": False},
+                timeout_sec=28.0,
+            )
+        except Exception as exc:
+            disp = {"ok": False, "error": str(exc)}
+        if isinstance(disp, dict) and disp.get("ok") and disp.get("submitted"):
+            recent_r.append(now)
+            entry["timestamps"] = recent_r
+            entry["lastSig"] = sig
+            save_shared_automation_state(st, target_file)
+            actions.append({"kind": "resident_worker_to_director_relay", "workerTabId": int(w_tid), "directorTabId": int(d_tid), "turnCount": w_turn, "sentinel": w_sent, "ok": True})
+    return actions
 
 
 def _classify_health(
@@ -2022,6 +2319,14 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "workers": enriched,
             "recentTelemetry": telem,
         }
+        if (
+            caller == "host"
+            and args.get("auto_heal", True) is not False
+            and os.environ.get("WEB_SUPERVISOR_DISABLE_AUTO_HEAL", "") != "1"
+        ):
+            auto_acts = maybe_resident_auto_heal_and_relay(enriched, mstate)
+            if auto_acts:
+                out_list["autoActions"] = auto_acts
         # Detect stale boundTabs (closed/replaced tabs) so hosts get an immediate rebind hint (0 extra RPCs)
         live_ids = {int(w["tabId"]) for w in workers if isinstance(w, dict) and isinstance(w.get("tabId"), int)}
         bt = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
@@ -2351,7 +2656,20 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "autoSubmit": True,
             "forceOverwriteDraft": bool(args.get("force_overwrite_draft", False)),
         }
+        model_restore_info: dict[str, Any] | None = None
+        if (
+            profile == "gemini_iterative"
+            and args.get("auto_restore_model", True) is not False
+            and probe.get("ok")
+            and is_auto_or_weak_gemini_model(probe)
+            and not is_quota_currently_blocking(probe)
+        ):
+            dm_map = mstate.get("desiredModels") if isinstance(mstate.get("desiredModels"), dict) else {}
+            wanted_dm = str(dm_map.get("director") or "carbon").strip().lower()
+            model_restore_info = attempt_auto_restore_gemini_model(tab_id, probe, target_model=wanted_dm)
         disp = _rpc("dispatch", tab_id=tab_id, payload=dispatch_payload, timeout_sec=28.0)
+        if model_restore_info is not None and model_restore_info.get("attempted") and isinstance(disp, dict):
+            disp["modelAutoRestore"] = model_restore_info
         if compaction_tool_reinject and isinstance(disp, dict):
             disp["instructionsAutoUpgraded"] = "compaction_or_tool_loss"
         if not disp.get("ok"):
@@ -2446,7 +2764,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if action == "get_gemini_skills":
             skills_root = _THIS_DIR.parent / "skills" / "gemini-web"
             cur_mid = str(mstate.get("missionId") or "").strip()
-            wanted_names = ["web-supervisor-director", "web-supervisor-governance"]
+            wanted_names = ["web-supervisor-director", "web-supervisor-governance", "self-debug-loop"]
             loaded_skills: list[dict[str, Any]] = []
             missing_skills: list[str] = []
             for sname in wanted_names:
@@ -2489,6 +2807,16 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     build_quota_exhausted_at=(
                         str(args["build_quota_exhausted_at"])
                         if "build_quota_exhausted_at" in args and args["build_quota_exhausted_at"] is not None
+                        else None
+                    ),
+                    desired_director_model=(
+                        str(args["desired_director_model"])
+                        if "desired_director_model" in args and args["desired_director_model"] is not None
+                        else None
+                    ),
+                    desired_worker_model=(
+                        str(args["desired_worker_model"])
+                        if "desired_worker_model" in args and args["desired_worker_model"] is not None
                         else None
                     ),
                     clear_bound_tabs=bool(args.get("clear_bound_tabs", False)),
@@ -2629,12 +2957,22 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             model = str(args.get("model") or "").strip().lower()
             if model not in mode_state.VALID_MODELS:
                 return {"ok": False, "error": "invalid_model", "allowed": list(mode_state.VALID_MODELS)}
-            return _rpc(
+            sres = _rpc(
                 "intervene",
                 tab_id=tab_id,
                 payload={"interveneAction": "select_model", "model": model},
                 timeout_sec=45.0,
             )
+            if isinstance(sres, dict) and sres.get("ok"):
+                bt_cur = mstate.get("boundTabs") if isinstance(mstate.get("boundTabs"), dict) else {}
+                try:
+                    if mode_state.parse_opt_tab_id(bt_cur.get("directorTabId")) == tab_id:
+                        mode_state.update_mode_state(desired_director_model=model, updated_by=f"mcp:{caller}:select_model")
+                    elif mode_state.parse_opt_tab_id(bt_cur.get("workerTabId")) == tab_id:
+                        mode_state.update_mode_state(desired_worker_model=model, updated_by=f"mcp:{caller}:select_model")
+                except Exception:
+                    pass
+            return sres
         if action == "nudge":
             msg = str(args.get("message") or "").strip()
             if not msg:

@@ -890,4 +890,20 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(cBlk.insertText.length, 2);
   assert.equal(cBlk.insertText[0].opts.source, 'instructions');
 }
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (20/20, including P0/P1/v1.4.7 regressions)!');
+// Test 21 (v1.4.8 DBG-15): Gemini select_model('carbon') matches bare 'Carbon — 代码和复杂工作' menuitem without 'Gemini 4' prefix
+{
+  let curGemLabel = '自动';
+  const modeBtn = new MockEl('button', { 'aria-label': '打开模式选择器' }, '自动');
+  Object.defineProperty(modeBtn, 'textContent', { get: () => curGemLabel, configurable: true });
+  const optAuto = new MockEl('button', { class: 'gem-menu-item', role: 'menuitem' }, '自动 — 日常帮助');
+  const optCarbonBare = new MockEl('button', { class: 'gem-menu-item', role: 'menuitem' }, 'Carbon — 代码和复杂工作');
+  const gemMenu = new MockEl('div', { class: 'gem-menu', role: 'menu' }, '', [optAuto, optCarbonBare]);
+  const { handle: hGem, root: rGem } = makeSandbox({ siteMode: 'gemini' });
+  rGem.appendChild(modeBtn);
+  modeBtn.click = () => { modeBtn.clicked++; if (!rGem.children.includes(gemMenu)) rGem.appendChild(gemMenu); };
+  optCarbonBare.click = () => { optCarbonBare.clicked++; curGemLabel = 'Carbon'; gemMenu.remove(); };
+  const selRes = await hGem('intervene', { interveneAction: 'select_model', model: 'carbon' });
+  assert.equal(selRes.ok, true, JSON.stringify(selRes));
+  assert.equal(optCarbonBare.clicked, 1);
+}
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (21/21, including P0/P1/v1.4.8 regressions)!');
