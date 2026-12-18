@@ -951,7 +951,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     return {totalTurnNodes:nodes.length,recentTurns:turns,allTurnNodes:nodes};
   };
   const readServerTokenUsage=(mode,turnCount)=>{
-    if(!mode||!mode.startsWith("aistudio_build")||turnCount<=0)return null;
+    if(!mode||(!mode.startsWith("aistudio_build")&&mode!=="gemini")||turnCount<=0)return null;
     try{
       const raw=document.documentElement&&document.documentElement.dataset?document.documentElement.dataset.mcpTokenUsage:"";
       if(!raw)return null;
@@ -1014,7 +1014,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
             const low=liveDomModelLabel.toLowerCase();
             const isStrongDom=/(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)/i.test(low);
             if(isStrongDom)ds.mcpObservedStrongDomModel=liveDomModelLabel;
-            const isAutoOrWeak=/(?:^|\\b)(?:auto|fast|flash)(?:\\b|$)|自动|日常帮助/.test(low)&&!isStrongDom;
+            const isAutoOrWeak=/(?:^|[^a-z])(?:auto|fast|flash|hydrogen|lite)(?:[^a-z]|$)|自动|日常帮助|快速|轻量/.test(low)&&!isStrongDom;
             const prevStrong=/(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)/i.test(sel||stm||String(ds.mcpObservedStrongDomModel||""));
             if(isAutoOrWeak&&prevStrong){
               modelDowngraded=!0;
@@ -1090,6 +1090,39 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       if(el)return String("value" in el?el.value:(el.innerText||el.textContent||""));
     }catch{}
     return "";
+  };
+  const parseGeminiUsagePage=(mode)=>{
+    if(mode!=="gemini")return null;
+    try{
+      const pn=String(location.pathname||"").toLowerCase();
+      if(!/^\\/(?:usage|settings)(?:\\/|$)/.test(pn))return null;
+      const bodyTxt=String((document.body&&(document.body.innerText||document.body.textContent))||"").replace(/\\r\\n/g,"\\n");
+      if(!bodyTxt||bodyTxt.length<12)return null;
+      const parsePct=(re)=>{
+        const m=bodyTxt.match(re);
+        if(!m)return null;
+        const v=Number(m[1]);
+        return Number.isFinite(v)&&v>=0&&v<=100?v:null;
+      };
+      let fiveHourPct=parsePct(/(?:5\\s*(?:小时|h(?:our)?s?)|短期|short[- ]?term)[^\\n%]{0,80}?(\\d{1,3})\\s*%/i);
+      let weeklyPct=parsePct(/(?:每\\s*周|周\\s*(?:上限|限额|用量)|weekly)[^\\n%]{0,80}?(\\d{1,3})\\s*%/i);
+      if(fiveHourPct===null||weeklyPct===null){
+        const allPcts=Array.from(bodyTxt.matchAll(/(\\d{1,3})\\s*%/g)).map(m=>Number(m[1])).filter(v=>Number.isFinite(v)&&v>=0&&v<=100);
+        if(fiveHourPct===null&&allPcts.length>=1)fiveHourPct=allPcts[0];
+        if(weeklyPct===null&&allPcts.length>=2)weeklyPct=allPcts[1];
+      }
+      const m5r=bodyTxt.match(/(?:5\\s*(?:小时|h(?:our)?s?)[\\s\\S]{0,160}?(?:重置(?:时间)?|resets?\\s*(?:at|in|on)?)[:：\\s]*([^\\n]{3,42}))/i);
+      const mwr=bodyTxt.match(/(?:(?:每\\s*周|weekly)[\\s\\S]{0,160}?(?:重置(?:时间)?|resets?\\s*(?:at|in|on)?)[:：\\s]*([^\\n]{3,42}))/i);
+      if(fiveHourPct===null&&weeklyPct===null)return null;
+      return {
+        fiveHourPct,
+        weeklyPct,
+        fiveHourResetText:m5r?String(m5r[1]||"").trim():"",
+        weeklyResetText:mwr?String(mwr[1]||"").trim():"",
+        url:location.href,
+        capturedAt:Date.now(),
+      };
+    }catch{return null;}
   };
   const inspectNow=async(opts)=>{
     const adapter=await getAdapter();
@@ -1241,6 +1274,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
     const lastAssistantReply=lastAsst?lastAsst.text:"";
     const {sentinel,sentinelReason}=parseSentinel(lastAssistantReply);
     const imm=extractImmersivePanel(mode);
+    const geminiUsageQuota=parseGeminiUsagePage(mode);
     const effStopVisible=(mode==="gemini"&&turnCount===0&&!(wd&&wd.hasSessionActivity))?!1:stopVisible;
     const effBusy=!!(effStopVisible||(wd&&wd.busy&&!(mode==="gemini"&&turnCount===0&&!wd.hasSessionActivity))||runningExecCards>0||loadingPanels>0||(window.__mcpExecPending||0)>0);
     const effState=(mode==="gemini"&&turnCount===0&&!(wd&&wd.hasSessionActivity)&&state==="generating")?"idle":state;
@@ -1302,6 +1336,7 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       lastReplyLen:quotaExhausted?(quotaMessage.length+14):lastAssistantReply.length,
       lastReplyTail:quotaExhausted?(quotaMessage+" [daily limit]"):lastAssistantReply.slice(-300),
       fullReplyAvailable:!!(lastAssistantReply&&lastAssistantReply.length>0),
+      geminiUsageQuota,
       network:(()=>{try{const r=document.documentElement&&document.documentElement.dataset&&document.documentElement.dataset.mcpNetSignal;if(!r)return null;const o=JSON.parse(r);return o&&typeof o==="object"?o:null;}catch{return null;}})()
     };
     if(!(opts&&opts.summaryOnly)||!!(opts&&opts.includeFullReply)){
@@ -3031,6 +3066,18 @@ if (bgCode) {
       const tid = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : 0;
       if (tid > 0 && msg.signal && typeof msg.signal === "object") {
         enqueueNetEvent(tid, msg.signal, msg.fullReplyText || "");
+      }
+      try { sendResponse({ ok: true }); } catch {}
+      return false;
+    }
+    if (msg && msg.type === "supervisor:heartbeat") {
+      const tid = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : 0;
+      if (tid > 0 && msg.snapshot && typeof msg.snapshot === "object") {
+        fetch(ATP_BASE + "/supervisor/heartbeat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tabId: tid, ...msg.snapshot }),
+        }).catch(() => {});
       }
       try { sendResponse({ ok: true }); } catch {}
       return false;

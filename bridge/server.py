@@ -102,6 +102,10 @@ _atp_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 _sup_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 _sup_heartbeats: dict[int, dict[str, Any]] = {}
 _sup_gemini_last_turns: dict[int, int] = {}
+_sup_gemini_last_pruned: dict[int, int] = {}
+_sup_gemini_net_metered_at: dict[int, float] = {}
+_sup_gemini_session_stats: dict[str, dict[str, Any]] = {}
+_sup_gemini_quota_cache: dict[str, Any] = {}
 _TOOL_SCHEMA_CACHE: dict[str, dict[str, Any]] = {}
 _sup_net_signals: dict[int, dict[str, Any]] = {}
 _sup_net_events: dict[int, collections.deque[dict[str, Any]]] = {}
@@ -116,6 +120,150 @@ def _atp_is_extension_connected() -> bool:
         if _atp_sse_clients:
             return True
         return _atp_ext_last_seen > 0 and (time.time() - _atp_ext_last_seen) < 30.0
+
+
+def _gemini_quota_state_path() -> Path:
+    base = os.environ.get("MCP_SUPERASSISTANT_DIR", "").strip()
+    root = Path(base).expanduser() if base else (Path.home() / "mcp-superassistant")
+    return root / "gemini-quota-state.json"
+
+
+def _persist_gemini_quota_cache(quota_obj: dict[str, Any]) -> None:
+    try:
+        target = _gemini_quota_state_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(quota_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        pass
+
+
+def _ingest_tab_snapshot(
+    tab_id: int,
+    body: dict[str, Any],
+    now_ts: float,
+    *,
+    allow_delta_meter: bool = True,
+) -> dict[str, Any]:
+    """Absorb a tab inspect/heartbeat snapshot into _sup_heartbeats, monotonic Gemini session stats, and quota cache."""
+    global _atp_ext_last_seen
+    if not isinstance(tab_id, int) or isinstance(tab_id, bool) or tab_id <= 0 or not isinstance(body, dict):
+        return {}
+    compact_keys = (
+        "tabId", "site", "channelMode", "url", "title", "state", "busy",
+        "turnCount", "toolResultCount", "contextTokens", "contextTextChars",
+        "contextModel", "uiSelectedModel", "liveDomModelLabel", "modelDowngraded",
+        "quotaExhausted", "lastTurnRole", "lastReplyLen",
+    )
+    snap: dict[str, Any] = {k: body[k] for k in compact_keys if k in body}
+    snap["tabId"] = tab_id
+    snap["updatedAt"] = now_ts
+    wd = body.get("watchdog") if isinstance(body.get("watchdog"), dict) else {}
+    pruned_raw = body.get("prunedPanels") if isinstance(body.get("prunedPanels"), int) else wd.get("prunedPanels")
+    pruned_panels = int(pruned_raw) if isinstance(pruned_raw, int) and not isinstance(pruned_raw, bool) and pruned_raw > 0 else 0
+    snap["prunedPanels"] = pruned_panels
+
+    gem_delta = 0
+    gem_ctx_tok = 0
+    gem_ctx_chars = 0
+    quota_to_persist: dict[str, Any] | None = None
+
+    with _atp_lock:
+        _atp_ext_last_seen = now_ts
+        _sup_heartbeats[tab_id] = snap
+        net = body.get("network")
+        if isinstance(net, dict) and net:
+            net_copy = dict(net)
+            net_copy["updatedAt"] = now_ts
+            _sup_net_signals[tab_id] = net_copy
+
+        g_quota = body.get("geminiUsageQuota")
+        if isinstance(g_quota, dict) and (g_quota.get("fiveHourPct") is not None or g_quota.get("weeklyPct") is not None):
+            q_rec = {
+                "fiveHourPct": g_quota.get("fiveHourPct"),
+                "weeklyPct": g_quota.get("weeklyPct"),
+                "fiveHourResetText": str(g_quota.get("fiveHourResetText") or "").strip(),
+                "weeklyResetText": str(g_quota.get("weeklyResetText") or "").strip(),
+                "url": str(g_quota.get("url") or snap.get("url") or "").strip(),
+                "tabId": tab_id,
+                "capturedAt": now_ts,
+            }
+            _sup_gemini_quota_cache.clear()
+            _sup_gemini_quota_cache.update(q_rec)
+            quota_to_persist = dict(q_rec)
+
+        is_gem = (str(snap.get("channelMode") or "").lower() == "gemini") or (str(snap.get("site") or "").lower() == "gemini")
+        tc_raw = snap.get("turnCount")
+        raw_url = str(snap.get("url") or "").split("?", 1)[0].split("#", 1)[0].strip()
+        if is_gem and raw_url and "/app/" in raw_url:
+            st = _sup_gemini_session_stats.setdefault(
+                raw_url,
+                {
+                    "tabId": tab_id,
+                    "url": raw_url,
+                    "peakDomContextChars": 0,
+                    "maxPrunedPanels": 0,
+                    "observedModelTurns": 0,
+                    "estimatedTrueContextTokens": 0,
+                    "updatedAt": now_ts,
+                },
+            )
+            cur_chars = int(snap.get("contextTextChars") or 0) if isinstance(snap.get("contextTextChars"), (int, float)) else 0
+            cur_tok = int(snap.get("contextTokens") or 0) if isinstance(snap.get("contextTokens"), (int, float)) else 0
+            st["tabId"] = tab_id
+            st["peakDomContextChars"] = max(int(st.get("peakDomContextChars") or 0), max(0, cur_chars))
+            st["maxPrunedPanels"] = max(int(st.get("maxPrunedPanels") or 0), pruned_panels)
+            est_chars = int(st["peakDomContextChars"]) + int(st["maxPrunedPanels"]) * 2500
+            est_tok = max(max(0, cur_tok), int(round(est_chars / 3.5))) if est_chars > 0 else max(0, cur_tok)
+            st["estimatedTrueContextTokens"] = est_tok
+            st["updatedAt"] = now_ts
+            gem_ctx_tok = est_tok
+            gem_ctx_chars = est_chars
+
+        if is_gem and allow_delta_meter:
+            recently_net_metered = (now_ts - float(_sup_gemini_net_metered_at.get(tab_id, 0.0))) < 120.0
+            prev_tc = _sup_gemini_last_turns.get(tab_id)
+            prev_pruned = _sup_gemini_last_pruned.get(tab_id)
+            if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw >= 0:
+                if not recently_net_metered and prev_tc is not None and tc_raw > prev_tc:
+                    diff = tc_raw - prev_tc
+                    if diff >= 2:
+                        gem_delta = min(diff // 2, 8)
+                    elif diff == 1 and str(snap.get("lastTurnRole") or "").strip().lower() == "assistant":
+                        gem_delta = 1
+                _sup_gemini_last_turns[tab_id] = tc_raw
+            if not recently_net_metered and gem_delta == 0 and prev_pruned is not None and pruned_panels > prev_pruned:
+                gem_delta = min(pruned_panels - prev_pruned, 5)
+            _sup_gemini_last_pruned[tab_id] = pruned_panels
+            if gem_delta > 0 and raw_url in _sup_gemini_session_stats:
+                _sup_gemini_session_stats[raw_url]["observedModelTurns"] = int(_sup_gemini_session_stats[raw_url].get("observedModelTurns") or 0) + gem_delta
+
+        stale = [k for k, v in _sup_heartbeats.items() if now_ts - float(v.get("updatedAt", 0.0)) > 600.0]
+        for k in stale:
+            _sup_heartbeats.pop(k, None)
+
+    if quota_to_persist is not None:
+        _persist_gemini_quota_cache(quota_to_persist)
+
+    if gem_delta > 0 and os.environ.get("WEBCODEX_DISABLE_TELEMETRY", "").strip() != "1":
+        tl = _load_token_ledger()
+        if tl is not None and hasattr(tl, "record_gemini_turn_delta"):
+            try:
+                _to_int = getattr(tl, "_to_nonneg_int", lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0)
+                g_model = str(snap.get("liveDomModelLabel") or snap.get("uiSelectedModel") or snap.get("contextModel") or "")
+                tl.record_gemini_turn_delta(
+                    tab_id=tab_id,
+                    turn_delta=gem_delta,
+                    model=g_model,
+                    context_tokens=gem_ctx_tok or _to_int(snap.get("contextTokens")),
+                    context_text_chars=gem_ctx_chars or _to_int(snap.get("contextTextChars")),
+                    last_reply_chars=_to_int(snap.get("lastReplyLen")),
+                    usage_source="gemini_snapshot_delta",
+                )
+            except Exception:
+                pass
+    return snap
 
 
 def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
@@ -301,6 +449,8 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         "tabs": tabs,
                         "heartbeats": hbs,
                         "netSignals": net_sigs,
+                        "geminiQuota": dict(_sup_gemini_quota_cache) if _sup_gemini_quota_cache else None,
+                        "geminiSessionStats": {k: dict(v) for k, v in list(_sup_gemini_session_stats.items())[-20:]},
                         "activePendingCount": pending_count,
                     },
                 )
@@ -330,6 +480,8 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         "tabs": tabs,
                         "heartbeats": hbs,
                         "netSignals": net_sigs,
+                        "geminiQuota": dict(_sup_gemini_quota_cache) if _sup_gemini_quota_cache else None,
+                        "geminiSessionStats": {k: dict(v) for k, v in list(_sup_gemini_session_stats.items())[-20:]},
                     },
                 )
                 return
@@ -538,46 +690,11 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                     return
                 tab_id = body.get("tabId")
                 now_ts = time.time()
-                with _atp_lock:
-                    _atp_ext_last_seen = now_ts
-                    gem_delta = 0
-                    gem_snap: dict[str, Any] = {}
-                    if isinstance(tab_id, int) and not isinstance(tab_id, bool):
-                        snap = dict(body)
-                        snap["updatedAt"] = now_ts
-                        _sup_heartbeats[tab_id] = snap
-                        net = body.get("network")
-                        if isinstance(net, dict) and net:
-                            net_copy = dict(net)
-                            net_copy["updatedAt"] = now_ts
-                            _sup_net_signals[tab_id] = net_copy
-                        is_gem = (str(body.get("channelMode") or "").lower() == "gemini") or (str(body.get("site") or "").lower() == "gemini")
-                        tc_raw = body.get("turnCount")
-                        if is_gem and isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw >= 0:
-                            prev_tc = _sup_gemini_last_turns.get(tab_id)
-                            if prev_tc is not None and tc_raw > prev_tc:
-                                gem_delta = min(tc_raw - prev_tc, 10)
-                                gem_snap = snap
-                            _sup_gemini_last_turns[tab_id] = tc_raw
-                    stale = [k for k, v in _sup_heartbeats.items() if now_ts - float(v.get("updatedAt", 0.0)) > 300.0]
-                    for k in stale:
-                        _sup_heartbeats.pop(k, None)
-                if gem_delta > 0 and os.environ.get("WEBCODEX_DISABLE_TELEMETRY", "").strip() != "1":
-                    tl = _load_token_ledger()
-                    if tl is not None and hasattr(tl, "record_gemini_turn_delta"):
-                        try:
-                            _to_int = getattr(tl, "_to_nonneg_int", lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0)
-                            g_model = str(gem_snap.get("liveDomModelLabel") or gem_snap.get("uiSelectedModel") or gem_snap.get("contextModel") or "")
-                            tl.record_gemini_turn_delta(
-                                tab_id=tab_id,
-                                turn_delta=gem_delta,
-                                model=g_model,
-                                context_tokens=_to_int(gem_snap.get("contextTokens")),
-                                context_text_chars=_to_int(gem_snap.get("contextTextChars")),
-                                last_reply_chars=_to_int(gem_snap.get("lastReplyLen")),
-                            )
-                        except Exception:
-                            pass
+                if isinstance(tab_id, int) and not isinstance(tab_id, bool) and tab_id > 0:
+                    _ingest_tab_snapshot(tab_id, body, now_ts, allow_delta_meter=True)
+                else:
+                    with _atp_lock:
+                        _atp_ext_last_seen = now_ts
                 self._send_json(200, {"ok": True})
                 return
 
@@ -662,24 +779,51 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                         try:
                             _to_int = getattr(tl, "_to_nonneg_int", lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and v > 0 else 0)
                             eff_model = str(sig.get("model") or "").strip()
+                            hb_ref: dict[str, Any] = {}
+                            sess_ref: dict[str, Any] = {}
+                            with _atp_lock:
+                                hb_ref = dict(_sup_heartbeats.get(tab_id) or {})
+                                sess_url = str(hb_ref.get("url") or "").split("?", 1)[0].split("#", 1)[0]
+                                if sess_url:
+                                    sess_ref = dict(_sup_gemini_session_stats.get(sess_url) or {})
+                                if tab_site.lower() == "gemini" and sig_phase == "completed":
+                                    _sup_gemini_net_metered_at[tab_id] = now_ts
+                                    if sess_url and sess_url in _sup_gemini_session_stats:
+                                        _sup_gemini_session_stats[sess_url]["observedModelTurns"] = int(_sup_gemini_session_stats[sess_url].get("observedModelTurns") or 0) + 1
                             if not eff_model:
-                                with _atp_lock:
-                                    hb_ref = _sup_heartbeats.get(tab_id) or {}
                                 eff_model = str(hb_ref.get("uiSelectedModel") or hb_ref.get("contextModel") or hb_ref.get("liveDomModelLabel") or "").strip()
-                            tl.record_model_turn(
-                                tab_id=tab_id,
-                                site=tab_site,
-                                rpc_method=str(sig.get("rpcMethod") or ""),
-                                model=eff_model,
-                                usage=sig.get("usage") if isinstance(sig.get("usage"), dict) else None,
-                                phase=sig_phase,
-                                request_bytes=_to_int(sig.get("requestSizeBytes")),
-                                response_bytes=_to_int(sig.get("bytesReceived")),
-                                thought_chars=_to_int(sig.get("thoughtChars")),
-                                reply_chars=_to_int(sig.get("replyChars")),
-                                duration_ms=_to_int(sig.get("durationMs")),
-                                stream_id=_to_int(sig.get("streamId")),
-                            )
+                            sig_usage = sig.get("usage") if isinstance(sig.get("usage"), dict) else None
+                            if tab_site.lower() == "gemini" and sig_phase == "completed" and sig_usage is None and hasattr(tl, "record_gemini_turn_delta"):
+                                est_ctx_tok = _to_int(sess_ref.get("estimatedTrueContextTokens")) or _to_int(hb_ref.get("contextTokens"))
+                                est_ctx_chars = max(_to_int(sess_ref.get("peakDomContextChars")), _to_int(hb_ref.get("contextTextChars")))
+                                reply_c = _to_int(sig.get("replyChars")) + _to_int(sig.get("thoughtChars"))
+                                if reply_c <= 0:
+                                    reply_c = _to_int(hb_ref.get("lastReplyLen"))
+                                tl.record_gemini_turn_delta(
+                                    tab_id=tab_id,
+                                    turn_delta=1,
+                                    model=eff_model,
+                                    context_tokens=est_ctx_tok,
+                                    context_text_chars=est_ctx_chars,
+                                    last_reply_chars=reply_c,
+                                    usage_source="gemini_net_event_est",
+                                    rpc_method=str(sig.get("rpcMethod") or "StreamGenerate"),
+                                )
+                            else:
+                                tl.record_model_turn(
+                                    tab_id=tab_id,
+                                    site=tab_site,
+                                    rpc_method=str(sig.get("rpcMethod") or ""),
+                                    model=eff_model,
+                                    usage=sig_usage,
+                                    phase=sig_phase,
+                                    request_bytes=_to_int(sig.get("requestSizeBytes")),
+                                    response_bytes=_to_int(sig.get("bytesReceived")),
+                                    thought_chars=_to_int(sig.get("thoughtChars")),
+                                    reply_chars=_to_int(sig.get("replyChars")),
+                                    duration_ms=_to_int(sig.get("durationMs")),
+                                    stream_id=_to_int(sig.get("streamId")),
+                                )
                         except Exception:
                             pass
                 self._send_json(200, {"ok": True, "tabId": tab_id, "bridgeSeq": next_seq, "eventSeq": next_seq})
@@ -689,13 +833,27 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 if not self._check_supervisor_auth(require_token_or_ext_origin=True):
                     return
                 req_id = str(body.get("requestId") or "").strip()
+                now_ts = time.time()
                 with _atp_lock:
-                    _atp_ext_last_seen = time.time()
+                    _atp_ext_last_seen = now_ts
                     entry = _sup_pending.get(req_id)
                     if entry is not None:
                         ev, box = entry
                         box.update(body)
                         ev.set()
+                # Absorb live inspect / list_workers snapshots into _sup_heartbeats + Gemini monotonic tracker immediately
+                # (works even before extension reload so net_event model backfill & Gemini metering are always live).
+                try:
+                    if body.get("ok"):
+                        ack_workers = body.get("workers")
+                        if isinstance(ack_workers, list):
+                            for w_item in ack_workers:
+                                if isinstance(w_item, dict) and w_item.get("responsive") and isinstance(w_item.get("tabId"), int):
+                                    _ingest_tab_snapshot(int(w_item["tabId"]), w_item, now_ts, allow_delta_meter=True)
+                        elif isinstance(body.get("tabId"), int) and ("channelMode" in body or "liveDomModelLabel" in body or "geminiUsageQuota" in body):
+                            _ingest_tab_snapshot(int(body["tabId"]), body, now_ts, allow_delta_meter=True)
+                except Exception:
+                    pass
                 self._send_json(200, {"ok": True})
                 return
 

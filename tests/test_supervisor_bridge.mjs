@@ -941,4 +941,103 @@ function makeSandbox({ siteMode = 'aistudio_build', draft = '', turns = [], stop
   assert.equal(resB.ok, true, JSON.stringify(resB));
   assert.equal(eiCarbon.clicked, 1);
 }
-console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (22/22, including P0/P1/v1.4.9 DBG-16 regressions)!');
+// Test 23 (v1.4.11): Gemini silent downgrade Carbon -> Hydrogen sets modelDowngraded=true
+{
+  let curLbl = 'Carbon';
+  const modeBtn = new MockEl('button', { 'aria-label': '打开模式选择器' }, curLbl);
+  Object.defineProperty(modeBtn, 'textContent', { get: () => curLbl, configurable: true });
+  const root = new MockEl('div', { id: 'root' }, '', [modeBtn]);
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://gemini.google.com/app/test_h2', pathname: '/app/test_h2' },
+    document: {
+      title: 'Gemini',
+      documentElement: { dataset: {} },
+      querySelector: (s) => root.querySelector(s),
+      querySelectorAll: (s) => root.querySelectorAll(s),
+      getElementsByTagName: () => new Array(50),
+    },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    $e: () => true, pr: () => false, Ir: () => false,
+    setTimeout,
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const s1 = await sb.__testHandle('inspect', {});
+  assert.equal(s1.ok, true);
+  assert.equal(s1.liveDomModelLabel, 'Carbon');
+  assert.equal(s1.modelDowngraded, false);
+  curLbl = 'Hydrogen';
+  const s2 = await sb.__testHandle('inspect', {});
+  assert.equal(s2.ok, true);
+  assert.equal(s2.liveDomModelLabel, 'Hydrogen');
+  assert.equal(s2.modelDowngraded, true);
+  assert.equal(s2.uiSelectedModel, 'gemini-auto-downgraded');
+}
+// Test 24 (v1.4.11): gemini.google.com/usage read-only DOM parsing returns geminiUsageQuota
+{
+  const bodyEl = new MockEl('div', {}, '用量限额\n5 小时限额 88% 重置时间：13:54\n每周限额 31% 重置时间：12-23 22:54');
+  bodyEl.innerText = bodyEl.textContent;
+  const root = new MockEl('div', { id: 'root' }, '', [bodyEl]);
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://gemini.google.com/usage', pathname: '/usage' },
+    document: {
+      title: '用量 - Google Gemini',
+      body: bodyEl,
+      documentElement: { dataset: {} },
+      querySelector: (s) => root.querySelector(s),
+      querySelectorAll: (s) => root.querySelectorAll(s),
+      getElementsByTagName: () => new Array(50),
+    },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    $e: () => true, pr: () => false, Ir: () => false,
+    setTimeout,
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const snap = await sb.__testHandle('inspect', {});
+  assert.equal(snap.ok, true);
+  assert.ok(snap.geminiUsageQuota, 'Expected geminiUsageQuota on /usage');
+  assert.equal(snap.geminiUsageQuota.fiveHourPct, 88);
+  assert.equal(snap.geminiUsageQuota.weeklyPct, 31);
+  assert.ok(snap.geminiUsageQuota.fiveHourResetText.includes('13:54'));
+}
+// Test 25 (v1.4.11): readServerTokenUsage accepts Gemini Web mode when token_tap_main.js publishes usage
+{
+  const u1 = new MockEl('user-query', {}, 'Hi');
+  const a1 = new MockEl('model-response', {}, 'Hello');
+  const root = new MockEl('div', { id: 'root' }, '', [u1, a1]);
+  const ds = {
+    mcpTokenUsage: JSON.stringify({
+      model: 'models/gemini-4-carbon',
+      promptTokens: 54000,
+      uncachedInputTokens: 12000,
+      cachedInputTokens: 42000,
+      outputTokens: 900,
+      rpc: 'StreamGenerate',
+      ts: Date.now(),
+    }),
+  };
+  const sb = {
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    location: { href: 'https://gemini.google.com/app/test123', pathname: '/app/test123' },
+    document: {
+      title: 'Gemini',
+      documentElement: { dataset: ds },
+      querySelector: (s) => root.querySelector(s),
+      querySelectorAll: (s) => root.querySelectorAll(s),
+      getElementsByTagName: () => new Array(50),
+    },
+    window: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    $e: () => true, pr: () => false, Ir: () => false,
+    setTimeout,
+  };
+  vm.createContext(sb);
+  vm.runInContext(fnSource, sb);
+  const snap = await sb.__testHandle('inspect', {});
+  assert.equal(snap.ok, true);
+  assert.equal(snap.contextTokens, 54000);
+  assert.equal(snap.contextCachedTokens, 42000);
+}
+console.log('ALL SUPERVISOR BRIDGE VM TESTS PASSED (25/25, including P0/P1/v1.4.11 quota/Hydrogen/usage regressions)!');

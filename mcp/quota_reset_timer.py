@@ -73,7 +73,13 @@ def _inspect(tab_id: int) -> dict[str, Any]:
     return snap
 
 
-def _probe_once(tab_id: int, probe_timeout_sec: float, poll_sec: float) -> tuple[str, dict[str, Any]]:
+def _probe_once(
+    tab_id: int,
+    probe_timeout_sec: float,
+    poll_sec: float,
+    *,
+    allow_heavy_probe: bool = False,
+) -> tuple[str, dict[str, Any]]:
     """Return (outcome, detail) where outcome is available/blocked/busy/unavailable/unknown."""
     before = _inspect(tab_id)
     if not before.get("ok"):
@@ -84,6 +90,24 @@ def _probe_once(tab_id: int, probe_timeout_sec: float, poll_sec: float) -> tuple
         return "busy", {"reason": "director_is_active", "inspect": before}
     if int(before.get("composerDraftLen") or 0) > 0:
         return "busy", {"reason": "human_draft_present", "inspect": before}
+
+    # v1.4.11: Zero-compute recovery check via cached Gemini usage-page percentage before spending a prompt
+    q_state = sup.load_gemini_quota_state()
+    if q_state.get("fresh") and isinstance(q_state.get("fiveHourPct"), int):
+        if int(q_state["fiveHourPct"]) >= sup.GEMINI_QUOTA_HARD_BRAKE_PCT:
+            return "blocked", {"reason": "usage_page_quota_high", "quota": q_state, "inspect": before}
+        if int(q_state["fiveHourPct"]) < 50:
+            return "available", {"reason": "usage_page_quota_recovered", "quota": q_state, "inspect": before}
+
+    # Avoid burning ~3-4% of a fresh 5h compute window by sending PROBE_PROMPT inside a heavy 120K+ session
+    gem_weight = sup.evaluate_gemini_session_weight(before)
+    if not allow_heavy_probe and gem_weight.get("geminiRotationRecommended"):
+        return "blocked", {
+            "reason": "heavy_session_probe_skipped",
+            "sessionWeight": gem_weight,
+            "hint": "Rotate heavy Gemini session (new_session) or open gemini.google.com/usage for 0-cost reset detection, or pass --allow-heavy-probe.",
+            "inspect": before,
+        }
 
     disp = sup._rpc(
         "dispatch",
@@ -158,6 +182,7 @@ def main() -> int:
     parser.add_argument("--check-now", action="store_true", help="Run the first probe immediately instead of after --poll-sec.")
     parser.add_argument("--target-model", default=None, help="Desired Gemini model to auto-select upon quota recovery (defaults to supervisor-mode desiredModels.director or carbon).")
     parser.add_argument("--no-auto-select-model", action="store_true", help="Disable automatic select_model failback upon quota recovery.")
+    parser.add_argument("--allow-heavy-probe", action="store_true", help="Allow sending PROBE_PROMPT even when the Gemini session is heavy (>=120K est tokens or >=20 pruned panels).")
     args = parser.parse_args()
 
     poll_sec = max(60.0, float(args.poll_sec))
@@ -225,7 +250,9 @@ def main() -> int:
             return 2
 
         polls += 1
-        outcome, detail = _probe_once(tab_id, probe_timeout_sec, min(poll_sec, 15.0))
+        outcome, detail = _probe_once(
+            tab_id, probe_timeout_sec, min(poll_sec, 15.0), allow_heavy_probe=bool(args.allow_heavy_probe)
+        )
         _emit(
             "quota_reset_timer_poll",
             0,

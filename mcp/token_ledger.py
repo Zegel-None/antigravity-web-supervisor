@@ -371,9 +371,11 @@ def record_gemini_turn_delta(
     context_tokens: int = 0,
     context_text_chars: int = 0,
     last_reply_chars: int = 0,
+    usage_source: str = "gemini_heartbeat_delta",
+    rpc_method: str = "",
     ledger_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Record estimated Gemini Web turn consumption from heartbeat turnCount deltas (DBG-10)."""
+    """Record estimated Gemini Web turn consumption from StreamGenerate net_events or inspect/heartbeat deltas (DBG-10)."""
     delta = _to_nonneg_int(turn_delta)
     if delta <= 0:
         return None
@@ -391,6 +393,8 @@ def record_gemini_turn_delta(
     pt_total = pt_one * delta
     out_est = estimate_tokens_from_bytes(_to_nonneg_int(last_reply_chars)) if _to_nonneg_int(last_reply_chars) > 0 else 0
     est_usd = estimate_cost_usd(norm_m, pt_total, 0, out_est, prompt_tokens=pt_one if pt_one > 0 else pt_total)
+    eff_rpc = str(rpc_method or "").strip() or f"gemini_heartbeat_x{delta}"
+    eff_src = str(usage_source or "").strip() or "gemini_heartbeat_delta"
     with _LEDGER_LOCK:
         row: dict[str, Any] = {
             "ts": _utc_now_iso(),
@@ -399,11 +403,11 @@ def record_gemini_turn_delta(
             "tab_id": int(tab_id or 0),
             "site": "Gemini",
             "applet_id": "",
-            "rpc_method": f"gemini_heartbeat_x{delta}",
+            "rpc_method": eff_rpc,
             "phase": "completed",
             "model": norm_m,
             "exact": False,
-            "usage_source": "gemini_heartbeat_delta",
+            "usage_source": eff_src,
             "prompt_tokens": pt_total,
             "uncached_input_tokens": pt_total,
             "cached_input_tokens": 0,

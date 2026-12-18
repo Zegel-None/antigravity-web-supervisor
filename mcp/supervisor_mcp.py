@@ -45,7 +45,7 @@ from transport import (  # noqa: E402
     parse_network_signal,
 )
 
-SERVER_VERSION = "1.4.10"
+SERVER_VERSION = "1.4.11"
 BRIDGE_BASE = os.environ.get("WEB_SUPERVISOR_BRIDGE_URL", "http://127.0.0.1:17755").rstrip("/")
 LOG_DIR = mode_state.get_base_dir()
 TELEMETRY_FILE = LOG_DIR / "tool-telemetry.jsonl"
@@ -215,6 +215,16 @@ TOOLS: list[dict[str, Any]] = [
                     "default": False,
                     "description": "If false (default), refuses to send if the composer already has an unsent human draft.",
                 },
+                "force_ignore_quota_brake": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If false (default), blocks dispatching to Gemini Web when cached 5h usage >= 90% hard brake.",
+                },
+                "allow_weak_model": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If false (default), refuses to dispatch to a Gemini Web tab stuck on Auto/Hydrogen when automatic restore to desired model fails.",
+                },
             },
             "required": ["tab_id", "prompt"],
             "additionalProperties": False,
@@ -352,6 +362,7 @@ TOOLS: list[dict[str, Any]] = [
                         "read_full_reply",
                         "cdp_status",
                         "token_stats",
+                        "quota_status",
                         "switch_clash_node",
                         "retry_error",
                         "dismiss_alert",
@@ -1486,7 +1497,124 @@ def has_server_compaction_drift(inspect_data: dict[str, Any]) -> bool:
 
 
 _STRONG_GEMINI_MODEL_RE = re.compile(r"(?:carbon|neon|pro|thinking|代码和复杂工作|更深入的分析)", re.IGNORECASE)
-_AUTO_OR_WEAK_GEMINI_MODEL_RE = re.compile(r"(?:^|)(?:auto|fast|flash)(?:|$)|自动|日常帮助", re.IGNORECASE)
+_AUTO_OR_WEAK_GEMINI_MODEL_RE = re.compile(
+    r"(?:^|[^a-z])(?:auto|fast|flash|hydrogen|lite)(?:[^a-z]|$)|自动|日常帮助|快速|轻量",
+    re.IGNORECASE,
+)
+
+GEMINI_QUOTA_SOFT_BRAKE_PCT = 80
+GEMINI_QUOTA_HARD_BRAKE_PCT = 90
+GEMINI_QUOTA_CACHE_TTL_SEC = 1200.0
+GEMINI_CARBON_ROTATE_TOKENS = 120_000
+GEMINI_CARBON_ROTATE_PRUNED_PANELS = 20
+
+
+def _get_gemini_quota_state_path() -> Path:
+    return mode_state.get_base_dir() / "gemini-quota-state.json"
+
+
+def load_gemini_quota_state(
+    path: Path | None = None,
+    *,
+    now_ts: float | None = None,
+    ttl_sec: float = GEMINI_QUOTA_CACHE_TTL_SEC,
+) -> dict[str, Any]:
+    """Load latest parsed Gemini usage-page quota state and compute 80% soft / 90% hard brake status."""
+    target = path or _get_gemini_quota_state_path()
+    now = time.time() if now_ts is None else float(now_ts)
+    base: dict[str, Any] = {
+        "available": False,
+        "fresh": False,
+        "fiveHourPct": None,
+        "weeklyPct": None,
+        "fiveHourResetText": "",
+        "weeklyResetText": "",
+        "capturedAt": 0.0,
+        "ageSec": None,
+        "brakeState": "unknown",
+        "softBrakePct": GEMINI_QUOTA_SOFT_BRAKE_PCT,
+        "hardBrakePct": GEMINI_QUOTA_HARD_BRAKE_PCT,
+    }
+    if not target.is_file():
+        return base
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return base
+    except Exception:
+        return base
+    cap = float(raw.get("capturedAt") or 0.0)
+    age = max(0.0, now - cap) if cap > 0 else None
+    fresh = bool(age is not None and age <= float(ttl_sec))
+    p5 = raw.get("fiveHourPct")
+    pw = raw.get("weeklyPct")
+    p5_val = int(p5) if isinstance(p5, (int, float)) and not isinstance(p5, bool) and 0 <= p5 <= 100 else None
+    pw_val = int(pw) if isinstance(pw, (int, float)) and not isinstance(pw, bool) and 0 <= pw <= 100 else None
+    brake = "unknown"
+    if fresh and p5_val is not None:
+        if p5_val >= GEMINI_QUOTA_HARD_BRAKE_PCT:
+            brake = "hard_90"
+        elif p5_val >= GEMINI_QUOTA_SOFT_BRAKE_PCT:
+            brake = "soft_80"
+        else:
+            brake = "ok"
+    elif fresh and pw_val is not None and pw_val >= 95:
+        brake = "hard_90"
+    base.update(
+        {
+            "available": p5_val is not None or pw_val is not None,
+            "fresh": fresh,
+            "fiveHourPct": p5_val,
+            "weeklyPct": pw_val,
+            "fiveHourResetText": str(raw.get("fiveHourResetText") or "").strip(),
+            "weeklyResetText": str(raw.get("weeklyResetText") or "").strip(),
+            "url": str(raw.get("url") or "").strip(),
+            "capturedAt": cap,
+            "ageSec": round(age, 1) if age is not None else None,
+            "brakeState": brake,
+        }
+    )
+    return base
+
+
+def save_gemini_quota_state(quota_obj: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
+    target = path or _get_gemini_quota_state_path()
+    rec = dict(quota_obj)
+    if not rec.get("capturedAt"):
+        rec["capturedAt"] = time.time()
+    try:
+        mode_state.atomic_write_text(target, json.dumps(rec, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+    return load_gemini_quota_state(target, now_ts=float(rec["capturedAt"]))
+
+
+def evaluate_gemini_session_weight(snap: dict[str, Any]) -> dict[str, Any]:
+    """Estimate real Gemini Web context accounting for DOM virtualization & Watchdog panel pruning."""
+    if not isinstance(snap, dict):
+        return {}
+    ch = str(snap.get("channelMode") or "").lower()
+    site = str(snap.get("site") or "").lower()
+    if ch != "gemini" and site != "gemini":
+        return {}
+    wd = snap.get("watchdog") if isinstance(snap.get("watchdog"), dict) else {}
+    pruned_raw = snap.get("prunedPanels") if isinstance(snap.get("prunedPanels"), int) else wd.get("prunedPanels")
+    pruned = int(pruned_raw) if isinstance(pruned_raw, int) and not isinstance(pruned_raw, bool) and pruned_raw > 0 else 0
+    dom_chars = int(snap.get("contextTextChars") or 0) if isinstance(snap.get("contextTextChars"), (int, float)) else 0
+    dom_tok = int(snap.get("contextTokens") or 0) if isinstance(snap.get("contextTokens"), (int, float)) else 0
+    est_chars = dom_chars + pruned * 2500
+    est_true_tok = max(dom_tok, int(round(est_chars / 3.5))) if est_chars > 0 else dom_tok
+    reasons: list[str] = []
+    if est_true_tok >= GEMINI_CARBON_ROTATE_TOKENS:
+        reasons.append(f"est_true_context={est_true_tok}>={GEMINI_CARBON_ROTATE_TOKENS}")
+    if pruned >= GEMINI_CARBON_ROTATE_PRUNED_PANELS:
+        reasons.append(f"prunedPanels={pruned}>={GEMINI_CARBON_ROTATE_PRUNED_PANELS}(virtualized_history_risk)")
+    return {
+        "prunedPanels": pruned,
+        "estimatedTrueContextTokens": est_true_tok,
+        "geminiRotationRecommended": bool(reasons),
+        "geminiRotationReason": "; ".join(reasons),
+    }
 
 
 def is_auto_or_weak_gemini_model(inspect_data: dict[str, Any]) -> bool:
@@ -1718,6 +1846,14 @@ def maybe_resident_auto_heal_and_relay(
         return actions
     if int(d_snap.get("composerDraftLen") or 0) > 0:
         return actions
+    q_state = load_gemini_quota_state(now_ts=now)
+    if q_state.get("brakeState") in ("soft_80", "hard_90"):
+        return actions
+    if is_auto_or_weak_gemini_model(d_snap):
+        dm_cfg = ((mstate.get("desiredModels") or {}).get(str(int(d_tid)))) or ((mstate.get("desiredModels") or {}).get("director")) or "carbon"
+        rest_res = attempt_auto_restore_gemini_model(int(d_tid), d_snap, target_model=str(dm_cfg), now_ts=now, persist=True)
+        if not rest_res.get("restored"):
+            return actions
 
     pair_key = f"{int(w_tid)}->{int(d_tid)}"
     sig = f"{int(w_tid)}:{w_turn}:{w_sent}"
@@ -2311,6 +2447,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             item["recommendedProfile"] = _resolve_profile("auto", ch_hint)
             item["diagnosis"] = diag
             item["recommendedAction"] = rec
+            gem_weight = evaluate_gemini_session_weight(item)
+            if gem_weight:
+                item.update(gem_weight)
             enriched.append(item)
         out_list: dict[str, Any] = {
             "ok": True,
@@ -2319,6 +2458,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "workers": enriched,
             "recentTelemetry": telem,
         }
+        g_quota = load_gemini_quota_state()
+        if g_quota.get("available"):
+            out_list["geminiQuota"] = g_quota
         if (
             caller == "host"
             and args.get("auto_heal", True) is not False
@@ -2543,6 +2685,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if caller == "browser" and isinstance(telem, dict) and int(telem.get("consecutiveTailErrors") or 0) == 0 and diag != "error_loop":
             # Trim verbose recentCalls array on healthy browser checks (keep full details when errors exist)
             out_telem = {k: v for k, v in telem.items() if k != "recentCalls"}
+        gem_weight = evaluate_gemini_session_weight(inspect_res)
+        if gem_weight and isinstance(inspect_res, dict):
+            inspect_res.update(gem_weight)
         out_sup: dict[str, Any] = {
             "ok": bool(inspect_res.get("ok")),
             "tabId": tab_id,
@@ -2562,6 +2707,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "worker": inspect_res,
             "telemetry": out_telem,
         }
+        g_quota = load_gemini_quota_state()
+        if g_quota.get("available"):
+            out_sup["geminiQuota"] = g_quota
         if not inspect_res.get("ok") and caller != "browser":
             # Surface live tabs & rebind hint when a stale/closed tabId was inspected
             live_probe = _rpc("list_workers", timeout_sec=6.0)
@@ -2657,6 +2805,19 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "forceOverwriteDraft": bool(args.get("force_overwrite_draft", False)),
         }
         model_restore_info: dict[str, Any] | None = None
+        if profile == "gemini_iterative":
+            q_state = load_gemini_quota_state()
+            if q_state.get("brakeState") == "hard_90" and not bool(args.get("force_ignore_quota_brake", False)):
+                return {
+                    "ok": False,
+                    "error": "gemini_quota_brake_active",
+                    "tabId": tab_id,
+                    "geminiQuota": q_state,
+                    "hint": (
+                        f"Gemini 5h quota is at {q_state.get('fiveHourPct')}% (>= {GEMINI_QUOTA_HARD_BRAKE_PCT}% hard brake). "
+                        "Pause non-essential Gemini turns until reset, or pass force_ignore_quota_brake=true to override."
+                    ),
+                }
         if (
             profile == "gemini_iterative"
             and args.get("auto_restore_model", True) is not False
@@ -2665,8 +2826,24 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             and not is_quota_currently_blocking(probe)
         ):
             dm_map = mstate.get("desiredModels") if isinstance(mstate.get("desiredModels"), dict) else {}
-            wanted_dm = str(dm_map.get("director") or "carbon").strip().lower()
+            wanted_dm = str(dm_map.get(str(int(tab_id))) or dm_map.get("director") or "carbon").strip().lower()
             model_restore_info = attempt_auto_restore_gemini_model(tab_id, probe, target_model=wanted_dm)
+            if (
+                model_restore_info.get("attempted")
+                and not model_restore_info.get("restored")
+                and not bool(args.get("allow_weak_model", False))
+            ):
+                return {
+                    "ok": False,
+                    "error": "gemini_weak_model_restore_failed",
+                    "tabId": tab_id,
+                    "currentModel": probe.get("liveDomModelLabel") or probe.get("contextModel") or "",
+                    "modelAutoRestore": model_restore_info,
+                    "hint": (
+                        f"Gemini tab {tab_id} is on weak tier and failed to restore '{wanted_dm}'. "
+                        "Reload extension / verify quota, or pass allow_weak_model=true to send anyway."
+                    ),
+                }
         disp = _rpc("dispatch", tab_id=tab_id, payload=dispatch_payload, timeout_sec=28.0)
         if model_restore_info is not None and model_restore_info.get("attempted") and isinstance(disp, dict):
             disp["modelAutoRestore"] = model_restore_info
@@ -2865,6 +3042,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raw_tid = args.get("tab_id")
             tid_v = int(raw_tid) if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0 else None
             return token_ledger.summarize_ledger(since_min=since_min_v, tab_id=tid_v, recent=20)
+        if action == "quota_status":
+            health = _http_json("GET", "/supervisor/health", None, timeout=3.0)
+            q_state = load_gemini_quota_state()
+            return {
+                "ok": True,
+                "geminiQuota": q_state,
+                "bridgeGeminiQuota": health.get("geminiQuota") if isinstance(health, dict) else None,
+                "geminiSessionStats": health.get("geminiSessionStats") if isinstance(health, dict) else {},
+            }
         if action == "switch_clash_node":
             grp = str(args.get("clash_group") or "").strip()
             node = str(args.get("clash_node") or "").strip()

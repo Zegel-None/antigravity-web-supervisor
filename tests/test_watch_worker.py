@@ -702,5 +702,99 @@ def test_v146_v147_datetime_and_compaction_reinject():
     assert ww.sup.is_tool_declaration_loss_block({**snap_blk, "sentinelReason": "G-HOLDOUT neg_fpr=0.30 > 0.05"}) is False
 
 
+def test_v1411_hydrogen_downgrade_quota_brake_and_rotation():
+    import os
+    import tempfile
+    import time
+    import quota_reset_timer as qrt
+
+    # 1. Hydrogen / Auto / Fast / Flash / 轻量 MUST all be recognized as weak Gemini models (fixes \x08 & Hydrogen bug)
+    for lbl in ("Hydrogen", "4 Hydrogen", "gemini-4-hydrogen", "Auto", "Gemini Auto", "Fast", "Flash", "自动", "日常帮助", "快速 4 Hydrogen"):
+        assert ww.sup.is_auto_or_weak_gemini_model({"channelMode": "gemini", "liveDomModelLabel": lbl}) is True, lbl
+    for lbl in ("Carbon", "代码和复杂工作 4 Carbon", "Neon", "Pro", "Thinking"):
+        assert ww.sup.is_auto_or_weak_gemini_model({"channelMode": "gemini", "liveDomModelLabel": lbl}) is False, lbl
+
+    # 2. Monotonic Gemini session weight flags virtualized/pruned heavy sessions for rotation
+    w_heavy = ww.sup.evaluate_gemini_session_weight(
+        {"channelMode": "gemini", "contextTextChars": 89000, "watchdog": {"prunedPanels": 147}}
+    )
+    assert w_heavy["geminiRotationRecommended"] is True
+    assert w_heavy["estimatedTrueContextTokens"] >= 130000
+    w_light = ww.sup.evaluate_gemini_session_weight(
+        {"channelMode": "gemini", "contextTextChars": 12000, "watchdog": {"prunedPanels": 2}}
+    )
+    assert w_light["geminiRotationRecommended"] is False
+
+    # 3. 80% soft brake blocks auto-relay & 90% hard brake blocks web_dispatch_task; fail-closed weak model restore
+    orig_dir = os.environ.get("MCP_SUPERASSISTANT_DIR")
+    orig_rpc = ww.sup._rpc
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["MCP_SUPERASSISTANT_DIR"] = tmp
+        try:
+            q_soft = ww.sup.save_gemini_quota_state({"fiveHourPct": 85, "weeklyPct": 31, "capturedAt": 2000.0})
+            assert q_soft["brakeState"] == "soft_80"
+            relayed, msg = ww._attempt_worker_to_director_relay(
+                202, 101,
+                {"ok": True, "channelMode": "aistudio_build_app", "state": "idle", "turnCount": 10, "sentinel": "DONE"},
+                {"ok": True, "channelMode": "gemini", "state": "idle", "turnCount": 5, "liveDomModelLabel": "Carbon"},
+                "done_sentinel", "idle", {}, now_ts=2010.0,
+            )
+            assert relayed is False and "quota brake" in msg.lower(), msg
+
+            # Clear quota to ok (30%), test fail-closed weak-model restore in auto-relay when select_model fails
+            ww.sup.save_gemini_quota_state({"fiveHourPct": 30, "weeklyPct": 20, "capturedAt": 2000.0})
+            rpc_calls = []
+            def _fake_fail_select(action, tab_id=None, payload=None, timeout_sec=15.0):
+                rpc_calls.append((action, tab_id, payload))
+                if action == "intervene" and (payload or {}).get("interveneAction") == "select_model":
+                    return {"ok": False, "error": "model_option_not_found"}
+                return {"ok": True, "submitted": True}
+            ww.sup._rpc = _fake_fail_select
+            relayed2, msg2 = ww._attempt_worker_to_director_relay(
+                202, 101,
+                {"ok": True, "channelMode": "aistudio_build_app", "state": "idle", "turnCount": 11, "sentinel": "DONE"},
+                {"ok": True, "channelMode": "gemini", "state": "idle", "turnCount": 5, "liveDomModelLabel": "Hydrogen"},
+                "done_sentinel", "idle", {}, now_ts=2020.0,
+            )
+            assert relayed2 is False and "auto-restore" in msg2.lower(), msg2
+            assert all(c[0] != "dispatch" for c in rpc_calls), rpc_calls
+
+            # 90% hard brake blocks web_dispatch_task to Gemini unless force_ignore_quota_brake=True
+            ww.sup.save_gemini_quota_state({"fiveHourPct": 95, "weeklyPct": 31, "capturedAt": time.time()})
+            def _fake_inspect_gem(action, tab_id=None, payload=None, timeout_sec=15.0):
+                if action == "inspect":
+                    return {"ok": True, "site": "Gemini", "channelMode": "gemini", "state": "idle", "turnCount": 4, "liveDomModelLabel": "Carbon"}
+                return {"ok": True, "submitted": True}
+            ww.sup._rpc = _fake_inspect_gem
+            d_blk = ww.sup._handle_tool_call("web_dispatch_task", {"tab_id": 101, "prompt": "hi", "wait_mode": "async"})
+            assert d_blk["ok"] is False and d_blk["error"] == "gemini_quota_brake_active", d_blk
+            d_force = ww.sup._handle_tool_call("web_dispatch_task", {"tab_id": 101, "prompt": "hi", "wait_mode": "async", "force_ignore_quota_brake": True})
+            assert d_force["ok"] is True, d_force
+
+            # 4. quota_reset_timer._probe_once uses 0-cost usage page recovery & skips heavy-session PROBE_PROMPT
+            ww.sup.save_gemini_quota_state({"fiveHourPct": 12, "weeklyPct": 31, "capturedAt": time.time()})
+            probe_dispatches = []
+            def _fake_qrt_rpc(action, tab_id=None, payload=None, timeout_sec=15.0):
+                if action == "dispatch":
+                    probe_dispatches.append(payload)
+                return {"ok": True, "site": "Gemini", "channelMode": "gemini", "state": "idle", "turnCount": 20, "contextTextChars": 450000, "watchdog": {"prunedPanels": 60}}
+            ww.sup._rpc = _fake_qrt_rpc
+            outcome, detail = qrt._probe_once(101, 30.0, 5.0)
+            assert outcome == "available" and detail["reason"] == "usage_page_quota_recovered", (outcome, detail)
+            assert probe_dispatches == []
+
+            # Without usage-page data, heavy session refuses to waste PROBE_PROMPT unless allow_heavy_probe=True
+            (Path(tmp) / "gemini-quota-state.json").unlink(missing_ok=True)
+            outcome2, detail2 = qrt._probe_once(101, 30.0, 5.0)
+            assert outcome2 == "blocked" and detail2["reason"] == "heavy_session_probe_skipped", (outcome2, detail2)
+            assert probe_dispatches == []
+        finally:
+            ww.sup._rpc = orig_rpc
+            if orig_dir is None:
+                os.environ.pop("MCP_SUPERASSISTANT_DIR", None)
+            else:
+                os.environ["MCP_SUPERASSISTANT_DIR"] = orig_dir
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

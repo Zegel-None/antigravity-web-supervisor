@@ -279,10 +279,16 @@ def normalize_state(raw: Any) -> dict[str, Any]:
     dm_raw = raw.get("desiredModels") if isinstance(raw.get("desiredModels"), dict) else {}
     dm_dir = str(dm_raw.get("director") or "carbon").strip().lower()
     dm_wrk = str(dm_raw.get("worker") or "carbon").strip().lower()
-    state["desiredModels"] = {
+    dm_clean: dict[str, str] = {
         "director": dm_dir if dm_dir in VALID_MODELS else "carbon",
         "worker": dm_wrk if dm_wrk in VALID_MODELS else "carbon",
     }
+    for k, v in dm_raw.items():
+        ks = str(k).strip()
+        vs = str(v or "").strip().lower()
+        if ks.isdigit() and vs in VALID_MODELS:
+            dm_clean[ks] = vs
+    state["desiredModels"] = dm_clean
     state["handoffPath"] = str(raw.get("handoffPath") or "").strip()
     raw_mid = str(raw.get("missionId") or "").strip()
     if raw_mid and _SAFE_MISSION_ID_RE.match(raw_mid) and ".." not in raw_mid:

@@ -1,10 +1,10 @@
 # Handoff: Antigravity Web Supervisor
 
 ## Session Metadata
-- Updated: 2026-12-18 09:05 (+08:00)
+- Updated: 2026-12-18 10:05 (+08:00)
 - Repository: `Zegel-None/antigravity-web-supervisor`
 - Branch: `main`
-- Status: **v1.4.9** released & live-verified (`18/18` standalone Python + Node VM suites & `55/55` unified `pytest` tests green). Includes autonomous Worker->Director DONE/BLOCKED relay (`DBG-01`), server-compaction `contextTokens` reconciliation & soft direct-watcher guard (`DBG-02`), post-compaction MCP tool-declaration-loss auto-heal (`DBG-03`), unified `pytest` test collection (`DBG-04`), Gemini 90s stale `stopVisible` unsticking (`DBG-06`), synced git tags (`DBG-07`), bundled `self-debug-loop` Gemini Web skill (`DBG-14`), and automatic `Auto -> Carbon` model failback upon Gemini quota recovery (`DBG-15`).
+- Status: **v1.4.11** released & live-verified. Fixes Gemini `Hydrogen` silent downgrade detection & corrupted `\x08` weak-model regex (`DBG-15` fail-closed restore + per-tab `desiredModels`), activates live `_sup_heartbeats` ingestion via `/supervisor/ack` (unblocking `net_event` `model=""` backfill & Gemini `StreamGenerate`/snapshot turn metering without 2x inflation), adds monotonic Gemini session weight tracking against DOM virtualization / `prunedPanels`, adds `gemini.google.com/usage` DOM quota parsing + 80% soft / 90% hard auto-brake + `quota_status` action, and protects `quota_reset_timer.py` from wasting 200K Carbon prompts on probes.
 
 ## Current State Summary
 

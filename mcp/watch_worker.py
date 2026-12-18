@@ -346,11 +346,29 @@ def _attempt_worker_to_director_relay(
     if len(recent_ts) >= 4:
         return False, "Worker->Director auto-relay rate-limit reached (4 in 15m); escalating to host."
 
-    # DBG-15: If Director is sitting on Auto and quota is open, restore desired model before relaying
+    # v1.4.11: Respect Gemini 5h quota 80% soft / 90% hard brake before auto-waking Director
+    q_state = sup.load_gemini_quota_state(now_ts=now)
+    if q_state.get("brakeState") in ("soft_80", "hard_90"):
+        return False, (
+            f"Gemini 5h quota brake active ({q_state.get('fiveHourPct')}% >= {sup.GEMINI_QUOTA_SOFT_BRAKE_PCT}%); "
+            "skipping auto-relay to Director to preserve remaining quota."
+        )
+
+    # DBG-15 / v1.4.11: If Director is sitting on Auto/Hydrogen and quota is open, restore desired model before relaying;
+    # refuse to silently relay on a weak model if restore fails!
     if sup.is_auto_or_weak_gemini_model(d_snap):
         mstate_cur = mode_state.load_mode_state()
-        dm = ((mstate_cur.get("desiredModels") or {}).get("director")) or "carbon"
-        sup.attempt_auto_restore_gemini_model(director_tab_id, d_snap, target_model=dm, tracker=relay_state, now_ts=now, persist=persist)
+        dm_map = mstate_cur.get("desiredModels") if isinstance(mstate_cur.get("desiredModels"), dict) else {}
+        dm = str(dm_map.get(str(int(director_tab_id))) or dm_map.get("director") or "carbon")
+        restore_res = sup.attempt_auto_restore_gemini_model(
+            director_tab_id, d_snap, target_model=dm, tracker=relay_state, now_ts=now, persist=persist
+        )
+        if not restore_res.get("restored"):
+            cur_lbl = str(d_snap.get("liveDomModelLabel") or d_snap.get("contextModel") or "weak").strip()
+            return False, (
+                f"Director on weak model '{cur_lbl}' and auto-restore to '{dm}' failed "
+                f"({restore_res.get('error') or restore_res.get('reason')}); skipping auto-relay."
+            )
 
     inj = "always" if (int(d_snap.get("turnCount") or 0) == 0 or sup.is_tool_declaration_loss_block(d_snap) or sup.has_server_compaction_drift(d_snap)) else "never"
     relay_prompt = sup.build_worker_to_director_relay_prompt(worker_tab_id, w_snap)

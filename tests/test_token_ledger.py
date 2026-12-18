@@ -331,7 +331,9 @@ def main() -> int:
     test_model_turn_dedup_upgrade_and_thought_split()
     test_bridge_write_telemetry_and_mcp_token_stats()
     test_round2_audit_regressions()
-    print("ALL TOKEN LEDGER TESTS PASSED (4/4)!")
+    test_v1410_ledger_and_bridge_optimizations()
+    test_v1411_gemini_snapshot_metering_and_quota_cache()
+    print("ALL TOKEN LEDGER TESTS PASSED (6/6)!")
     return 0
 
 
@@ -388,6 +390,133 @@ def test_v1410_ledger_and_bridge_optimizations() -> None:
         assert "OK_AUTO" in rr["result"]["content"][0]["text"]
 
 
+def test_v1411_gemini_snapshot_metering_and_quota_cache() -> None:
+    tl.reset_in_memory_state()
+    orig_dir = os.environ.get("MCP_SUPERASSISTANT_DIR")
+    orig_ledger_path = tl.get_ledger_path
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["MCP_SUPERASSISTANT_DIR"] = tmp
+        lp = Path(tmp) / "token-ledger.jsonl"
+        tl.get_ledger_path = lambda: lp
+        bridge_srv._sup_heartbeats.clear()
+        bridge_srv._sup_gemini_last_turns.clear()
+        bridge_srv._sup_gemini_last_pruned.clear()
+        bridge_srv._sup_gemini_net_metered_at.clear()
+        bridge_srv._sup_gemini_session_stats.clear()
+        bridge_srv._sup_gemini_quota_cache.clear()
+        try:
+            # 1. Inspect/ack snapshot populates _sup_heartbeats & monotonic Gemini session stats
+            bridge_srv._ingest_tab_snapshot(
+                501,
+                {
+                    "site": "Gemini",
+                    "channelMode": "gemini",
+                    "url": "https://gemini.google.com/app/chat_v1411",
+                    "turnCount": 20,
+                    "contextTextChars": 420000,
+                    "liveDomModelLabel": "Carbon",
+                    "lastTurnRole": "assistant",
+                    "lastReplyLen": 1400,
+                    "watchdog": {"prunedPanels": 40},
+                },
+                now_ts=1000.0,
+            )
+            assert 501 in bridge_srv._sup_heartbeats
+            assert bridge_srv._sup_heartbeats[501]["liveDomModelLabel"] == "Carbon"
+            st0 = bridge_srv._sup_gemini_session_stats["https://gemini.google.com/app/chat_v1411"]
+            assert st0["peakDomContextChars"] == 420000 and st0["maxPrunedPanels"] == 40
+            assert st0["estimatedTrueContextTokens"] >= 148000
+
+            # 2. Unvirtualized +2 DOM turnCount (1 user + 1 assistant) counts as 1 model turn, NOT 2!
+            bridge_srv._ingest_tab_snapshot(
+                501,
+                {
+                    "site": "Gemini",
+                    "channelMode": "gemini",
+                    "url": "https://gemini.google.com/app/chat_v1411",
+                    "turnCount": 22,
+                    "contextTextChars": 90000,  # simulated DOM virtualization drop
+                    "liveDomModelLabel": "Carbon",
+                    "lastTurnRole": "assistant",
+                    "lastReplyLen": 2100,
+                    "watchdog": {"prunedPanels": 40},
+                },
+                now_ts=1030.0,
+            )
+            st1 = bridge_srv._sup_gemini_session_stats["https://gemini.google.com/app/chat_v1411"]
+            # Peak DOM chars never shrink under virtualization
+            assert st1["peakDomContextChars"] == 420000
+            assert st1["observedModelTurns"] == 1
+            rows = [json.loads(l) for l in lp.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(rows) == 1
+            assert rows[0]["site"] == "Gemini" and rows[0]["rpc_method"] == "gemini_heartbeat_x1"
+            assert rows[0]["usage_source"] == "gemini_snapshot_delta"
+
+            # 3. Virtualized session where turnCount stays pinned at 20, but prunedPanels increments by +2 -> meters 2 turns
+            bridge_srv._ingest_tab_snapshot(
+                501,
+                {
+                    "site": "Gemini",
+                    "channelMode": "gemini",
+                    "url": "https://gemini.google.com/app/chat_v1411",
+                    "turnCount": 20,
+                    "contextTextChars": 88000,
+                    "liveDomModelLabel": "Hydrogen",
+                    "lastTurnRole": "assistant",
+                    "lastReplyLen": 700,
+                    "watchdog": {"prunedPanels": 42},
+                },
+                now_ts=1060.0,
+            )
+            rows2 = [json.loads(l) for l in lp.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(rows2) == 2
+            assert rows2[1]["rpc_method"] == "gemini_heartbeat_x2" and rows2[1]["model"] == "gemini-4-hydrogen"
+
+            # 4. Suppress duplicate snapshot metering if StreamGenerate net_event already metered recently
+            bridge_srv._sup_gemini_net_metered_at[501] = 1080.0
+            bridge_srv._ingest_tab_snapshot(
+                501,
+                {
+                    "site": "Gemini",
+                    "channelMode": "gemini",
+                    "url": "https://gemini.google.com/app/chat_v1411",
+                    "turnCount": 24,
+                    "contextTextChars": 95000,
+                    "liveDomModelLabel": "Carbon",
+                    "watchdog": {"prunedPanels": 43},
+                },
+                now_ts=1090.0,
+            )
+            rows3 = [json.loads(l) for l in lp.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(rows3) == 2
+
+            # 5. Gemini usage-page quota snapshot persists to gemini-quota-state.json
+            bridge_srv._ingest_tab_snapshot(
+                502,
+                {
+                    "site": "Gemini",
+                    "channelMode": "gemini",
+                    "url": "https://gemini.google.com/usage",
+                    "geminiUsageQuota": {
+                        "fiveHourPct": 88,
+                        "weeklyPct": 31,
+                        "fiveHourResetText": "13:54",
+                        "weeklyResetText": "12-23 22:54",
+                    },
+                },
+                now_ts=1100.0,
+            )
+            q_file = Path(tmp) / "gemini-quota-state.json"
+            assert q_file.is_file()
+            qd = json.loads(q_file.read_text(encoding="utf-8"))
+            assert qd["fiveHourPct"] == 88 and qd["weeklyPct"] == 31
+        finally:
+            tl.get_ledger_path = orig_ledger_path
+            if orig_dir is None:
+                os.environ.pop("MCP_SUPERASSISTANT_DIR", None)
+            else:
+                os.environ["MCP_SUPERASSISTANT_DIR"] = orig_dir
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
-    test_v1410_ledger_and_bridge_optimizations()
