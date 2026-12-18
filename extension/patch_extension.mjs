@@ -1098,29 +1098,47 @@ const SUPERVISOR_HELPER = `const __mcpSupervisorHandleCmd=async(action,payload)=
       if(!/^\\/(?:usage|settings)(?:\\/|$)/.test(pn))return null;
       const bodyTxt=String((document.body&&(document.body.innerText||document.body.textContent))||"").replace(/\\r\\n/g,"\\n");
       if(!bodyTxt||bodyTxt.length<12)return null;
-      const parsePct=(re)=>{
-        const m=bodyTxt.match(re);
-        if(!m)return null;
-        const v=Number(m[1]);
-        return Number.isFinite(v)&&v>=0&&v<=100?v:null;
+      // v1.4.13: real /usage DOM has no "5 小时" label and puts a newline between "每周限额" and "已使用 35%" —
+      // old regexes missed both and fell back to "first two % on the page" (wrong, e.g. 100/100).
+      // New order: label -> first % within a window; then "已使用 X%" order; then any % (last resort).
+      const norm=bodyTxt.replace(/\\u00a0/g," ");
+      const pctFromSeg=(seg)=>{
+        const m=seg.match(/(\\d{1,3})\\s*%/); if(!m)return null;
+        const v=Number(m[1]); return Number.isFinite(v)&&v>=0&&v<=100?v:null;
       };
-      let fiveHourPct=parsePct(/(?:5\\s*(?:小时|h(?:our)?s?)|短期|short[- ]?term)[^\\n%]{0,80}?(\\d{1,3})\\s*%/i);
-      let weeklyPct=parsePct(/(?:每\\s*周|周\\s*(?:上限|限额|用量)|weekly)[^\\n%]{0,80}?(\\d{1,3})\\s*%/i);
+      const pctAfterLabel=(re,span)=>{
+        const m=norm.match(re); if(!m)return null;
+        return pctFromSeg(norm.slice(m.index,m.index+(span||260)));
+      };
+      const resetAfterLabel=(re,span)=>{
+        const m=norm.match(re); if(!m)return "";
+        const seg=norm.slice(m.index,m.index+(span||260));
+        const r=seg.match(/(?:重置(?:时间)?\\s*[：:]|resets?\\s*(?:at|in|on)?\\s*[:：]?)\\s*([^\\n]{2,32})/i);
+        return r?String(r[1]||"").trim():"";
+      };
+      const L5=/(?:当前用量|5\\s*(?:小时|h(?:our)?s?)|短期|short[- ]?term)/i;
+      const LW=/(?:每\\s*周|周\\s*(?:上限|限额|用量)|weekly)/i;
+      let fiveHourPct=pctAfterLabel(L5,260);
+      let weeklyPct=pctAfterLabel(LW,260);
       if(fiveHourPct===null||weeklyPct===null){
-        const allPcts=Array.from(bodyTxt.matchAll(/(\\d{1,3})\\s*%/g)).map(m=>Number(m[1])).filter(v=>Number.isFinite(v)&&v>=0&&v<=100);
+        const usedPcts=Array.from(norm.matchAll(/已使用\\s*(\\d{1,3})\\s*%/g)).map(m=>Number(m[1])).filter(v=>Number.isFinite(v)&&v>=0&&v<=100);
+        if(fiveHourPct===null&&usedPcts.length>=1)fiveHourPct=usedPcts[0];
+        if(weeklyPct===null&&usedPcts.length>=2)weeklyPct=usedPcts[1];
+      }
+      if(fiveHourPct===null||weeklyPct===null){
+        const allPcts=Array.from(norm.matchAll(/(\\d{1,3})\\s*%/g)).map(m=>Number(m[1])).filter(v=>Number.isFinite(v)&&v>=0&&v<=100);
         if(fiveHourPct===null&&allPcts.length>=1)fiveHourPct=allPcts[0];
         if(weeklyPct===null&&allPcts.length>=2)weeklyPct=allPcts[1];
       }
-      const m5r=bodyTxt.match(/(?:5\\s*(?:小时|h(?:our)?s?)[\\s\\S]{0,160}?(?:重置(?:时间)?|resets?\\s*(?:at|in|on)?)[:：\\s]*([^\\n]{3,42}))/i);
-      const mwr=bodyTxt.match(/(?:(?:每\\s*周|weekly)[\\s\\S]{0,160}?(?:重置(?:时间)?|resets?\\s*(?:at|in|on)?)[:：\\s]*([^\\n]{3,42}))/i);
       if(fiveHourPct===null&&weeklyPct===null)return null;
       return {
         fiveHourPct,
         weeklyPct,
-        fiveHourResetText:m5r?String(m5r[1]||"").trim():"",
-        weeklyResetText:mwr?String(mwr[1]||"").trim():"",
+        fiveHourResetText:resetAfterLabel(L5,260),
+        weeklyResetText:resetAfterLabel(LW,260),
         url:location.href,
         capturedAt:Date.now(),
+        debugText:norm.replace(/\\s+/g," ").trim().slice(0,300),
       };
     }catch{return null;}
   };
