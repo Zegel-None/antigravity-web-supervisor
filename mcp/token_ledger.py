@@ -238,11 +238,20 @@ def record_model_turn(
         if phase == "usage_update":
             return None
         est_in = estimate_tokens_from_bytes(request_bytes)
-        est_out = estimate_tokens_from_bytes(t_chars + r_chars if (t_chars + r_chars) > 0 else response_bytes)
+        raw_resp_b = _to_nonneg_int(response_bytes)
+        if (t_chars + r_chars) > 0:
+            est_out = estimate_tokens_from_bytes(t_chars + r_chars)
+            usage_source = "estimated_stream"
+        elif u_rpc == "StreamRunAgentTask" and raw_resp_b > 65536:
+            # Multi-MB StreamRunAgentTask wire bytes hold workspace/app snapshots, not LLM reply tokens (v1.4.10).
+            est_out = 0
+            usage_source = "estimated_stream_envelope_omitted"
+        else:
+            est_out = estimate_tokens_from_bytes(raw_resp_b)
+            usage_source = "estimated_stream"
         if est_in == 0 and est_out == 0:
             return None
         exact = False
-        usage_source = "estimated_stream"
         prompt_toks = est_in
         uncached_in = est_in
         cached_in = 0
@@ -349,6 +358,69 @@ def record_model_turn(
             "duration_ms": dur_ms,
             "thought_chars": t_chars,
             "reply_chars": r_chars,
+        }
+        _append_row(row, ledger_path=ledger_path)
+    return row
+
+
+def record_gemini_turn_delta(
+    *,
+    tab_id: int,
+    turn_delta: int,
+    model: str = "",
+    context_tokens: int = 0,
+    context_text_chars: int = 0,
+    last_reply_chars: int = 0,
+    ledger_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Record estimated Gemini Web turn consumption from heartbeat turnCount deltas (DBG-10)."""
+    delta = _to_nonneg_int(turn_delta)
+    if delta <= 0:
+        return None
+    norm_m = str(model or "").strip()
+    ml = norm_m.lower()
+    if "carbon" in ml:
+        norm_m = "gemini-4-carbon"
+    elif "neon" in ml:
+        norm_m = "gemini-4-neon"
+    elif "hydrogen" in ml:
+        norm_m = "gemini-4-hydrogen"
+    pt_one = _to_nonneg_int(context_tokens)
+    if pt_one == 0 and _to_nonneg_int(context_text_chars) > 0:
+        pt_one = estimate_tokens_from_bytes(_to_nonneg_int(context_text_chars))
+    pt_total = pt_one * delta
+    out_est = estimate_tokens_from_bytes(_to_nonneg_int(last_reply_chars)) if _to_nonneg_int(last_reply_chars) > 0 else 0
+    est_usd = estimate_cost_usd(norm_m, pt_total, 0, out_est, prompt_tokens=pt_one if pt_one > 0 else pt_total)
+    with _LEDGER_LOCK:
+        row: dict[str, Any] = {
+            "ts": _utc_now_iso(),
+            "kind": "model_turn",
+            "turn_uid": f"gem_{int(tab_id or 0)}_{int(time.time() * 1000)}_{_next_uid_seq()}",
+            "tab_id": int(tab_id or 0),
+            "site": "Gemini",
+            "applet_id": "",
+            "rpc_method": f"gemini_heartbeat_x{delta}",
+            "phase": "completed",
+            "model": norm_m,
+            "exact": False,
+            "usage_source": "gemini_heartbeat_delta",
+            "prompt_tokens": pt_total,
+            "uncached_input_tokens": pt_total,
+            "cached_input_tokens": 0,
+            "cache_hit_rate": 0.0,
+            "output_tokens": out_est,
+            "thoughts_tokens": 0,
+            "thoughts_source": "bundled_in_output",
+            "reply_tokens": out_est,
+            "tool_use_prompt_tokens": 0,
+            "total_tokens": pt_total + out_est,
+            "thought_chars": 0,
+            "reply_chars": _to_nonneg_int(last_reply_chars),
+            "request_bytes": 0,
+            "response_bytes": 0,
+            "duration_ms": 0,
+            "cost_tier": compute_cost_tier(pt_one),
+            "estimated_usd": est_usd,
         }
         _append_row(row, ledger_path=ledger_path)
     return row

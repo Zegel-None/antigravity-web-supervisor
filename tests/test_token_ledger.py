@@ -335,5 +335,59 @@ def main() -> int:
     return 0
 
 
+
+
+def test_v1410_ledger_and_bridge_optimizations() -> None:
+    tl.reset_in_memory_state()
+    with tempfile.TemporaryDirectory() as tmp:
+        lp = Path(tmp) / "token-ledger.jsonl"
+        # 1. Multi-MB StreamRunAgentTask envelope must NOT inflate output_tokens to 1.42M
+        r_env = tl.record_model_turn(
+            tab_id=777, site="AI Studio", rpc_method="StreamRunAgentTask",
+            model="models/gemini-4-carbon", usage=None, phase="completed",
+            request_bytes=5099, response_bytes=4971892, thought_chars=0, reply_chars=0,
+            ledger_path=lp,
+        )
+        assert r_env is not None and r_env["output_tokens"] == 0
+        assert r_env["usage_source"] == "estimated_stream_envelope_omitted"
+        # 2. Gemini Web heartbeat turn delta metering (DBG-10)
+        r_gem = tl.record_gemini_turn_delta(
+            tab_id=999, turn_delta=2, model="代码和复杂工作 4 Carbon",
+            context_tokens=210000, last_reply_chars=3500, ledger_path=lp,
+        )
+        assert r_gem is not None and r_gem["model"] == "gemini-4-carbon"
+        assert r_gem["prompt_tokens"] == 420000 and r_gem["cost_tier"] == "long_context_2x(200K-350K)"
+        assert r_gem["usage_source"] == "gemini_heartbeat_delta" and (r_gem["estimated_usd"] or 0) > 0
+        # 3. -32602 schema_hint enricher (DBG-11)
+        class _FakeSchemaClient:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+            def request(self, method: str, params: dict[str, Any], req_id: Any = None) -> dict[str, Any]:
+                self.calls.append((method, params))
+                if method == "tools/list":
+                    return {"result": {"tools": [{"name": "observe_jobs", "inputSchema": {"required": ["items"], "properties": {"items": {"type": "array", "items": {"properties": {"job_id": {}, "after_observation_token": {}}}}, "tail_lines": {}, "wait_secs": {}}}}]}}
+                return {"error": {"code": -32602, "message": "invalid arguments for tool 'observe_jobs'"}} if params.get("name") == "observe_jobs" else {"result": {"content": [{"type": "text", "text": "{\"status\":\"completed\",\"terminal\":true}"}]}}
+        fc = _FakeSchemaClient()
+        bridge_srv._TOOL_SCHEMA_CACHE.clear()
+        err_resp: dict[str, Any] = {"error": {"code": -32602, "message": "bad args"}}
+        bridge_srv._maybe_enrich_invalid_args_error(fc, "observe_jobs", err_resp)
+        msg = err_resp["error"]["message"]
+        assert "[schema_hint]" in msg and "tail_lines" in msg and "items[]=[" in msg, msg
+        # 4. run_script promoted-job auto-await in bridge/server.py
+        class _FakeRunScriptClient:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+            def request(self, method: str, params: dict[str, Any], req_id: Any = None) -> dict[str, Any]:
+                self.calls.append(str(params.get("name")))
+                if str(params.get("name") or "").endswith("run_script"):
+                    return {"result": {"content": [{"type": "text", "text": json.dumps({"success": True, "output": {"execution_state": "pending", "continuation": {"tool": "observe_jobs", "arguments": {"items": [{"job_id": "j_auto_1", "after_observation_token": "tok1"}]}}}})}]}}
+                return {"result": {"content": [{"type": "text", "text": json.dumps({"output": {"items": [{"job_id": "j_auto_1", "status": "completed", "terminal": True, "stdout_tail": "OK_AUTO"}]}})}]}}
+        frc = _FakeRunScriptClient()
+        rr = bridge_srv.handle_rpc_request(frc, {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "webcodex.run_script", "arguments": {"project": "p", "language": "python", "script": "print(1)"}}})
+        assert frc.calls == ["webcodex.run_script", "observe_jobs"], frc.calls
+        assert "OK_AUTO" in rr["result"]["content"][0]["text"]
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
+    test_v1410_ledger_and_bridge_optimizations()

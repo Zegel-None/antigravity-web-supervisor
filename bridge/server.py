@@ -101,6 +101,8 @@ _atp_turn_done_seq: int = 0
 _atp_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 _sup_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 _sup_heartbeats: dict[int, dict[str, Any]] = {}
+_sup_gemini_last_turns: dict[int, int] = {}
+_TOOL_SCHEMA_CACHE: dict[str, dict[str, Any]] = {}
 _sup_net_signals: dict[int, dict[str, Any]] = {}
 _sup_net_events: dict[int, collections.deque[dict[str, Any]]] = {}
 _sup_net_seq: dict[int, int] = {}
@@ -538,6 +540,8 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                 now_ts = time.time()
                 with _atp_lock:
                     _atp_ext_last_seen = now_ts
+                    gem_delta = 0
+                    gem_snap: dict[str, Any] = {}
                     if isinstance(tab_id, int) and not isinstance(tab_id, bool):
                         snap = dict(body)
                         snap["updatedAt"] = now_ts
@@ -547,9 +551,33 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                             net_copy = dict(net)
                             net_copy["updatedAt"] = now_ts
                             _sup_net_signals[tab_id] = net_copy
+                        is_gem = (str(body.get("channelMode") or "").lower() == "gemini") or (str(body.get("site") or "").lower() == "gemini")
+                        tc_raw = body.get("turnCount")
+                        if is_gem and isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw >= 0:
+                            prev_tc = _sup_gemini_last_turns.get(tab_id)
+                            if prev_tc is not None and tc_raw > prev_tc:
+                                gem_delta = min(tc_raw - prev_tc, 10)
+                                gem_snap = snap
+                            _sup_gemini_last_turns[tab_id] = tc_raw
                     stale = [k for k, v in _sup_heartbeats.items() if now_ts - float(v.get("updatedAt", 0.0)) > 300.0]
                     for k in stale:
                         _sup_heartbeats.pop(k, None)
+                if gem_delta > 0 and os.environ.get("WEBCODEX_DISABLE_TELEMETRY", "").strip() != "1":
+                    tl = _load_token_ledger()
+                    if tl is not None and hasattr(tl, "record_gemini_turn_delta"):
+                        try:
+                            _to_int = getattr(tl, "_to_nonneg_int", lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0)
+                            g_model = str(gem_snap.get("liveDomModelLabel") or gem_snap.get("uiSelectedModel") or gem_snap.get("contextModel") or "")
+                            tl.record_gemini_turn_delta(
+                                tab_id=tab_id,
+                                turn_delta=gem_delta,
+                                model=g_model,
+                                context_tokens=_to_int(gem_snap.get("contextTokens")),
+                                context_text_chars=_to_int(gem_snap.get("contextTextChars")),
+                                last_reply_chars=_to_int(gem_snap.get("lastReplyLen")),
+                            )
+                        except Exception:
+                            pass
                 self._send_json(200, {"ok": True})
                 return
 
@@ -633,11 +661,16 @@ def _start_atp_bridge_server() -> ThreadingHTTPServer | None:
                     if tl is not None:
                         try:
                             _to_int = getattr(tl, "_to_nonneg_int", lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and v > 0 else 0)
+                            eff_model = str(sig.get("model") or "").strip()
+                            if not eff_model:
+                                with _atp_lock:
+                                    hb_ref = _sup_heartbeats.get(tab_id) or {}
+                                eff_model = str(hb_ref.get("uiSelectedModel") or hb_ref.get("contextModel") or hb_ref.get("liveDomModelLabel") or "").strip()
                             tl.record_model_turn(
                                 tab_id=tab_id,
                                 site=tab_site,
                                 rpc_method=str(sig.get("rpcMethod") or ""),
-                                model=str(sig.get("model") or ""),
+                                model=eff_model,
                                 usage=sig.get("usage") if isinstance(sig.get("usage"), dict) else None,
                                 phase=sig_phase,
                                 request_bytes=_to_int(sig.get("requestSizeBytes")),
@@ -2762,6 +2795,36 @@ def _build_read_files_dedup_key(
     return ((session_id, str(root), tuple(sig_items)), paths, has_line_range)
 
 
+def _maybe_enrich_invalid_args_error(client: UpstreamClient, bare_name: str, rpc_resp: dict[str, Any]) -> None:
+    """Attach compact schema_hint onto -32602 rpc_error responses so callers self-correct in 1 shot (DBG-11)."""
+    err = rpc_resp.get("error")
+    if not isinstance(err, dict) or err.get("code") != -32602:
+        return
+    msg = str(err.get("message") or "")
+    if "[schema_hint]" in msg:
+        return
+    schema = _TOOL_SCHEMA_CACHE.get(bare_name)
+    if not isinstance(schema, dict):
+        try:
+            tl_resp = client.request("tools/list", {}, req_id="_schema_hint")
+            for t in (tl_resp.get("result") or {}).get("tools") or []:
+                if isinstance(t, dict) and t.get("name") and isinstance(t.get("inputSchema"), dict):
+                    _TOOL_SCHEMA_CACHE[str(t["name"])] = t["inputSchema"]
+            schema = _TOOL_SCHEMA_CACHE.get(bare_name)
+        except Exception:
+            schema = None
+    if not isinstance(schema, dict):
+        return
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    req = schema.get("required") if isinstance(schema.get("required"), list) else []
+    parts = [f"required={req}", f"top_level={list(props.keys())}"]
+    for nested_k in ("items", "queries", "changes"):
+        np = ((props.get(nested_k) or {}).get("items") or {}).get("properties")
+        if isinstance(np, dict) and np:
+            parts.append(f"{nested_k}[]={list(np.keys())}")
+    err["message"] = msg + " [schema_hint] " + "; ".join(parts)
+
+
 def _maybe_enrich_unknown_project_error(client: UpstreamClient, rpc_resp: dict[str, Any]) -> None:
     """Attach available project IDs onto unknown_project errors so models never waste retries guessing."""
     res = rpc_resp.get("result")
@@ -2825,6 +2888,9 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
             result = resp.get("result") or {}
             upstream_tools = list(result.get("tools") or [])
             show_all = os.environ.get("WEBCODEX_SHOW_ALL_TOOLS", "").strip() == "1"
+            for _ut in upstream_tools:
+                if isinstance(_ut, dict) and _ut.get("name") and isinstance(_ut.get("inputSchema"), dict):
+                    _TOOL_SCHEMA_CACHE[str(_ut["name"])] = _ut["inputSchema"]
             merged = [
                 _slim_tool_schema(t)
                 for t in upstream_tools
@@ -3025,8 +3091,38 @@ def handle_rpc_request(client: UpstreamClient, req: dict[str, Any]) -> dict[str,
                                     stage2_res = {**stage2_res, "content": [*s2_content, preserved_block]}
                             rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": stage2_res}
                             arguments = {**arguments, "wait_secs": observe_budget_secs}
+                # Auto-await promoted/pending run_script jobs in Python (0 LLM tokens) to eliminate ~10s -> observe_jobs extra turns (v1.4.10)
+                if bare_name == "run_script" and "error" not in rpc_resp and os.environ.get("WEBCODEX_DISABLE_RUN_SCRIPT_AUTOWAIT", "").strip() != "1":
+                    obs_args: dict[str, Any] | None = None
+                    res_obj = rpc_resp.get("result")
+                    if isinstance(res_obj, dict) and not res_obj.get("isError"):
+                        for _c in res_obj.get("content") or []:
+                            if isinstance(_c, dict) and _c.get("type") == "text" and isinstance(_c.get("text"), str) and _c["text"].strip().startswith("{"):
+                                try:
+                                    _parsed = json.loads(_c["text"])
+                                    _out = _parsed.get("output") if isinstance(_parsed.get("output"), dict) else _parsed
+                                    if _out.get("execution_state") == "pending" and isinstance(_out.get("continuation"), dict):
+                                        _c_args = (_out["continuation"].get("arguments") or {})
+                                        _c_items = _c_args.get("items") if isinstance(_c_args.get("items"), list) else []
+                                        if _c_items and isinstance(_c_items[0], dict) and _c_items[0].get("job_id"):
+                                            obs_args = {"items": [dict(_c_items[0])], "wait_secs": 45, "wake_on": "terminal", "tail_lines": 160}
+                                    elif _out.get("promoted_to_job") is True and _out.get("terminal") is False and _out.get("job_id"):
+                                        _it0: dict[str, Any] = {"job_id": str(_out["job_id"])}
+                                        if _out.get("observation_token"):
+                                            _it0["after_observation_token"] = str(_out["observation_token"])
+                                        obs_args = {"items": [_it0], "wait_secs": 45, "wake_on": "terminal", "tail_lines": 160}
+                                except Exception:
+                                    pass
+                                break
+                    if obs_args is not None:
+                        obs_resp = client.request("tools/call", {"name": "observe_jobs", "arguments": obs_args}, req_id=req_id)
+                        if "error" not in obs_resp and isinstance(obs_resp.get("result"), dict):
+                            obs_items = _extract_observe_json_items({"result": obs_resp["result"]})
+                            if obs_items and obs_items[0].get("terminal") is True:
+                                rpc_resp = {"jsonrpc": "2.0", "id": req_id, "result": obs_resp["result"]}
                 _clean_terminal_tool_response(bare_name, rpc_resp)
                 _maybe_enrich_unknown_project_error(client, rpc_resp)
+                _maybe_enrich_invalid_args_error(client, bare_name, rpc_resp)
 
             _write_telemetry(bare_name, arguments, rpc_resp, int((time.monotonic() - t0) * 1000))
             return rpc_resp
